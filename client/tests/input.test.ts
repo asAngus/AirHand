@@ -507,3 +507,32 @@ test("长按 Esc 也能放开自动锁定（被控端光标隐藏着），点一
   assert.equal(input.locked, true);
   input.dispose();
 });
+
+test("异步 onPaste（例如图片转码）完成前先暂缓发出粘贴键，完成后再按顺序发出", async () => {
+  const batches: any[][] = [];
+  const { canvas, fire } = fakeCanvas();
+  const input = new RemoteInput(canvas, () => true, events => batches.push(events));
+  input.interactive = true;
+
+  let done!: () => void;
+  input.onPaste = () => new Promise<void>((r) => { done = r; });
+
+  fire("keydown", { code: "ControlLeft", key: "Control", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, location: 1 });
+  await new Promise((r) => setTimeout(r, 10));
+  batches.length = 0;
+
+  fire("keydown", { code: "KeyV", key: "v", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, location: 0 });
+  fire("paste", {});
+  fire("keyup", { code: "KeyV", key: "v", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, location: 0 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(batches, [], "onPaste 还没完成时不提前发出粘贴键");
+
+  done();
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(batches.flat(), [
+    { type: "key", code: "KeyV", down: true },
+    { type: "key", code: "KeyV", down: false },
+  ]);
+  input.dispose();
+});

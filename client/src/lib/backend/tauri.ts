@@ -76,6 +76,14 @@ class DesktopConsole extends ConsoleLink implements Backend {
     return invoke<string>("clipboard_text");
   }
 
+  onDesktopDrag(cb: (dragging: boolean) => void) {
+    return unlistenLater(listen<boolean>("desktop-file-drag", (e) => cb(e.payload)));
+  }
+
+  onDesktopDrop(cb: (paths: string[]) => void) {
+    return unlistenLater(listen<string[]>("desktop-file-drop", (e) => cb(e.payload)));
+  }
+
   loadDevices() {
     return invoke<SavedDevice[]>("devices_load");
   }

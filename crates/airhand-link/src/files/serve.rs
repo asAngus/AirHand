@@ -76,6 +76,27 @@ pub(super) struct Request {
     pub until: u64,
 }
 
+fn insert_offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>, items: Vec<FileEntry>) -> u32 {
+    let clip = {
+        let mut l = inner.local.lock().unwrap();
+        l.next_clip = l.next_clip.wrapping_add(1).max(1);
+        let clip = l.next_clip;
+        l.offers.push_back(Arc::new(Offer {
+            clip,
+            provider,
+            items,
+            relay_ok: OnceLock::new(),
+            trees: Mutex::default(),
+        }));
+        while l.offers.len() > KEEP_OFFERS {
+            l.offers.pop_front();
+        }
+        clip
+    };
+    inner.pending.send_replace(Some(clip));
+    clip
+}
+
 pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u32> {
     let mut items = provider.items();
     items.truncate(MAX_OFFER);
@@ -87,26 +108,24 @@ pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u
     if items.is_empty() {
         return None;
     }
-    let clip = {
-        let mut l = inner.local.lock().unwrap();
-        l.next_clip = l.next_clip.wrapping_add(1).max(1);
-        let clip = l.next_clip;
-        l.offers.push_back(Arc::new(Offer {
-            clip,
-            provider,
-            items: items.clone(),
-            relay_ok: OnceLock::new(),
-            trees: Mutex::default(),
-        }));
-        while l.offers.len() > KEEP_OFFERS {
-            l.offers.pop_front();
-        }
-        clip
-    };
+    let clip = insert_offer(inner, provider, items.clone());
     debug!(clip, items = items.len(), "offering clipboard files");
-    inner.pending.send_replace(Some(clip));
     inner.send(FileMsg::Offer { clip, items });
     Some(clip)
+}
+
+/// 登记内存里的单个文件（例如剪贴板图片）到 [`Local::offers`]，返回 `(clip, size)`；
+/// 由调用方在各自的大块消息里通知对方（不发 [`FileMsg::Offer`]）。
+pub(super) fn offer_bytes(inner: &Arc<Inner>, name: &str, data: Bytes) -> Option<(u32, u64)> {
+    let size = data.len() as u64;
+    if size == 0 {
+        return None;
+    }
+    let provider = Arc::new(super::local::MemoryFile::new(name, data));
+    let items = provider.items();
+    let clip = insert_offer(inner, provider, items);
+    debug!(clip, size, "offering clipboard bytes");
+    Some((clip, size))
 }
 
 fn encoded_len(items: &[FileEntry]) -> usize {

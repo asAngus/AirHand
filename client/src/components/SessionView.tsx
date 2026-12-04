@@ -204,6 +204,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
       s.closedReason?.kind === "pairingFailed" ||
       s.closedReason?.kind === "pairingUnavailable" ||
       s.closedReason?.kind === "hostKeyChanged");
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const toolbarRef = useRef<HTMLElement>(null);
   const revealed = useToolbarReveal(immersive, toolbarRef);
   // 菜单关掉后键盘回到远程画面（例如按 Esc 关掉画质面板后接着打字）
@@ -235,6 +236,36 @@ export function SessionView({ s }: { s: RemoteSession }) {
     s.focus();
   };
 
+  const live = s.state === "live";
+
+  useEffect(() => {
+    if (!live || !api.onDesktopDrag || !api.onDesktopDrop) {
+      setDropping(false);
+      return;
+    }
+    const unDrag = api.onDesktopDrag((dragging) => setDropping(dragging));
+    const unDrop = api.onDesktopDrop((paths) => {
+      setDropping(false);
+      if (s.offerPaths(paths)) setToast(t("session.filesOffered"));
+    });
+    return () => {
+      unDrag();
+      unDrop();
+    };
+  }, [live, s]);
+
+  const sendClipboardImage = async () => {
+    if (!api.localClipboardImage) return;
+    try {
+      const png = await api.localClipboardImage();
+      if (!png) return setToast(t("session.noClipImage"));
+      if (s.offerImage(png)) setToast(t("session.imageOffered"));
+    } catch (e) {
+      setToast(errorText(e));
+    }
+    s.focus();
+  };
+
   const typeClipboard = async () => {
     try {
       const text = await api.localClipboardText();
@@ -248,7 +279,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
   };
 
   const st = s.stats;
-  const live = s.state === "live";
   const MouseIcon = MOUSE_ICONS[s.mouseMode];
   // 同时看着好几个显示器（多屏）
   const showingAll = s.allDisplays && s.shown.length > 1;
@@ -517,8 +547,46 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     <span className="muted small block">{t("session.clipTypeHint")}</span>
                   </span>
                 </button>
+                {api.localClipboardImage && (
+                  <button
+                    className="dd-item"
+                    onClick={() => {
+                      closeMenu();
+                      void sendClipboardImage();
+                    }}
+                  >
+                    <span>
+                      {t("session.sendClipImage")}
+                      <span className="muted small block">{t("session.sendClipImageHint")}</span>
+                    </span>
+                  </button>
+                )}
+                <button
+                  className="dd-item"
+                  onClick={() => {
+                    closeMenu();
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <span>
+                    {t("session.sendFiles")}
+                    <span className="muted small block">{t("session.sendFilesHint")}</span>
+                  </span>
+                </button>
               </Dropdown>
             )}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const files = LocalFiles.fromFileList(e.target.files);
+                e.target.value = "";
+                if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
+                s.focus();
+              }}
+            />
           </div>
           <div className="menu-anchor">
             <button
@@ -808,6 +876,26 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
         )}
         {live && s.gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}
+        {s.remoteImage && (
+          <div className="files-bar">
+            <span className="files-bar-text">{t("session.remoteImage")}</span>
+            <button
+              className="primary-btn small"
+              onClick={async () => {
+                if (await s.handleRemoteImage("copy")) setToast(t("session.imageCopied"));
+                else setToast(t("problem.clipboardBlocked"));
+              }}
+            >
+              {t("session.copyImage")}
+            </button>
+            <button className="ghost-btn small" onClick={() => void s.handleRemoteImage("download")}>
+              {t("session.download")}
+            </button>
+            <button className="ghost-btn small" onClick={() => s.dismissRemoteImage()}>
+              ✕
+            </button>
+          </div>
+        )}
         {s.remoteFiles && (
           <div className="files-bar">
             <span className="files-bar-text">

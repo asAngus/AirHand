@@ -399,3 +399,22 @@ test("Worker：发不出去的积压太多就断开", () => {
   assert.deepEqual(ws.sent, []);
   assert.equal(ws.closed[0], 1013);
 });
+
+test("offerImage 发二进制帧 [4, sid, png...]；offerPaths 发控制面调用", async () => {
+  const h = linkHarness();
+  await tick();
+  await assert.rejects(h.link.offerImage(7, Uint8Array.of(1, 2)), (e: any) => e === h.LOST);
+  h.fromWorker({ t: "open" });
+
+  const png = Uint8Array.of(0x89, 0x50, 0x4e, 0x47);
+  await h.link.offerImage(0x01020304, png);
+  const bin = h.posted.at(-1);
+  assert.equal(bin.t, "binary");
+  assert.deepEqual([...new Uint8Array(bin.data)], [4, 4, 3, 2, 1, 0x89, 0x50, 0x4e, 0x47]);
+
+  const p = h.link.offerPaths(9, ["/tmp/a.png"]);
+  const call = h.sent().at(-1);
+  assert.deepEqual(call, { id: call.id, cmd: "offerPaths", sid: 9, paths: ["/tmp/a.png"] });
+  h.text({ type: "reply", id: call.id, ok: null });
+  await p;
+});

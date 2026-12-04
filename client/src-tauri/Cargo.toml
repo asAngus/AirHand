@@ -37,7 +37,8 @@ rand = "0.9"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+png = "0.18"
 # 编码：OpenH264（屏幕内容模式），YUV 转换与缩放均使用 SIMD
 bytes = "1"
 openh264 = "0.9"

@@ -65,6 +65,18 @@ export class LocalFiles {
     this.roots = roots;
   }
 
+  /** 从 `<input type="file">` 选中的文件列表构造（没有时为 null） */
+  static fromFileList(list: FileList | null): LocalFiles | null {
+    if (!list || list.length === 0) return null;
+    const roots = new Map<string, Node>();
+    for (const file of Array.from(list)) {
+      if (validName(file.name) && !roots.has(file.name)) {
+        roots.set(file.name, { kind: "file", name: file.name, file, entry: null, size: file.size, mtime: file.lastModified });
+      }
+    }
+    return roots.size > 0 ? new LocalFiles(roots) : null;
+  }
+
   /**
    * 粘贴、拖放带来的文件（要在事件里同步地调用：事件结束后 DataTransfer 就空了）。目录只有拖放才拿得到。
    * 一个都没有时为 null
@@ -139,6 +151,64 @@ export class LocalFiles {
     if (!file) throw "notFound";
     if (file.size !== n.size) throw "changed";
     return new Uint8Array(await file.slice(offset, offset + len).arrayBuffer());
+  }
+}
+
+/**
+ * 区分浏览器 `paste` 事件里的"剪贴板位图图片"（截图 / 网页复制图片）和"从文件管理器复制的磁盘文件"。
+ * 必须在事件处理器内同步调用（事件结束后 `DataTransfer` 会被清空）。
+ */
+export function extractPastePayload(dt: DataTransfer | null): { files: LocalFiles | null; image: File | null } {
+  if (!dt) return { files: null, image: null };
+  const fileItems = Array.from(dt.items).filter((i) => i.kind === "file");
+  if (fileItems.length === 1) {
+    const item = fileItems[0];
+    const entry = item.webkitGetAsEntry?.() ?? null;
+    const file = entry?.isDirectory ? null : item.getAsFile();
+    const hasUriList = dt.types.includes("text/uri-list");
+    if (
+      file &&
+      !hasUriList &&
+      file.type.startsWith("image/") &&
+      (file.name === "" || file.name === "image.png")
+    ) {
+      return { files: null, image: file };
+    }
+  }
+  return { files: LocalFiles.fromDataTransfer(dt), image: null };
+}
+
+/** 把任意浏览器图片 Blob（如 JPEG / WebP / PNG）规范化为 PNG 字节；失败返回 null */
+export async function blobToPngBytes(blob: Blob): Promise<Uint8Array | null> {
+  if (blob.type === "image/png") {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    return bytes.length > 0 ? bytes : null;
+  }
+  if (typeof createImageBitmap !== "function") return null;
+  const bmp = await createImageBitmap(blob).catch(() => null);
+  if (!bmp) return null;
+  try {
+    if (typeof OffscreenCanvas !== "undefined") {
+      const canvas = new OffscreenCanvas(bmp.width, bmp.height);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(bmp, 0, 0);
+      const png = await canvas.convertToBlob({ type: "image/png" });
+      return new Uint8Array(await png.arrayBuffer());
+    }
+    if (typeof document !== "undefined") {
+      const canvas = document.createElement("canvas");
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(bmp, 0, 0);
+      const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      return png ? new Uint8Array(await png.arrayBuffer()) : null;
+    }
+    return null;
+  } finally {
+    bmp.close();
   }
 }
 
@@ -282,6 +352,34 @@ export async function download(
   const first = items[0]?.path[0] ?? "files";
   save(zip.finish(), `${items.length === 1 ? first : "airhand-files"}.zip`);
   return true;
+}
+
+/** 一次拉取单个远程文件完整字节（例如剪贴板图片） */
+export async function readAllBytes(
+  api: Pick<Backend, "remoteRead" | "remoteClose">,
+  sid: number,
+  clip: number,
+  name: string,
+  size: number,
+): Promise<Uint8Array> {
+  const out = new Uint8Array(size);
+  let offset = 0;
+  await fetchFile(
+    api as Backend,
+    sid,
+    clip,
+    { path: [name], kind: "file", size, mtime: null },
+    async (chunk) => {
+      out.set(chunk, offset);
+      offset += chunk.length;
+    },
+    () => {},
+  );
+  return offset === size ? out : out.subarray(0, offset);
+}
+
+export function saveBlob(blob: Blob, name: string) {
+  save(blob, name);
 }
 
 function save(blob: Blob, name: string) {

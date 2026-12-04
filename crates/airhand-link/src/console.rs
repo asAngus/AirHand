@@ -69,8 +69,8 @@ use crate::{LinkConfig, Problem, ServerState};
 use airhand_proto::files::{FileEntry, FileError};
 use std::collections::HashMap;
 
-/// 控制台发来的单条消息上限（剪贴板文本最多 1 MiB，JSON 转义后可能变大）
-pub const MAX_MESSAGE: usize = 4 << 20;
+/// 控制台发来的单条消息上限（剪贴板图片最多 16 MiB PNG）
+pub const MAX_MESSAGE: usize = 18 << 20;
 /// 发往控制台的消息最多排这么多条、这么多字节。被控端的在途帧控制让画面不会积压，
 /// 排满了说明控制台那边已经停止接收（例如电脑睡眠了），直接断开
 const OUTBOX: usize = 1024;
@@ -88,6 +88,8 @@ const BINARY_ACK: u8 = 1;
 const BINARY_MIC: u8 = 2;
 /// 二进制消息的类型：控制台这边复制的文件的内容（见模块说明的"剪贴板里的文件"）
 const BINARY_FILE: u8 = 3;
+/// 二进制消息的类型：控制台粘贴或发送的剪贴板图片（PNG）
+const BINARY_IMAGE: u8 = 4;
 /// 服务 → 控制台的二进制消息里，这个通道号是剪贴板里的文件的内容（控制台不会把它选做会话的通道）
 pub const FILE_CHANNEL: u32 = u32::MAX;
 /// 文件的内容里"没有错误"
@@ -144,12 +146,21 @@ pub fn parse_ack(b: &[u8]) -> Option<(u32, u8, u32)> {
     ))
 }
 
-/// 控制台发来的麦克风声音包 `2u8 | sid u32 LE | 声音包` → `(sid, 声音包)`（声音包对不对由会话检查）
-pub fn parse_mic(b: &Bytes) -> Option<(u32, Bytes)> {
-    let [BINARY_MIC, s0, s1, s2, s3, ..] = **b else {
+fn parse_sid_payload(tag: u8, b: &Bytes) -> Option<(u32, Bytes)> {
+    let [kind, s0, s1, s2, s3, ..] = **b else {
         return None;
     };
-    Some((u32::from_le_bytes([s0, s1, s2, s3]), b.slice(5..)))
+    (kind == tag).then(|| (u32::from_le_bytes([s0, s1, s2, s3]), b.slice(5..)))
+}
+
+/// 控制台发来的麦克风声音包 `2u8 | sid u32 LE | 声音包` → `(sid, 声音包)`（声音包对不对由会话检查）
+pub fn parse_mic(b: &Bytes) -> Option<(u32, Bytes)> {
+    parse_sid_payload(BINARY_MIC, b)
+}
+
+/// 控制台发来的剪贴板图片 `4u8 | sid u32 LE | PNG` → `(sid, PNG)`
+pub fn parse_image(b: &Bytes) -> Option<(u32, Bytes)> {
+    parse_sid_payload(BINARY_IMAGE, b)
 }
 
 /// 控制台发来的文件内容 `3u8 | req u32 LE | 错误 u32 LE | 数据` → `(req, 结果)`
@@ -202,6 +213,11 @@ pub enum Call {
     OfferFiles {
         sid: u32,
         items: Vec<FileEntry>,
+    },
+    /// 桌面控制台把拖放到窗口里的本地路径公告给被控端（仅桌面版允许）
+    OfferPaths {
+        sid: u32,
+        paths: Vec<std::path::PathBuf>,
     },
     /// 回答服务的 `fileList`
     FileListed {
@@ -386,6 +402,8 @@ where
                         let _ = console.svc.mic(sid, packet);
                     } else if let Some((req, data)) = parse_file(&b) {
                         console.local.reply(req, Reply::Data(data));
+                    } else if let Some((sid, png)) = parse_image(&b) {
+                        let _ = console.svc.offer_image(sid, png);
                     }
                 }
                 WsMessage::Close => return Ok(()),
@@ -685,6 +703,30 @@ impl Console {
                 self.svc
                     .offer_files(sid, Arc::new(files))
                     .map(|()| Value::Null)
+            }
+            Call::OfferPaths { sid, paths } => {
+                if self.clipboard.is_none() {
+                    return self.out.reply(
+                        req.id,
+                        Err(Problem::failed("local paths are only supported on desktop")),
+                    );
+                }
+                let svc = self.svc.clone();
+                let out = self.out.clone();
+                self.tasks.spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || crate::files::LocalFs::new(&paths))
+                        .await
+                        .map_err(Problem::failed)
+                        .and_then(|local| {
+                            if local.is_empty() {
+                                Ok(Value::Null)
+                            } else {
+                                svc.offer_files(sid, Arc::new(local)).map(|()| Value::Null)
+                            }
+                        });
+                    out.reply(req.id, r);
+                });
+                return;
             }
             Call::FileListed {
                 req: r,

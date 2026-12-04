@@ -5,17 +5,32 @@ import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 
 /** 网页版的剪贴板同步（会话部分在 console.ts，这里换成记录调用的假的） */
-function harness(writeText: (text: string) => Promise<void>) {
+function harness(
+  writeText: (text: string) => Promise<void>,
+  opts: {
+    write?: (items: unknown[]) => Promise<void>;
+    readAllBytes?: (api: unknown, sid: number, clip: number, name: string, size: number) => Promise<Uint8Array>;
+  } = {},
+) {
   const source = fs.readFileSync(new URL("../src/lib/backend/web.ts", import.meta.url), "utf8")
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
   const js = stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nglobalThis.WebConsole = WebConsole;";
   const commands: any[] = [];
+  const offeredImages: Array<{ sid: number; png: Uint8Array }> = [];
   const link: { events: ((ev: any) => void) | null; reply: Promise<any> } = { events: null, reply: Promise.resolve({ sid: 7 }) };
   const sandbox: any = {
     document: { hasFocus: () => true },
-    navigator: { clipboard: { writeText } },
+    Blob,
+    ClipboardItem: class {
+      data: Record<string, Blob>;
+      constructor(data: Record<string, Blob>) { this.data = data; }
+    },
+    readAllBytes: opts.readAllBytes ?? (async () => new Uint8Array()),
+    blobToPngBytes: async (b: Blob) => new Uint8Array(await b.arrayBuffer()),
+    navigator: { clipboard: { writeText, write: opts.write } },
     ConsoleLink: class {
       command(c: any) { commands.push(c); return Promise.resolve(); }
+      offerImage(sid: number, png: Uint8Array) { offeredImages.push({ sid, png }); return Promise.resolve(); }
       connect(_code: string, _opts: unknown, _view: unknown, events: (ev: any) => void) {
         link.events = events;
         return link.reply;
@@ -25,10 +40,10 @@ function harness(writeText: (text: string) => Promise<void>) {
   vm.runInNewContext(js, sandbox);
   const backend = Object.create(sandbox.WebConsole.prototype);
   Object.assign(backend, {
-    clipSeen: null, clipToWrite: null, clipBusy: false, clipRevision: 0, clipWriteTask: null,
+    clipSeen: null, clipImageSeen: null, clipToWrite: null, clipBusy: false, clipRevision: 0, clipWriteTask: null,
     clips: new Set(),
   });
-  return { backend, commands, link };
+  return { backend, commands, offeredImages, link };
 }
 
 function deferred() {
@@ -127,4 +142,40 @@ test("the remote clipboard goes to the browser, local changes go to sessions tha
   link.events!({ type: "closed", reason: { kind: "hostEnded" }, retry: false });
   assert.equal(events.at(-1).type, "closed");
   assert.equal(backend.clips.size, 0);
+});
+
+test("clipboard image syncs both ways via WebConsole", async () => {
+  const png = new Uint8Array([137, 80, 78, 71]);
+  const written: any[] = [];
+  let allowWrite = true;
+  const { backend, offeredImages, link } = harness(async () => {}, {
+    write: async (items) => {
+      if (!allowWrite) throw new Error("blocked");
+      written.push(items);
+    },
+    readAllBytes: async () => png,
+  });
+  const events: any[] = [];
+  await backend.connect("123456", {}, {}, (ev: any) => events.push(ev), true);
+
+  // 允许写入时：自动写进浏览器剪贴板，不打扰界面
+  link.events!({ type: "clipboardImage", clip: 2, size: png.length });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(written.length, 1);
+  assert.deepEqual(events, []);
+
+  // 浏览器拒绝静默写入时：转交给界面提示复制/下载
+  allowWrite = false;
+  link.events!({ type: "clipboardImage", clip: 3, size: png.length });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events, [{ type: "clipboardImage", clip: 3, size: png.length }]);
+
+  // 本机剪贴板出现新图片时：自动发往被控端
+  const nextPng = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+  backend.readClipboard = async () => "";
+  backend.readClipboardImage = async () => nextPng;
+  await backend.syncClipboard(false);
+  assert.equal(offeredImages.length, 1);
+  assert.equal(offeredImages[0].sid, 7);
+  assert.deepEqual(offeredImages[0].png, nextPng);
 });

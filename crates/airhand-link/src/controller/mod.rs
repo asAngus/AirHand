@@ -89,7 +89,7 @@ use airhand_proto::framing;
 use airhand_proto::handshake::SEAL_OVERHEAD;
 use airhand_proto::media;
 use airhand_proto::session::{
-    ControllerMsg, InputEvent, MAX_CLIPBOARD_TEXT, QualitySettings, StreamView,
+    ControllerMsg, InputEvent, MAX_CLIPBOARD_IMAGE, MAX_CLIPBOARD_TEXT, QualitySettings, StreamView,
 };
 use airhand_proto::signal::{ClientMsg, ResumeToken, ServerMsg, SessionGrant, connect_outcome};
 use airhand_proto::{MAX_SIGNAL_MSG, Role};
@@ -148,6 +148,8 @@ pub enum Clip {
     Text(String),
     /// 复制了文件（用户选中的那几个路径，见 [`crate::files`]）
     Files(Vec<std::path::PathBuf>),
+    /// 复制了图片（PNG 编码字节）
+    Image(Vec<u8>),
 }
 
 /// 本机剪贴板的双向同步（桌面版；实现见客户端的 `clipboard.rs`）。
@@ -156,6 +158,10 @@ pub trait ClipboardSync: Send + 'static {
     fn poll(&mut self) -> Option<Clip>;
     /// 写入被控端复制的文本
     fn apply(&self, text: String);
+    /// 写入被控端复制的图片（PNG 字节）。默认不处理
+    fn apply_image(&self, png: Vec<u8>) {
+        let _ = png;
+    }
     /// 被控端复制了文件：放进本机剪贴板，本机有程序粘贴时才去取（见 [`crate::files`]）。放好了（放不了也要）调用
     /// [`RemoteOffer::ready`]。默认：这个平台放不了
     fn apply_files(&self, offer: RemoteOffer) {
@@ -721,6 +727,19 @@ impl ControllerService {
         Ok(())
     }
 
+    /// 界面这边复制或粘贴了图片（PNG 字节）：登记并经大块通道通知被控端通过文件通道拉取。
+    pub fn offer_image(&self, sid: u32, png: Bytes) -> Result<(), Problem> {
+        if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE {
+            return Err(Problem::failed("clipboard image is empty or too large"));
+        }
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        if let Some((clip, size)) = s.files.offer_bytes("clipboard.png", png) {
+            send_bulk(&s.bulk, &ControllerMsg::ClipboardImage { clip, size });
+        }
+        Ok(())
+    }
+
     /// 被控端剪贴板里最新的文件（网页版、Android：界面收到 [`SessionEvent::ClipboardFiles`] 之后从这里取）。
     /// 编号不是 `clip` 的（已经被新的取代了）不给
     pub fn remote_files(&self, sid: u32, clip: u32) -> Result<RemoteOffer, Problem> {
@@ -791,15 +810,19 @@ impl ControllerService {
     }
 }
 
+pub(super) fn send_bulk(bulk: &mpsc::Sender<Bytes>, msg: &ControllerMsg) {
+    let encoded = framing::encode_with_spare(msg, SEAL_OVERHEAD);
+    if let Err(mpsc::error::TrySendError::Full(_)) = bulk.try_send(Bytes::from(encoded)) {
+        warn!("the clipboard lane is busy (slow network), dropped this clipboard update");
+    }
+}
+
 /// 把剪贴板文本排进大块通道（见 [`Command::Clipboard`]）。太大的、空的不发；前面还排着好几次没发完时丢掉这一次
 fn send_clipboard(bulk: &mpsc::Sender<Bytes>, text: String) {
     if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT {
         return;
     }
-    let msg = framing::encode_with_spare(&ControllerMsg::Clipboard { text }, SEAL_OVERHEAD);
-    if let Err(mpsc::error::TrySendError::Full(_)) = bulk.try_send(Bytes::from(msg)) {
-        warn!("the clipboard lane is busy (slow network), dropped this clipboard update");
-    }
+    send_bulk(bulk, &ControllerMsg::Clipboard { text });
 }
 
 /// 等待连接结果时与服务器的连接断了

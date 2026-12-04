@@ -43,7 +43,7 @@ import {
   type FileEntry,
   type FileError,
 } from "./api";
-import { download as downloadFiles, LocalFiles } from "./files";
+import { blobToPngBytes, download as downloadFiles, extractPastePayload, LocalFiles, readAllBytes, saveBlob } from "./files";
 import * as media from "./media";
 import { AudioOutput } from "./audio";
 import { MicCapture, type MicError } from "./mic";
@@ -184,6 +184,8 @@ export class RemoteSession implements GamepadTarget {
   gamepadEnabled = true;
   /** 对方复制的文件（网页版：等用户点下载，见 files.ts）；没有时为 null */
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
+  /** 对方复制的图片（网页版：无法自动写入浏览器剪贴板时提示复制/下载）；没有时为 null */
+  remoteImage: { clip: number; size: number } | null = null;
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
   download: { done: number; total: number } | null = null;
   /** 音画同步统计（约每秒更新） */
@@ -379,12 +381,18 @@ export class RemoteSession implements GamepadTarget {
       this.emit();
       this.onInputSettingsChange?.(this);
     };
-    // 网页版：在画面上按粘贴键时，浏览器给的剪贴板里有这里复制的文件就先公告给对方（见 files.ts），粘贴键随后才发。
+    // 网页版：在画面上按粘贴键时，浏览器给的剪贴板里有图片或文件就先发给对方（见 files.ts），粘贴键随后才发。
     // 桌面版的本机剪贴板由 Rust 端自己同步
     if (api.kind === "web") {
       input.onPaste = (e) => {
-        const files = LocalFiles.fromDataTransfer(e.clipboardData);
-        if (files && this.offerFiles(files)) e.preventDefault();
+        if (this.sid === null || !this.clipboardSync) return;
+        const { files, image } = extractPastePayload(e.clipboardData);
+        if (image) {
+          e.preventDefault();
+          return this.offerImageFile(image);
+        } else if (files && this.offerFiles(files)) {
+          e.preventDefault();
+        }
       };
     }
     return input;
@@ -717,7 +725,12 @@ export class RemoteSession implements GamepadTarget {
         gamepads.rumble(this, ev.pad, ev.large, ev.small);
         return;
       case "clipboardFiles":
+        this.remoteImage = null;
         this.remoteFiles = { clip: ev.clip, items: ev.items };
+        break;
+      case "clipboardImage":
+        this.remoteFiles = null;
+        this.remoteImage = { clip: ev.clip, size: ev.size };
         break;
       case "fileError":
         this.notice = { kind: "fileError", name: ev.name, error: ev.error };
@@ -1626,6 +1639,63 @@ export class RemoteSession implements GamepadTarget {
       this.emit();
     });
     return true;
+  }
+
+  /** 发送剪贴板图片（PNG 字节）到对方剪贴板 */
+  offerImage(png: Uint8Array): boolean {
+    if (this.sid === null || !this.clipboardSync || png.length === 0) return false;
+    api.offerImage(this.sid, png).catch((e) => {
+      console.warn("can't offer the clipboard image", e);
+    });
+    return true;
+  }
+
+  /** 把浏览器里的图片 Blob / File 规范化为 PNG 并发送到对方剪贴板 */
+  async offerImageFile(file: Blob): Promise<boolean> {
+    const png = await blobToPngBytes(file);
+    if (!png) return false;
+    return this.offerImage(png);
+  }
+
+  /** 桌面版：把拖放到窗口里的本机路径公告给对方剪贴板 */
+  offerPaths(paths: string[]): boolean {
+    if (this.sid === null || !this.clipboardSync || paths.length === 0 || !api.offerPaths) return false;
+    api.offerPaths(this.sid, paths).catch((e) => {
+      this.notice = { kind: "filesUnsupported" };
+      console.warn("can't offer the dropped paths", e);
+      this.emit();
+    });
+    return true;
+  }
+
+  /** 网页版：在用户点击操作内把对方复制的图片写入浏览器剪贴板或下载保存 */
+  async handleRemoteImage(mode: "copy" | "download"): Promise<boolean> {
+    const img = this.remoteImage;
+    if (!img || this.sid === null) return false;
+    try {
+      const png = await readAllBytes(api, this.sid, img.clip, "clipboard.png", img.size);
+      if (mode === "copy") {
+        const wrote = (await api.writeClipboardImage?.(png)) ?? false;
+        if (wrote && this.remoteImage === img) this.remoteImage = null;
+        this.emit();
+        return wrote;
+      }
+      const copy = new Uint8Array(png.length);
+      copy.set(png);
+      saveBlob(new Blob([copy], { type: "image/png" }), "clipboard.png");
+      if (this.remoteImage === img) this.remoteImage = null;
+      this.emit();
+      return true;
+    } catch (e) {
+      this.notice = { kind: "fileError", name: "clipboard.png", error: typeof e === "string" ? (e as FileError) : "io" };
+      this.emit();
+      return false;
+    }
+  }
+
+  dismissRemoteImage() {
+    this.remoteImage = null;
+    this.emit();
   }
 
   /** 把对方复制的文件（remoteFiles）取下来 */

@@ -18,8 +18,8 @@ use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
     ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, GamepadSupport,
-    HostMsg, MAX_GAMEPADS, MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction,
-    VideoReport,
+    HostMsg, MAX_CLIPBOARD_IMAGE, MAX_GAMEPADS, MicState, Notice, Platform, PrivacyState,
+    REPORT_EVERY, SystemAction, VideoReport,
 };
 use airhand_proto::{MAX_STREAMS, datagram};
 use anyhow::Result;
@@ -29,7 +29,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::{CLIPBOARD_POLL, Clip, ClipboardSync, send_clipboard};
+use super::{CLIPBOARD_POLL, Clip, ClipboardSync, send_bulk, send_clipboard};
 use crate::Problem;
 use crate::clock::now_us;
 use crate::files::{Files, LocalFs, RemoteOffer};
@@ -290,6 +290,9 @@ pub enum SessionEvent {
     /// 被控端复制了文件（只发给浏览器、Android，见 [`super::Frontend::Browser`]；桌面版直接放进本机剪贴板）：
     /// 用户选中的那几项。界面要内容时从 [`super::ControllerService::remote_files`] 取（编号是 `clip`）
     ClipboardFiles { clip: u32, items: Vec<FileEntry> },
+    /// 被控端复制了图片（PNG，只发给浏览器；桌面版直接写入本机剪贴板）。
+    /// 界面通过 `remoteRead`（`path: ["clipboard.png"]`）拉取字节后写入浏览器剪贴板
+    ClipboardImage { clip: u32, size: u64 },
     /// 剪贴板里的文件传不了（被控端那边的、本机这边的）：`name` 是哪个文件，`error` 是为什么
     /// （例如只能走中转、又超过了服务器允许的大小），界面按自己的语言显示
     FileError { name: String, error: FileError },
@@ -766,6 +769,41 @@ pub(super) async fn run(
                 }
                 // 对方版本新增的文件消息：跳过
                 HostMsg::Files(None) => {}
+                HostMsg::ClipboardImage { clip: clip_id, size } => {
+                    let offer = files_in.register_remote_bytes(clip_id, "clipboard.png", size);
+                    *remote.lock().unwrap() = Some(offer.clone());
+                    match &clip_in {
+                        Some((clip, enabled)) => {
+                            if !enabled.load(Ordering::Relaxed) {
+                                offer.ready();
+                            } else {
+                                let clip = clip.clone();
+                                let enabled = enabled.clone();
+                                tokio::spawn(async move {
+                                    if let Some(png) = Files::fetch_bytes(
+                                        &offer,
+                                        "clipboard.png",
+                                        size,
+                                        MAX_CLIPBOARD_IMAGE,
+                                    )
+                                    .await
+                                        && enabled.load(Ordering::Relaxed)
+                                        && offer.is_current()
+                                    {
+                                        clip.lock().unwrap().apply_image(png);
+                                    }
+                                });
+                            }
+                        }
+                        None => {
+                            let _ = out.event(SessionEvent::ClipboardImage {
+                                clip: offer.clip(),
+                                size,
+                            });
+                            offer.ready();
+                        }
+                    }
+                }
                 HostMsg::Bye(reason) => {
                     if let ByeReason::Unknown(n) = reason {
                         info!(
@@ -931,6 +969,15 @@ pub(super) async fn run(
                         && !local.is_empty()
                     {
                         files_out.offer(Arc::new(local));
+                    }
+                }
+                Clip::Image(png) => {
+                    if !png.is_empty()
+                        && png.len() <= MAX_CLIPBOARD_IMAGE
+                        && let Some((clip, size)) =
+                            files_out.offer_bytes("clipboard.png", Bytes::from(png))
+                    {
+                        send_bulk(&bulk_tx, &ControllerMsg::ClipboardImage { clip, size });
                     }
                 }
             }

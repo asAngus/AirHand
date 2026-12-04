@@ -78,6 +78,8 @@ type Incoming =
 
 /** 二进制消息的类型：这里复制的文件的内容（console.rs 的 BINARY_FILE） */
 const BINARY_FILE = 3;
+/** 二进制消息的类型：粘贴/发送的剪贴板图片（console.rs 的 BINARY_IMAGE） */
+const BINARY_IMAGE = 4;
 const NO_ERROR = 0xffffffff;
 /** 最多记着这么多次复制的文件（最新的和之前的：被控端可能还在从之前的那次复制） */
 const KEEP_LOCAL = 2;
@@ -440,6 +442,20 @@ export class ConsoleLink {
     this.local.push(files);
     while (this.local.length > KEEP_LOCAL) this.local.shift();
     await this.call<void>("offerFiles", { sid, items: files.items() });
+  }
+
+  async offerImage(sid: number, png: Uint8Array): Promise<void> {
+    if (!this.connected) return Promise.reject(LOST);
+    const buf = new ArrayBuffer(5 + png.length);
+    const dv = new DataView(buf);
+    dv.setUint8(0, BINARY_IMAGE);
+    dv.setUint32(1, sid, true);
+    new Uint8Array(buf, 5).set(png);
+    this.post({ t: "binary", data: buf }, [buf]);
+  }
+
+  async offerPaths(sid: number, paths: string[]): Promise<void> {
+    await this.call<void>("offerPaths", { sid, paths });
   }
 
   async remoteList(sid: number, clip: number, path: string[], recursive: boolean): Promise<FileEntry[]> {

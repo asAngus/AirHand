@@ -280,8 +280,10 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Audio { enabled } => Request::Audio(enabled),
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
         ControllerMsg::Privacy { on } => Request::Privacy(on),
-        // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）
-        ControllerMsg::Direct(_) | ControllerMsg::Files(_) => return None,
+        // 直连的回答交给直连任务，剪贴板里的文件和图片交给 Files（都在读任务里）
+        ControllerMsg::Direct(_)
+        | ControllerMsg::Files(_)
+        | ControllerMsg::ClipboardImage { .. } => return None,
     })
 }
 
@@ -643,6 +645,26 @@ async fn read_all(r: Readers) -> Result<()> {
     let bulk = async {
         while let Some(m) = next_msg::<ControllerMsg>(&mut bulk, SessionLane::Bulk).await? {
             express.heard();
+            if let ControllerMsg::ClipboardImage { clip, size } = m {
+                if let Some(f) = &files {
+                    let offer = f.register_remote_bytes(clip, "clipboard.png", size);
+                    let tx = bulk_tx.clone();
+                    tokio::spawn(async move {
+                        if let Some(png) = crate::files::Files::fetch_bytes(
+                            &offer,
+                            "clipboard.png",
+                            size,
+                            airhand_proto::session::MAX_CLIPBOARD_IMAGE,
+                        )
+                        .await
+                            && offer.is_current()
+                        {
+                            let _ = tx.send(Request::ClipboardImage(png)).await;
+                        }
+                    });
+                }
+                continue;
+            }
             let r = match files_msg(&m) {
                 Some(r) => r,
                 None => request(m),

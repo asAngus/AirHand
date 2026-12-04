@@ -22,7 +22,8 @@ mod serve;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use airhand_proto::files::{FileEntry, FileError, FileMsg};
+use airhand_proto::files::{FileEntry, FileError, FileKind, FileMsg};
+use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
@@ -33,7 +34,7 @@ use crate::tasks::OwnedTask;
 
 pub use airhand_proto::files::{MAX_FETCHES, MAX_SERVING, WINDOW};
 pub use fetch::{RemoteFile, RemoteOffer};
-pub use local::LocalFs;
+pub use local::{LocalFs, MemoryFile};
 
 /// 把文件消息发给对方。被控端经它的 `Outbox`，控制端经命令队列（控制通道）和大块通道
 pub trait Peer: Send + Sync + 'static {
@@ -131,6 +132,36 @@ impl Files {
     /// 一项都没有时不公告（`None`）
     pub fn offer(&self, provider: Arc<dyn Provider>) -> Option<u32> {
         serve::offer(&self.0, provider)
+    }
+
+    /// 登记内存中的单份数据（如剪贴板图片），返回 `(clip, size)` 供上层经大块通道通知对方。
+    pub fn offer_bytes(&self, name: &str, data: Bytes) -> Option<(u32, u64)> {
+        serve::offer_bytes(&self.0, name, data)
+    }
+
+    /// 登记对端发来的剪贴板图片元数据，返回可用于流式读取及回发 `Ready` 的 [`RemoteOffer`]。
+    pub fn register_remote_bytes(&self, clip: u32, name: &str, size: u64) -> RemoteOffer {
+        fetch::offered(
+            &self.0,
+            clip,
+            vec![FileEntry {
+                path: vec![name.to_string()],
+                kind: FileKind::File,
+                size,
+                mtime: None,
+                target: None,
+            }],
+        )
+    }
+
+    /// 按 [`RemoteOffer`] 流式拉取单个内存文件（如剪贴板图片），完成后自动回复 `Ready`。
+    pub async fn fetch_bytes(
+        offer: &RemoteOffer,
+        name: &str,
+        size: u64,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        fetch::read_all_bytes(offer, name, size, max_bytes).await
     }
 
     /// 本机剪贴板换成了别的（文字、清空了）：之前的公告不再是最新的（正在取的照样给完）

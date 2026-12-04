@@ -393,6 +393,8 @@ export type SessionEvent =
   | { type: "rumble"; pad: number; large: number; small: number }
   /** 被控端复制了文件（只有网页版会收到；桌面版直接放进本机剪贴板）：要内容时用 remoteList / remoteRead 取 */
   | { type: "clipboardFiles"; clip: number; items: FileEntry[] }
+  /** 被控端复制了图片（只有网页版在无法静默写入浏览器剪贴板时会交给界面提示复制/下载） */
+  | { type: "clipboardImage"; clip: number; size: number }
   /** 剪贴板里的文件传不了（被控端那边的、这边的）：哪个文件、为什么 */
   | { type: "fileError"; name: string; error: FileError }
   | { type: "closed"; reason: Problem; retry: boolean };
@@ -495,6 +497,10 @@ export interface Backend {
   command(c: Command): Promise<void>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */
   localClipboardText(): Promise<string>;
+  /** 网页版：用户点击发送剪贴板图片时读取本机剪贴板图片并转为 PNG */
+  localClipboardImage?(): Promise<Uint8Array | null>;
+  /** 网页版：把 PNG 写入浏览器剪贴板，返回是否写入成功 */
+  writeClipboardImage?(png: Uint8Array): Promise<boolean>;
   /** 切换界面语言（桌面版同时作用于托盘菜单） */
   setLanguage(lang: Lang): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
@@ -522,6 +528,14 @@ export interface Backend {
    * （由 `files` 读）；桌面版的本机剪贴板由 Rust 端自己同步，只有拖放走这里
    */
   offerFiles(sid: number, files: LocalFiles): Promise<void>;
+  /** 粘贴或发送剪贴板图片（PNG 字节）到被控端剪贴板 */
+  offerImage(sid: number, png: Uint8Array): Promise<void>;
+  /** 桌面版：把拖放到窗口的本机路径公告给被控端 */
+  offerPaths?(sid: number, paths: string[]): Promise<void>;
+  /** 桌面版：监听拖文件进入/离开窗口 */
+  onDesktopDrag?(cb: (dragging: boolean) => void): () => void;
+  /** 桌面版：监听文件拖放到窗口 */
+  onDesktopDrop?(cb: (paths: string[]) => void): () => void;
   /** 被控端复制的文件（clipboardFiles 事件）：列出目录 */
   remoteList(sid: number, clip: number, path: string[], recursive: boolean): Promise<FileEntry[]>;
   /** 被控端复制的文件：从 offset 开始最多读 len 字节（`file` 是这边选的编号，一个文件一个；读完了 remoteClose） */

@@ -267,7 +267,6 @@ fn show_console_window(app: &AppHandle) {
             .min_inner_size(820.0, 560.0)
             .center()
             .incognito(true)
-            .disable_drag_drop_handler()
             .background_color(tauri::window::Color(9, 11, 16, 255))
             .theme(Some(tauri::Theme::Dark));
         // 无边框：标题栏就是控制台顶部的标签栏（拖动、双击最大化、窗口按钮都由界面处理）。
@@ -1017,8 +1016,22 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == CONSOLE && matches!(event, WindowEvent::Destroyed) {
-                on_console_destroyed(window.app_handle());
+            if window.label() != CONSOLE {
+                return;
+            }
+            match event {
+                WindowEvent::Destroyed => on_console_destroyed(window.app_handle()),
+                WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. }) => {
+                    let _ = window.emit("desktop-file-drag", true);
+                }
+                WindowEvent::DragDrop(tauri::DragDropEvent::Leave) => {
+                    let _ = window.emit("desktop-file-drag", false);
+                }
+                WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                    let _ = window.emit("desktop-file-drag", false);
+                    let _ = window.emit("desktop-file-drop", paths);
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())

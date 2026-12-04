@@ -386,3 +386,25 @@ async fn blocking_reads_from_a_platform_thread() {
         .unwrap();
     assert!(got == data);
 }
+
+/// 剪贴板图片（内存字节）：通过 offer_bytes / register_remote_bytes / fetch_bytes 走文件通道完整传输并回复 Ready
+#[tokio::test]
+async fn memory_bytes_travel_over_file_lane_and_send_ready() {
+    let payload = content((WINDOW as usize) / 2 + 123, 33);
+    let pair = pair(None).await;
+    let (clip, size) = pair
+        .giver
+        .offer_bytes("clipboard.png", Bytes::from(payload.clone()))
+        .unwrap();
+    assert_eq!(size, payload.len() as u64);
+    assert!(pair.giver.awaiting_ready());
+
+    let offer = pair
+        .taker
+        .register_remote_bytes(clip, "clipboard.png", size);
+    let got = Files::fetch_bytes(&offer, "clipboard.png", size, 8 << 20)
+        .await
+        .expect("image bytes fetched");
+    assert_eq!(got, payload);
+    assert!(pair.giver.await_ready(Duration::from_secs(5)).await);
+}

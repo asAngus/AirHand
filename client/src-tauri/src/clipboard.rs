@@ -14,8 +14,11 @@ use std::time::{Duration, Instant};
 
 use airhand_link::controller::Clip;
 use airhand_link::files::RemoteOffer;
-use airhand_proto::session::MAX_CLIPBOARD_TEXT;
+use airhand_proto::session::{MAX_CLIPBOARD_IMAGE, MAX_CLIPBOARD_TEXT};
 use tracing::{debug, info, warn};
+
+/// 解码后图片像素缓冲区的上限（128 MiB），防止异常 PNG 占用过大内存
+const MAX_DECODED_IMAGE: usize = 128 << 20;
 
 /// 轮询间隔（被控端与控制端相同）
 pub const POLL: Duration = airhand_link::controller::CLIPBOARD_POLL;
@@ -69,9 +72,85 @@ pub fn set_text(text: &str) -> Result<(), arboard::Error> {
     with_clipboard(|c| c.set_text(text))
 }
 
+fn get_image() -> Result<Option<Vec<u8>>, arboard::Error> {
+    match with_clipboard(|c| c.get_image()) {
+        Ok(img) => Ok(encode_png(&img)),
+        Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn set_image(width: usize, height: usize, rgba: &[u8]) -> Result<(), arboard::Error> {
+    with_clipboard(|c| {
+        c.set_image(arboard::ImageData {
+            width,
+            height,
+            bytes: std::borrow::Cow::Borrowed(rgba),
+        })
+    })
+}
+
+fn encode_png(img: &arboard::ImageData<'_>) -> Option<Vec<u8>> {
+    let expected = img.width.checked_mul(img.height)?.checked_mul(4)?;
+    if img.width == 0 || img.height == 0 || img.bytes.len() != expected {
+        return None;
+    }
+    let width = u32::try_from(img.width).ok()?;
+    let height = u32::try_from(img.height).ok()?;
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(&img.bytes).ok()?;
+    writer.finish().ok()?;
+    if out.len() > MAX_CLIPBOARD_IMAGE {
+        debug!(bytes = out.len(), "ignoring an oversized clipboard image");
+        return None;
+    }
+    Some(out)
+}
+
+fn decode_png(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let width = info.width as usize;
+    let height = info.height as usize;
+    let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+    if width == 0 || height == 0 || rgba_len > MAX_DECODED_IMAGE {
+        return None;
+    }
+    let buf_len = reader.output_buffer_size()?;
+    let mut raw = vec![0u8; buf_len];
+    let out = reader.next_frame(&mut raw).ok()?;
+    let data = &raw[..out.buffer_size()];
+    let rgba = match out.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Indexed => return None,
+    };
+    (rgba.len() == rgba_len).then_some((width, height, rgba))
+}
+
 fn hash(s: &str) -> u64 {
+    hash_bytes("text", s.as_bytes())
+}
+
+fn hash_bytes(tag: &str, bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
+    tag.hash(&mut h);
+    bytes.hash(&mut h);
     // 0 保留为"未同步"
     h.finish() | 1
 }
@@ -85,6 +164,7 @@ fn hash_clip(c: &Clip) -> u64 {
             paths.hash(&mut h);
             h.finish() | 1
         }
+        Clip::Image(png) => hash_bytes("image", png),
     }
 }
 
@@ -125,7 +205,7 @@ fn local_files() -> Result<Option<Vec<std::path::PathBuf>>, arboard::Error> {
     }
 }
 
-/// 剪贴板里是什么：复制的文件优先，不然是文本。自己放进去的对方的文件不算（见模块说明）
+/// 剪贴板里是什么：复制的文件优先，其次非空文本，再次图片。自己放进去的对方的文件不算（见模块说明）
 fn read_clip() -> Result<Option<Clip>, arboard::Error> {
     if crate::clipfiles::is_ours() {
         return Ok(None);
@@ -134,8 +214,11 @@ fn read_clip() -> Result<Option<Clip>, arboard::Error> {
         let read = get_files().and_then(|files| match files {
             Some(files) => Ok(Some(Clip::Files(files))),
             None => match get_text() {
-                Ok(t) => Ok(Some(Clip::Text(t))),
-                Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                Ok(t) if !t.is_empty() => Ok(Some(Clip::Text(t))),
+                Ok(_)
+                | Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => {
+                    Ok(get_image()?.map(Clip::Image))
+                }
                 Err(e) => Err(e),
             },
         });
@@ -149,9 +232,9 @@ fn read_clip() -> Result<Option<Clip>, arboard::Error> {
     unreachable!()
 }
 
-fn write_text(t: &str) -> bool {
+fn write_retry(mut f: impl FnMut() -> Result<(), arboard::Error>) -> bool {
     for _ in 0..3 {
-        if set_text(t).is_ok() {
+        if f().is_ok() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(40));
@@ -170,9 +253,20 @@ struct Writes {
     pending: Option<Update>,
 }
 
+enum WriteData {
+    Text(String),
+    Image {
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+}
+
 struct Update {
-    text: String,
+    data: WriteData,
+    hash: u64,
     synced: Weak<AtomicU64>,
+    applied_seq: Weak<AtomicU64>,
 }
 
 impl ClipboardWriter {
@@ -181,16 +275,24 @@ impl ClipboardWriter {
     }
 
     /// true 表示调用方需要启动唯一的写任务。
-    fn push(&self, text: String, synced: &Arc<AtomicU64>) -> bool {
+    fn push(
+        &self,
+        data: WriteData,
+        hash: u64,
+        synced: &Arc<AtomicU64>,
+        applied_seq: &Arc<AtomicU64>,
+    ) -> bool {
         let mut state = self.0.lock().unwrap();
         state.pending = Some(Update {
-            text,
+            data,
+            hash,
             synced: Arc::downgrade(synced),
+            applied_seq: Arc::downgrade(applied_seq),
         });
         !std::mem::replace(&mut state.running, true)
     }
 
-    fn drain(&self, mut write: impl FnMut(&str) -> bool) {
+    fn drain(&self, mut write: impl FnMut(&WriteData) -> bool, mut after_seq: impl FnMut() -> u32) {
         loop {
             let update = {
                 let mut state = self.0.lock().unwrap();
@@ -206,12 +308,26 @@ impl ClipboardWriter {
             let Some(synced) = update.synced.upgrade() else {
                 continue;
             };
-            if write(&update.text) {
-                synced.store(hash(&update.text), Ordering::Release);
+            if write(&update.data) {
+                synced.store(update.hash, Ordering::Release);
+                if let Some(applied_seq) = update.applied_seq.upgrade() {
+                    applied_seq.store((1u64 << 32) | u64::from(after_seq()), Ordering::Release);
+                }
             } else {
                 tracing::debug!("writing the clipboard failed");
             }
         }
+    }
+}
+
+fn write_data(data: &WriteData) -> bool {
+    match data {
+        WriteData::Text(t) => write_retry(|| set_text(t)),
+        WriteData::Image {
+            width,
+            height,
+            rgba,
+        } => write_retry(|| set_image(*width, *height, rgba)),
     }
 }
 
@@ -362,6 +478,7 @@ impl ClipboardReader {
                     clip.filter(|c| match c {
                         Clip::Text(t) => !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT,
                         Clip::Files(f) => !f.is_empty(),
+                        Clip::Image(img) => !img.is_empty() && img.len() <= MAX_CLIPBOARD_IMAGE,
                     })
                     .map(Arc::new)
                 });
@@ -386,6 +503,7 @@ fn reader() -> &'static ClipboardReader {
 pub struct ClipSync {
     last_seq: u32,
     synced: Arc<AtomicU64>,
+    applied_seq: Arc<AtomicU64>,
     /// 最近放进本机剪贴板的对方的文件：会话结束时还在剪贴板里的话拿掉
     applied: Mutex<Option<RemoteOffer>>,
 }
@@ -396,11 +514,12 @@ impl ClipSync {
         Self {
             last_seq: sequence(),
             synced: Arc::new(AtomicU64::new(0)),
+            applied_seq: Arc::new(AtomicU64::new(0)),
             applied: Mutex::new(None),
         }
     }
 
-    /// 本机剪贴板有新内容（文本、复制的文件，且不是对端刚写入的）时返回它。
+    /// 本机剪贴板有新内容（文本、图片、复制的文件，且不是对端刚写入的）时返回它。
     pub fn poll(&mut self) -> Option<Clip> {
         // 写入过程中不读取中间状态，否则 A、B 连续更新时会把短暂的 A 当成本机变化回传。
         if writer().busy() {
@@ -408,6 +527,10 @@ impl ClipSync {
         }
         let seq = sequence();
         if seq == self.last_seq {
+            return None;
+        }
+        if self.applied_seq.load(Ordering::Acquire) == ((1u64 << 32) | u64::from(seq)) {
+            self.last_seq = seq;
             return None;
         }
         let clip = reader().poll(seq, Instant::now(), read_clip)?;
@@ -427,8 +550,28 @@ impl ClipSync {
     pub fn apply_files(&self, offer: RemoteOffer) {
         // 之后本机再复制同样的东西也要同步过去
         self.synced.store(0, Ordering::Release);
+        self.applied_seq.store(0, Ordering::Release);
         *self.applied.lock().unwrap() = Some(offer.clone());
         crate::clipfiles::apply(offer);
+    }
+
+    fn withdraw_applied_files(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(offer) = self.applied.lock().unwrap().take() {
+            crate::clipfiles::withdraw(&offer);
+        }
+    }
+
+    fn enqueue_write(&self, data: WriteData, h: u64) {
+        self.withdraw_applied_files();
+        let writer = writer();
+        if !writer.busy() && self.synced.load(Ordering::Acquire) == h {
+            return;
+        }
+        if writer.push(data, h, &self.synced, &self.applied_seq) {
+            let writer = writer.clone();
+            tokio::task::spawn_blocking(move || writer.drain(write_data, sequence));
+        }
     }
 
     /// 串行写入对端的最新文本。只有写入成功才更新同步哈希；写入期间 poll 不回传中间状态。
@@ -436,18 +579,28 @@ impl ClipSync {
         if text.len() > MAX_CLIPBOARD_TEXT {
             return;
         }
-        #[cfg(target_os = "macos")]
-        if let Some(offer) = self.applied.lock().unwrap().take() {
-            crate::clipfiles::withdraw(&offer);
-        }
-        let writer = writer();
-        if !writer.busy() && self.synced.load(Ordering::Acquire) == hash(&text) {
+        let h = hash(&text);
+        self.enqueue_write(WriteData::Text(text), h);
+    }
+
+    /// 串行写入对端的最新图片（PNG 字节）。
+    pub fn apply_image(&self, png: Vec<u8>) {
+        if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE {
             return;
         }
-        if writer.push(text, &self.synced) {
-            let writer = writer.clone();
-            tokio::task::spawn_blocking(move || writer.drain(write_text));
-        }
+        let h = hash_bytes("image", &png);
+        let Some((width, height, rgba)) = decode_png(&png) else {
+            debug!("ignoring a malformed clipboard image");
+            return;
+        };
+        self.enqueue_write(
+            WriteData::Image {
+                width,
+                height,
+                rgba,
+            },
+            h,
+        );
     }
 }
 
@@ -459,6 +612,10 @@ impl airhand_link::controller::ClipboardSync for ClipSync {
 
     fn apply(&self, text: String) {
         ClipSync::apply(self, text)
+    }
+
+    fn apply_image(&self, png: Vec<u8>) {
+        ClipSync::apply_image(self, png)
     }
 
     fn apply_files(&self, offer: RemoteOffer) {
@@ -636,36 +793,75 @@ mod tests {
     fn clipboard_writes_are_serial_and_keep_only_the_latest_pending_value() {
         let writer = Arc::new(ClipboardWriter::default());
         let synced = Arc::new(AtomicU64::new(0));
-        assert!(writer.push("A".into(), &synced));
+        let applied_seq = Arc::new(AtomicU64::new(0));
+        assert!(writer.push(WriteData::Text("A".into()), hash("A"), &synced, &applied_seq));
         let (started, ready) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let w = writer.clone();
         let task = std::thread::spawn(move || {
             let mut written = Vec::new();
-            w.drain(|text| {
-                if text == "A" {
-                    started.send(()).unwrap();
-                    wait.recv().unwrap();
-                }
-                written.push(text.to_string());
-                true
-            });
+            w.drain(
+                |data| {
+                    let WriteData::Text(text) = data else {
+                        return false;
+                    };
+                    if text == "A" {
+                        started.send(()).unwrap();
+                        wait.recv().unwrap();
+                    }
+                    written.push(text.to_string());
+                    true
+                },
+                || 42,
+            );
             written
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(writer.busy());
-        assert!(!writer.push("B".into(), &synced));
-        assert!(!writer.push("C".into(), &synced));
+        assert!(!writer.push(WriteData::Text("B".into()), hash("B"), &synced, &applied_seq));
+        assert!(!writer.push(WriteData::Text("C".into()), hash("C"), &synced, &applied_seq));
         release.send(()).unwrap();
         assert_eq!(task.join().unwrap(), ["A", "C"]);
         assert_eq!(synced.load(Ordering::Acquire), hash("C"));
+        assert_eq!(applied_seq.load(Ordering::Acquire), (1u64 << 32) | 42);
         assert!(!writer.busy());
-        assert!(writer.push("failed".into(), &synced));
-        writer.drain(|_| false);
+        assert!(writer.push(
+            WriteData::Text("failed".into()),
+            hash("failed"),
+            &synced,
+            &applied_seq
+        ));
+        writer.drain(|_| false, || 99);
         assert_eq!(synced.load(Ordering::Acquire), hash("C"));
-        assert!(writer.push("cancelled".into(), &synced));
+        assert_eq!(applied_seq.load(Ordering::Acquire), (1u64 << 32) | 42);
+        assert!(writer.push(
+            WriteData::Text("cancelled".into()),
+            hash("cancelled"),
+            &synced,
+            &applied_seq
+        ));
         drop(synced);
-        writer.drain(|_| panic!("a closed session must not write queued text"));
+        writer.drain(|_| panic!("a closed session must not write queued text"), || 100);
+    }
+
+    #[test]
+    fn png_roundtrip_handles_rgba_and_rejects_corrupt_data() {
+        let rgba = vec![
+            255, 0, 0, 255, // red
+            0, 255, 0, 128, // semi-green
+            0, 0, 255, 255, // blue
+            255, 255, 255, 0, // transparent
+        ];
+        let img = arboard::ImageData {
+            width: 2,
+            height: 2,
+            bytes: std::borrow::Cow::Borrowed(&rgba),
+        };
+        let png = encode_png(&img).expect("png encoding succeeds");
+        let (w, h, decoded) = decode_png(&png).expect("png decoding succeeds");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, rgba);
+        assert!(decode_png(b"not a png").is_none());
     }
 }
 

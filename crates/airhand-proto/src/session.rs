@@ -271,6 +271,14 @@ pub enum HostMsg {
         #[n(2)]
         small: u8,
     },
+    /// 被控端剪贴板图片变化（PNG，内容经文件通道按 `clip` 读取，见 [`crate::files`]）。走大块通道
+    #[n(17)]
+    ClipboardImage {
+        #[n(0)]
+        clip: u32,
+        #[n(1)]
+        size: u64,
+    },
 }
 
 open_enum! {
@@ -375,7 +383,9 @@ impl HostMsg {
     pub fn lane(&self) -> SessionLane {
         match self {
             HostMsg::Files(Some(m)) => m.lane(),
-            HostMsg::CursorImage { .. } | HostMsg::Clipboard { .. } => SessionLane::Bulk,
+            HostMsg::CursorImage { .. }
+            | HostMsg::Clipboard { .. }
+            | HostMsg::ClipboardImage { .. } => SessionLane::Bulk,
             HostMsg::Files(None) => SessionLane::Control,
             HostMsg::Hello(_)
             | HostMsg::Displays { .. }
@@ -762,6 +772,14 @@ pub enum ControllerMsg {
         #[n(0)]
         on: bool,
     },
+    /// 控制端剪贴板图片变化（PNG，内容经文件通道按 `clip` 读取，见 [`crate::files`]）。走大块通道
+    #[n(14)]
+    ClipboardImage {
+        #[n(0)]
+        clip: u32,
+        #[n(1)]
+        size: u64,
+    },
 }
 
 impl ControllerMsg {
@@ -769,7 +787,7 @@ impl ControllerMsg {
         match self {
             Self::Files(Some(m)) => m.lane(),
             Self::Files(None) => SessionLane::Control,
-            Self::Clipboard { .. } => SessionLane::Bulk,
+            Self::Clipboard { .. } | Self::ClipboardImage { .. } => SessionLane::Bulk,
             Self::Input { .. }
             | Self::Settings(_)
             | Self::RequestKeyframe { .. }
@@ -880,6 +898,8 @@ pub enum HostDatagram {
 
 /// 剪贴板同步的文本上限
 pub const MAX_CLIPBOARD_TEXT: usize = 1 << 20;
+/// 剪贴板同步的图片上限（PNG 编码后）
+pub const MAX_CLIPBOARD_IMAGE: usize = 16 << 20;
 
 /// 输入在路上（控制端的队列、网络）耗了这么久就过时了：控制端不再发，被控端收到了也不执行
 /// （见模块说明的"过时的输入"）

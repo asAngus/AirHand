@@ -231,6 +231,12 @@ fn session_messages_layout() {
         },
         "8210830118c800",
     );
+    let host_img = HostMsg::ClipboardImage { clip: 3, size: 12 };
+    assert_eq!(host_img.lane(), SessionLane::Bulk);
+    golden(host_img, "821182030c");
+    let ctl_img = ControllerMsg::ClipboardImage { clip: 3, size: 12 };
+    assert_eq!(ctl_img.lane(), SessionLane::Bulk);
+    golden(ctl_img, "820e82030c");
     golden(
         ControllerMsg::Input {
             t: 5,

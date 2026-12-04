@@ -129,6 +129,48 @@ pub(super) fn offered(inner: &Arc<Inner>, clip: u32, items: Vec<FileEntry>) -> R
     }
 }
 
+/// 通过文件通道完整读取剪贴板中的单个内存文件（例如剪贴板图片），完成后发送 `Ready`。
+/// 如果对端已经切换了新的剪贴板内容或超出 `max_bytes`，提前中止并返回 `None`。
+pub(super) async fn read_all_bytes(
+    offer: &RemoteOffer,
+    name: &str,
+    size: u64,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if size == 0 || size > max_bytes as u64 || !offer.is_current() {
+        offer.ready();
+        return None;
+    }
+    let mut file = offer.open(vec![name.to_string()], size, None);
+    let mut out = Vec::with_capacity((size as usize).min(max_bytes));
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut ok = true;
+    while (out.len() as u64) < size {
+        if !offer.is_current() {
+            ok = false;
+            break;
+        }
+        match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > max_bytes {
+                    ok = false;
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    drop(file);
+    let complete = ok && offer.is_current() && out.len() as u64 == size;
+    offer.ready();
+    complete.then_some(out)
+}
+
 pub(super) fn cleared(inner: &Inner) {
     inner.remote.lock().unwrap().cleared = true;
 }

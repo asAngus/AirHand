@@ -1,7 +1,7 @@
 // 剪贴板里的文件（src/lib/files.ts）：粘贴键、内存里拼的 ZIP
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { crc32, isPasteKey, ZipWriter } from "../src/lib/files.ts";
+import { crc32, extractPastePayload, isPasteKey, LocalFiles, ZipWriter } from "../src/lib/files.ts";
 
 test("粘贴键：Ctrl+V、⌘V、Shift+Insert，别的组合不算", () => {
   const key = (code: string, mods: Partial<KeyboardEvent> = {}) =>
@@ -47,4 +47,31 @@ test("ZIP：本地头、中央目录、结尾的偏移和个数对得上，名�
   const n = dv.getUint16(local + 26, true);
   assert.equal(new TextDecoder().decode(bytes.subarray(local + 30, local + 30 + n)), "文件夹/a.txt");
   assert.equal(new TextDecoder().decode(bytes.subarray(local + 30 + n, local + 30 + n + 5)), "hello");
+});
+
+test("extractPastePayload 区分剪贴板图片与磁盘文件", () => {
+  const mkDt = (items: Array<{ kind: string; type: string; file: File }>, types: string[] = ["Files"]) =>
+    ({
+      types,
+      items: items.map((i) => ({
+        kind: i.kind,
+        type: i.type,
+        getAsFile: () => i.file,
+        webkitGetAsEntry: () => null,
+      })),
+    }) as unknown as DataTransfer;
+
+  const shot = new File([new Uint8Array([1, 2, 3])], "image.png", { type: "image/png" });
+  const p1 = extractPastePayload(mkDt([{ kind: "file", type: "image/png", file: shot }]));
+  assert.equal(p1.image, shot);
+  assert.equal(p1.files, null);
+
+  const named = new File([new Uint8Array([1, 2, 3])], "photo.png", { type: "image/png" });
+  const p2 = extractPastePayload(mkDt([{ kind: "file", type: "image/png", file: named }]));
+  assert.equal(p2.image, null);
+  assert.deepEqual(p2.files?.items().map((i) => i.path), [["photo.png"]]);
+
+  const list = [shot, named] as unknown as FileList;
+  const fromList = LocalFiles.fromFileList(list);
+  assert.deepEqual(fromList?.items().map((i) => i.path), [["image.png"], ["photo.png"]]);
 });

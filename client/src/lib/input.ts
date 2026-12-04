@@ -108,6 +108,9 @@ export class RemoteInput {
   private queue: InputEvent[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private scheduled = false;
+  /** 异步 onPaste（如图片转码发送）期间暂缓发出后续输入，避免粘贴键先于图片到达 */
+  private pasteHold = 0;
+  private pasteTimer: ReturnType<typeof setTimeout> | undefined;
   /** 上一批发出去的时刻（performance.now()） */
   private lastSent = -Infinity;
   private generation = 0;
@@ -165,7 +168,7 @@ export class RemoteInput {
    * 粘贴键先让浏览器触发 paste 事件（网页版：里面可能有这里复制的文件，见 files.ts），这个键等它处理完再发。
    * 不设置时粘贴键和别的键一样直接发（桌面版的剪贴板由 Rust 端自己同步）
    */
-  onPaste: ((e: ClipboardEvent) => void) | null = null;
+  onPaste: ((e: ClipboardEvent) => Promise<unknown> | void) | null = null;
   /** 让对方释放了所有按键（对方也把手柄放回了原位）：会话据此把手柄现在的样子重新发一遍（见 gamepad.ts） */
   onReleaseAll: (() => void) | null = null;
 
@@ -248,6 +251,9 @@ export class RemoteInput {
     this.generation++;
     clearTimeout(this.timer);
     this.timer = undefined;
+    clearTimeout(this.pasteTimer);
+    this.pasteTimer = undefined;
+    this.pasteHold = 0;
     this.scheduled = false;
     this.queue = [];
     this.pressed.clear();
@@ -265,6 +271,9 @@ export class RemoteInput {
   }
   dispose() { this.reset(); this.abort.abort(); }
   releaseAll() {
+    clearTimeout(this.pasteTimer);
+    this.pasteTimer = undefined;
+    this.pasteHold = 0;
     this.pressed.clear();
     this.buttons = 0;
     this.enqueue([{ type: "releaseAll" }], true);
@@ -298,7 +307,7 @@ export class RemoteInput {
         this.queue[this.queue.length - 1] = { type: "mouseDelta", dx: last.dx + event.dx, dy: last.dy + event.dy };
       } else this.queue.push(event);
       // Bound even a synchronous sendText loop. Keyboard edges stay ordered.
-      if (this.queue.length >= 64) this.flush();
+      if (this.queue.length >= 64 && this.pasteHold === 0) this.flush();
     }
     // 已经约好在这个任务结束时发了：一起发
     if (this.scheduled || this.queue.length === 0) return;
@@ -311,9 +320,27 @@ export class RemoteInput {
       this.timer = setTimeout(() => { if (gen === this.generation) this.flush(); }, wait);
     }
   }
+  private holdPaste(ms: number, p?: Promise<unknown>) {
+    const token = ++this.pasteHold;
+    clearTimeout(this.pasteTimer);
+    const done = () => {
+      if (this.pasteHold !== token) return;
+      this.pasteHold = 0;
+      clearTimeout(this.pasteTimer);
+      this.pasteTimer = undefined;
+      if (this.queue.length && !this.scheduled && this.timer === undefined) {
+        this.scheduled = true;
+        const gen = this.generation;
+        queueMicrotask(() => { if (gen === this.generation) this.flush(); });
+      }
+    };
+    this.pasteTimer = setTimeout(done, ms);
+    p?.then(done, done);
+  }
   private flush() {
     this.scheduled = false;
     clearTimeout(this.timer); this.timer = undefined;
+    if (this.pasteHold !== 0) return;
     const batch = this.queue; this.queue = [];
     if (batch.length && this.connected()) {
       this.lastSent = performance.now();
@@ -551,7 +578,13 @@ export class RemoteInput {
       const clamp = (n: number) => Math.max(-32000, Math.min(32000, n));
       this.enqueue([{ type: "wheel", dx: clamp(dx), dy: clamp(dy) }], true);
     }, { passive: false });
-    on("paste", e => { if (this._interactive) this.onPaste?.(e); });
+    on("paste", e => {
+      if (!this._interactive) return;
+      const pending = this.onPaste?.(e);
+      if (pending && typeof (pending as Promise<unknown>).then === "function") {
+        this.holdPaste(1000, pending as Promise<unknown>);
+      }
+    });
     on("keydown", e => {
       if (!this._interactive) return;
       // 粘贴键：不拦住浏览器，它接着触发 paste 事件（见 onPaste）；这个键放到它后面发
@@ -563,7 +596,8 @@ export class RemoteInput {
       if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
       if (paste) {
         this.pressed.add(code);
-        setTimeout(() => this.enqueue([{ type: "key", code, down: true }], true), 0);
+        this.holdPaste(0);
+        this.enqueue([{ type: "key", code, down: true }], true);
         return;
       }
       if (isLockShortcut(e)) {

@@ -720,6 +720,7 @@ impl Platform for Desktop {
                 }
             }
             Request::Clipboard(text) => self.clip.apply(text),
+            Request::ClipboardImage(png) => self.clip.apply_image(png),
             // 控制端复制了文件：放进本机剪贴板，粘贴时才取（见 crate::clipfiles）
             Request::ClipboardFiles(offer) => self.clip.apply_files(offer),
             Request::Audio(enabled) => {
@@ -791,6 +792,15 @@ impl Platform for Desktop {
                         && let Some(provider) = super::clip_provider(paths).await
                     {
                         f.offer(provider);
+                    }
+                }
+                // 本机复制了图片：走文件通道按需拉取 PNG 字节。
+                Some(Clip::Image(png)) => {
+                    if let Some(f) = &self.files
+                        && let Some((clip, size)) =
+                            f.offer_bytes("clipboard.png", bytes::Bytes::from(png))
+                    {
+                        let _ = self.out.send(&HostMsg::ClipboardImage { clip, size });
                     }
                 }
                 None => {}

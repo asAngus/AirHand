@@ -144,6 +144,8 @@ pub enum Request {
     View(Vec<StreamView>),
     /// 控制端复制了文本（不会超过 [`airhand_proto::session::MAX_CLIPBOARD_TEXT`]）
     Clipboard(String),
+    /// 控制端复制了图片（PNG 字节，不会超过 [`airhand_proto::session::MAX_CLIPBOARD_IMAGE`]）
+    ClipboardImage(Vec<u8>),
     /// 控制端复制了文件（见 [`crate::files`]）：放进本机剪贴板，本机有程序粘贴时才去取内容。
     /// 放好了（放不了也要）调用 [`crate::files::RemoteOffer::ready`]
     ClipboardFiles(crate::files::RemoteOffer),

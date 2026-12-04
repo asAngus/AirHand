@@ -1,9 +1,9 @@
-# 构建桌面端（macOS ARM64 / Intel 与 Windows x64），使用 GitHub 托管的标准 Runner（macos-15、windows-latest）。
+# 构建并发布桌面端（macOS ARM64 / Intel 与 Windows x64），使用 GitHub 托管的标准 Runner（macos-15、windows-latest）。
 # 保留上游 release.yml 不变，方便日后合并上游更新。
 #
-# 手动触发（Actions → Build Desktop → Run workflow）或推送 tag `desktop-v*` 即可编译并上传构建产物；
-# 可在仓库 Settings → Secrets and variables → Actions → Variables 设置默认的 AIRHAND_SERVER / AIRHAND_SERVER_FP，
-# 也可以在手动运行工作流时临时传入。
+# * 推送 tag `desktop-vX.Y.Z`（或 `desktop-vX.Y.Z-rc.N`）：自动编译全桌面端并发布到 GitHub Releases；
+# * 手动触发（Actions → Build Desktop → Run workflow）：可按需选择平台，产物保留在 Actions Artifacts 中。
+# 可在仓库 Settings → Secrets and variables → Actions → Variables 设置 AIRHAND_SERVER / AIRHAND_SERVER_FP。
 name: Build Desktop
 
 on:
@@ -48,6 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      set_version: ${{ steps.meta.outputs.set_version }}
       windows: ${{ steps.meta.outputs.windows }}
       macos: ${{ steps.meta.outputs.macos }}
       macos_matrix: ${{ steps.meta.outputs.macos_matrix }}
@@ -60,7 +61,16 @@ jobs:
           INPUT_TARGETS: ${{ inputs.targets }}
         run: |
           ver="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
+          set_ver=false
+          if [[ "$GITHUB_REF" == refs/tags/desktop-v* ]]; then
+            tag_ver="${GITHUB_REF_NAME#desktop-v}"
+            if [[ "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+              ver="$tag_ver"
+              set_ver=true
+            fi
+          fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "set_version=$set_ver" >> "$GITHUB_OUTPUT"
 
           t="${INPUT_TARGETS:-all}"
           win=false
@@ -99,8 +109,9 @@ jobs:
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      CANDIDATE_SERVER: ${{ inputs.server || vars.AIRHAND_SERVER }}
-      CANDIDATE_SERVER_FP: ${{ inputs.server_fp || vars.AIRHAND_SERVER_FP }}
+      SET_VERSION: ${{ needs.prepare.outputs.set_version }}
+      CANDIDATE_SERVER: ${{ inputs.server || vars.AIRHAND_SERVER || '39.105.40.56:4433' }}
+      CANDIDATE_SERVER_FP: ${{ inputs.server_fp || vars.AIRHAND_SERVER_FP || '5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -116,6 +127,10 @@ jobs:
         run: |
           if [ -n "${CANDIDATE_SERVER:-}" ]; then echo "AIRHAND_SERVER=$CANDIDATE_SERVER" >> "$GITHUB_ENV"; fi
           if [ -n "${CANDIDATE_SERVER_FP:-}" ]; then echo "AIRHAND_SERVER_FP=$CANDIDATE_SERVER_FP" >> "$GITHUB_ENV"; fi
+
+      - name: Set version
+        if: env.SET_VERSION == 'true'
+        run: node .github/scripts/set-version.mjs "$VERSION"
 
       - name: Install NASM
         run: |
@@ -154,8 +169,9 @@ jobs:
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      CANDIDATE_SERVER: ${{ inputs.server || vars.AIRHAND_SERVER }}
-      CANDIDATE_SERVER_FP: ${{ inputs.server_fp || vars.AIRHAND_SERVER_FP }}
+      SET_VERSION: ${{ needs.prepare.outputs.set_version }}
+      CANDIDATE_SERVER: ${{ inputs.server || vars.AIRHAND_SERVER || '39.105.40.56:4433' }}
+      CANDIDATE_SERVER_FP: ${{ inputs.server_fp || vars.AIRHAND_SERVER_FP || '5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -177,6 +193,10 @@ jobs:
           if [ -n "${CANDIDATE_SERVER:-}" ]; then echo "AIRHAND_SERVER=$CANDIDATE_SERVER" >> "$GITHUB_ENV"; fi
           if [ -n "${CANDIDATE_SERVER_FP:-}" ]; then echo "AIRHAND_SERVER_FP=$CANDIDATE_SERVER_FP" >> "$GITHUB_ENV"; fi
 
+      - name: Set version
+        if: env.SET_VERSION == 'true'
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
       - name: Build
         working-directory: client
         run: |
@@ -194,3 +214,36 @@ jobs:
           name: macos-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
+
+  publish:
+    name: Publish Release
+    needs: [prepare, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create Release
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --title "Airhand $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false --latest=true

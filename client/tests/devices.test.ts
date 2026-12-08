@@ -113,3 +113,17 @@ test("多久以前", () => {
   assert.equal(relativeTime(now - 3 * 86400_000, now, "zh-CN"), "3天前");
   assert.equal(relativeTime(0, now, "en"), "");
 });
+
+test("多服务端下相同控制码不互相覆盖，可按服务端重命名、搜索与删除", () => {
+  let list: SavedDevice[] = [];
+  list = remember(list, { ...seen("482913", "LAN-Mac"), server: "192.168.20.90:4433" }, 100);
+  list = remember(list, { ...seen("482913", "HK-Win"), server: "154.21.201.196:4433" }, 200);
+  assert.equal(list.length, 2);
+  list = renameDevice(list, "482913", "公司内网机", "192.168.20.90:4433");
+  assert.equal(list.find((d) => d.server === "192.168.20.90:4433")?.alias, "公司内网机");
+  assert.equal(list.find((d) => d.server === "154.21.201.196:4433")?.alias, null);
+  assert.ok(matchDevice(list.find((d) => d.server === "192.168.20.90:4433")!, "192.168.20"));
+  list = forgetDevice(list, "482913", "154.21.201.196:4433");
+  assert.equal(list.length, 1);
+  assert.equal(list[0].server, "192.168.20.90:4433");
+});

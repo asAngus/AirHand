@@ -72,6 +72,9 @@ pub struct Device {
     /// 上次用的鼠标模式："desktop" / "game"，`None` 是自动（不认识的也当自动，见 [`mouse_mode`]）
     #[serde(default)]
     pub mouse: Option<String>,
+    /// 设备所在的中转服务器地址（`host:port`）；`None` 表示未记录（旧版本兼容）
+    #[serde(default)]
+    pub server: Option<String>,
     #[serde(default)]
     pub swap_ctrl_command: bool,
 }
@@ -97,17 +100,18 @@ fn clip(s: &str) -> String {
 /// 整理控制台发来的列表：去掉无效的、重复的，按最后连接时间排序，最多 [`MAX`] 台
 pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
     list.retain(|d| valid_code(&d.code));
-    list.sort_by_key(|d| std::cmp::Reverse(d.last_used));
-    let mut seen = std::collections::HashSet::new();
-    list.retain(|d| seen.insert(d.code.clone()));
-    list.truncate(MAX);
     for d in &mut list {
         d.name = clip(&d.name);
         d.os = clip(&d.os);
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());
         d.host_key = d.host_key.as_deref().and_then(host_key);
         d.mouse = d.mouse.as_deref().and_then(mouse_mode).map(Into::into);
+        d.server = d.server.as_deref().map(clip).filter(|s| !s.is_empty());
     }
+    list.sort_by_key(|d| std::cmp::Reverse(d.last_used));
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|d| seen.insert((d.server.clone(), d.code.clone())));
+    list.truncate(MAX);
     list
 }
 
@@ -155,30 +159,32 @@ fn from_table(t: &Table) -> Option<Device> {
         return None;
     }
     let alias = str_of("alias");
-    Some(Device {
-        code,
-        alias: (!alias.is_empty()).then_some(alias),
-        name: str_of("name"),
-        os: str_of("os"),
-        resume: t
-            .get("resume")
-            .and_then(Item::as_str)
-            .and_then(|s| STANDARD.decode(s.trim()).ok())
-            .and_then(|b| ResumeToken::try_from(b.as_slice()).ok()),
-        last_used: match t.get("last_used") {
-            Some(Item::Value(Value::Datetime(d))) => to_millis(d.value()).unwrap_or(0),
-            Some(Item::Value(Value::Integer(i))) => *i.value(),
-            _ => 0,
-        },
-        quality: t.get("quality").and_then(quality_from),
-        mouse: t
-            .get("mouse")
-            .and_then(Item::as_str)
-            .and_then(mouse_mode)
-            .map(Into::into),
-        swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
-        host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
-    })
+        let server = str_of("server");
+        Some(Device {
+            code,
+            alias: (!alias.is_empty()).then_some(alias),
+            name: str_of("name"),
+            os: str_of("os"),
+            resume: t
+                .get("resume")
+                .and_then(Item::as_str)
+                .and_then(|s| STANDARD.decode(s.trim()).ok())
+                .and_then(|b| ResumeToken::try_from(b.as_slice()).ok()),
+            last_used: match t.get("last_used") {
+                Some(Item::Value(Value::Datetime(d))) => to_millis(d.value()).unwrap_or(0),
+                Some(Item::Value(Value::Integer(i))) => *i.value(),
+                _ => 0,
+            },
+            quality: t.get("quality").and_then(quality_from),
+            mouse: t
+                .get("mouse")
+                .and_then(Item::as_str)
+                .and_then(mouse_mode)
+                .map(Into::into),
+            server: (!server.is_empty()).then_some(server),
+            swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
+            host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
+        })
 }
 
 fn quality_from(item: &Item) -> Option<QualitySettings> {
@@ -272,6 +278,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     }
     if d.swap_ctrl_command {
         t["swap_ctrl_command"] = toml_edit::value(true);
+    }
+    if let Some(s) = d.server.as_deref().map(clip).filter(|s| !s.is_empty()) {
+        t["server"] = toml_edit::value(s);
     }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
@@ -367,6 +376,7 @@ mod tests {
                 draw_cursor: false,
             }),
             mouse: Some("game".into()),
+            server: None,
             swap_ctrl_command: true,
             host_key: Some("ab".repeat(32)),
         }
@@ -468,6 +478,19 @@ name = "no code"
         assert_eq!(out[0].code, "100059");
         assert_eq!(out[0].last_used, 1_000);
         assert!(out.iter().all(|d| valid_code(&d.code)));
+
+        // 同一个控制码在不同服务端上互不覆盖；同服务端重复去重
+        let mut d_lan = device("482913", 10);
+        d_lan.server = Some("192.168.20.90:4433".into());
+        let mut d_hk = device("482913", 20);
+        d_hk.server = Some("154.21.201.196:4433".into());
+        let mut d_hk_newer = device("482913", 30);
+        d_hk_newer.server = Some(" 154.21.201.196:4433 ".into());
+        let multi = normalize(vec![d_lan, d_hk, d_hk_newer]);
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].server.as_deref(), Some("154.21.201.196:4433"));
+        assert_eq!(multi[0].last_used, 30);
+        assert_eq!(multi[1].server.as_deref(), Some("192.168.20.90:4433"));
     }
 
     /// 加密过的 code 写进文件、再读回来能解开（Windows：DPAPI；其它平台：原样）。时间只保存到秒

@@ -25,11 +25,15 @@ export function remember(
     quality: QualitySettings | null;
     hostKey?: string | null;
     mouse?: MouseMode | null;
+    server?: string | null;
     swapCtrlCommand?: boolean;
   },
   now: number,
 ): SavedDevice[] {
-  const old = list.find((d) => d.code === seen.code);
+  const srv = seen.server?.trim() || null;
+  const old =
+    list.find((d) => d.code === seen.code && (d.server ?? null) === srv) ??
+    (srv ? list.find((d) => d.code === seen.code && !d.server) : undefined);
   const d: SavedDevice = {
     code: seen.code,
     alias: old?.alias ?? null,
@@ -39,38 +43,50 @@ export function remember(
     lastUsed: now,
     quality: seen.quality ?? old?.quality ?? null,
     mouse: seen.mouse ?? old?.mouse ?? null,
+    server: srv ?? old?.server ?? null,
     swapCtrlCommand: seen.swapCtrlCommand ?? old?.swapCtrlCommand ?? false,
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
   };
-  return sortDevices([d, ...list.filter((x) => x.code !== seen.code)]).slice(0, MAX_DEVICES);
+  return sortDevices([
+    d,
+    ...list.filter((x) => x !== old && !(x.code === seen.code && (x.server ?? null) === d.server)),
+  ]).slice(0, MAX_DEVICES);
 }
+
+const sameDevice = (d: SavedDevice, code: string, server?: string | null) =>
+  d.code === code && (server === undefined || (d.server ?? null) === (server ?? null));
 
 /** 更新设备名或会话偏好（列表里没有就什么也不变） */
 export function patchDevice(
   list: SavedDevice[],
   code: string,
   patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand">>,
+  server?: string | null,
 ) {
-  if (!list.some((d) => d.code === code)) return list;
-  return list.map((d) => (d.code === code ? { ...d, ...patch } : d));
+  if (!list.some((d) => sameDevice(d, code, server))) return list;
+  return list.map((d) => (sameDevice(d, code, server) ? { ...d, ...patch } : d));
 }
 
 /** 重命名：和对方的设备名一样、或者清空，就是不另起名字 */
-export function renameDevice(list: SavedDevice[], code: string, name: string) {
-  const d = list.find((x) => x.code === code);
+export function renameDevice(list: SavedDevice[], code: string, name: string, server?: string | null) {
+  const d = list.find((x) => sameDevice(x, code, server));
   if (!d) return list;
   const n = name.trim();
-  return patchDevice(list, code, { alias: n && n !== d.name ? n : null });
+  return patchDevice(list, code, { alias: n && n !== d.name ? n : null }, server);
 }
 
-export const forgetDevice = (list: SavedDevice[], code: string) => list.filter((d) => d.code !== code);
+export const forgetDevice = (list: SavedDevice[], code: string, server?: string | null) =>
+  list.filter((d) => !sameDevice(d, code, server));
 
 /** 撤销移除：放回原来的位置（按最后连接时间） */
 export const restoreDevice = (list: SavedDevice[], d: SavedDevice) =>
-  sortDevices([d, ...list.filter((x) => x.code !== d.code)]).slice(0, MAX_DEVICES);
+  sortDevices([
+    d,
+    ...list.filter((x) => !(x.code === d.code && (x.server ?? null) === (d.server ?? null))),
+  ]).slice(0, MAX_DEVICES);
 
-/** 搜索：名字（不分大小写）或控制码（可以带空格） */
+/** 搜索：名字（不分大小写）、服务器或控制码（可以带空格） */
 export function matchDevice(d: SavedDevice, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
@@ -78,6 +94,7 @@ export function matchDevice(d: SavedDevice, query: string): boolean {
   return (
     deviceTitle(d).toLowerCase().includes(q) ||
     d.name.toLowerCase().includes(q) ||
+    (!!d.server && d.server.toLowerCase().includes(q)) ||
     (/^\d+$/.test(digits) && d.code.includes(digits))
   );
 }

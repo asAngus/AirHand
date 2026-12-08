@@ -62,6 +62,7 @@ async fn run(socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
         .map(|m| m.map(from_axum));
     let setup = Setup {
         link: app.link.clone(),
+        servers: Vec::new(),
         identity: app.identity.clone(),
         // 界面语言由浏览器自己决定
         info: json!({

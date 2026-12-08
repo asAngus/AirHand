@@ -88,6 +88,11 @@ function hostStatus(h: HostState | null): { tone: Tone; label: MsgKey } {
   if (h.runtime === "stopped") return { tone: "bad", label: "host.status.stopped" };
   if (h.runtime === "starting") return { tone: "warn", label: "host.status.starting" };
   if (h.runtime === "elsewhere") return { tone: "muted", label: "host.status.elsewhere" };
+  if (h.servers && h.servers.length > 1) {
+    if (h.servers.some((s) => s.state.state === "connected" && s.code)) return { tone: "good", label: "host.status.online" };
+    if (h.servers.every((s) => s.state.state === "disconnected")) return { tone: "bad", label: "host.status.offline" };
+    return { tone: "warn", label: "host.status.connecting" };
+  }
   if (h.server.state === "connected" && h.code) return { tone: "good", label: "host.status.online" };
   if (h.server.state === "disconnected") return { tone: "bad", label: "host.status.offline" };
   return { tone: "warn", label: "host.status.connecting" };
@@ -184,49 +189,109 @@ function HostAlerts({ host }: { host: HostState }) {
 function Codes({ host }: { host: HostState }) {
   const t = useT();
   const [copied, copy] = useCopy();
-  const { code, pairing } = host;
+  const { code, pairing, servers } = host;
+  const multi = !!servers && servers.length > 1;
   return (
     <div className="codes">
-      <div className="code-main">
-        <div className="code-label">
-          <span>{t("host.code")}</span>
-          <span className="code-tools">
-            <button
-              className="icon-btn"
-              title={t("host.copyCode")}
-              aria-label={t("host.copyCode")}
-              disabled={!code}
-              onClick={() => code && copy("code", code)}
-            >
-              {copied === "code" ? <IconCheck size={15} /> : <IconCopy size={15} />}
-            </button>
-            <button
-              className="icon-btn"
-              title={t("host.newCode")}
-              aria-label={t("host.newCode")}
-              disabled={!code}
-              onClick={() => store.setConfirm({ kind: "newCode" })}
-            >
-              <IconRefresh size={15} />
-            </button>
-          </span>
+      {multi ? (
+        <div className="host-server-codes">
+          {servers.map((srv) => {
+            const c = srv.code;
+            const key = `code:${srv.server}`;
+            const tone = srv.state.state === "connected" && c ? "good" : srv.state.state === "disconnected" ? "bad" : "warn";
+            return (
+              <div key={srv.server} className="host-server-code">
+                <div className="code-label">
+                  <span className="host-server-label">
+                    <span className={`dot ${tone}`} />
+                    <span title={srv.server}>{srv.name}</span>
+                  </span>
+                  <span className="code-tools">
+                    <button
+                      className="icon-btn"
+                      title={t("host.copyCode")}
+                      aria-label={t("host.copyCode")}
+                      disabled={!c}
+                      onClick={() => c && copy(key, c)}
+                    >
+                      {copied === key ? <IconCheck size={14} /> : <IconCopy size={14} />}
+                    </button>
+                    <button
+                      className="icon-btn"
+                      title={t("host.newCode")}
+                      aria-label={t("host.newCode")}
+                      disabled={!c}
+                      onClick={() => store.setConfirm({ kind: "newCode", server: srv.server, serverName: srv.name })}
+                    >
+                      <IconRefresh size={14} />
+                    </button>
+                  </span>
+                </div>
+                {c ? (
+                  <button
+                    className={`big-code compact ${copied === key ? "copied" : ""}`}
+                    title={t("host.clickToCopy")}
+                    onClick={() => copy(key, c)}
+                  >
+                    {split(c)}
+                    <span className="copied-flag" aria-live="polite">
+                      {copied === key ? t("common.copied") : ""}
+                    </span>
+                  </button>
+                ) : (
+                  <div className="big-code compact placeholder" aria-hidden>
+                    ––– –––
+                  </div>
+                )}
+                {!c && srv.state.state === "disconnected" && (
+                  <p className="code-problem">{problemText(srv.state.reason)}</p>
+                )}
+              </div>
+            );
+          })}
         </div>
-        {code ? (
-          <button className={`big-code ${copied === "code" ? "copied" : ""}`} title={t("host.clickToCopy")} onClick={() => copy("code", code)}>
-            {split(code)}
-            <span className="copied-flag" aria-live="polite">
-              {copied === "code" ? t("common.copied") : ""}
+      ) : (
+        <div className="code-main">
+          <div className="code-label">
+            <span>{t("host.code")}</span>
+            <span className="code-tools">
+              <button
+                className="icon-btn"
+                title={t("host.copyCode")}
+                aria-label={t("host.copyCode")}
+                disabled={!code}
+                onClick={() => code && copy("code", code)}
+              >
+                {copied === "code" ? <IconCheck size={15} /> : <IconCopy size={15} />}
+              </button>
+              <button
+                className="icon-btn"
+                title={t("host.newCode")}
+                aria-label={t("host.newCode")}
+                disabled={!code}
+                onClick={() => store.setConfirm({ kind: "newCode" })}
+              >
+                <IconRefresh size={15} />
+              </button>
             </span>
-          </button>
-        ) : (
-          <div className="big-code placeholder" aria-hidden>
-            ––– –––
           </div>
-        )}
-        {!code && host.server.state === "disconnected" && (
-          <p className="code-problem">{problemText(host.server.reason)}</p>
-        )}
-      </div>
+          {code ? (
+            <button className={`big-code ${copied === "code" ? "copied" : ""}`} title={t("host.clickToCopy")} onClick={() => copy("code", code)}>
+              {split(code)}
+              <span className="copied-flag" aria-live="polite">
+                {copied === "code" ? t("common.copied") : ""}
+              </span>
+            </button>
+          ) : (
+            <div className="big-code placeholder" aria-hidden>
+              ––– –––
+            </div>
+          )}
+          {!code && host.server.state === "disconnected" && (
+            <p className="code-problem">{problemText(host.server.reason)}</p>
+          )}
+        </div>
+      )}
 
       {host.pairingLocked ? (
         <div className="alert warn" role="alert">
@@ -315,6 +380,7 @@ function ConnectCard() {
   const draft = useStore((s) => s.draft);
   const homeFocus = useStore((s) => s.homeFocus);
   const server = useStore((s) => s.server);
+  const servers = useStore((s) => s.servers);
   const serverProblem = useStore((s) => s.serverProblem);
   const decoders = useStore((s) => s.decoders);
   const devices = useStore((s) => s.devices);
@@ -336,9 +402,20 @@ function ConnectCard() {
   const codec = bestCodec(decoders);
   const code = digits.join("");
   const ready = /^\d{6}$/.test(code) && code[0] !== "0";
-  const online = server.state === "connected";
-  // 输入的是我的设备里的：告诉用户是哪台
-  const known = ready ? devices.find((d) => d.code === code) : undefined;
+  // 输入的是我的设备里的：告诉用户是哪台，并按用户选的服务端（或已记住的服务端）匹配
+  const known = ready
+    ? (draft.server ? devices.find((d) => d.code === code && (d.server ?? null) === draft.server) : undefined) ??
+      devices.find((d) => d.code === code)
+    : undefined;
+  const selectedServer =
+    draft.server ??
+    (known?.server && servers.some((s) => s.server === known.server) ? known.server : null) ??
+    (servers.find((s) => s.state.state === "connected") ?? servers[0])?.server ??
+    null;
+  const activeEp = selectedServer ? servers.find((s) => s.server === selectedServer) : undefined;
+  const activeState = activeEp?.state ?? server;
+  const activeProblem = activeState.state === "disconnected" ? activeState.reason : serverProblem;
+  const online = activeState.state === "connected";
 
   // 对方要配对码（或者已经粘贴 / 输入了配对码）：显示配对码一栏
   const pairingProblem = !!error && PAIRING_PROBLEMS.has(error.kind);
@@ -366,13 +443,19 @@ function ConnectCard() {
 
   const connect = () => {
     if (!ready || busy || !online) return;
-    void openSession(code, presetSettings(preset, codec), { pairing: pairingReady ? pairing : null });
+    void openSession(code, presetSettings(preset, codec), {
+      pairing: pairingReady ? pairing : null,
+      server: selectedServer,
+    });
   };
 
   /** 只开终端（不传画面，见 lib/terminal.ts） */
   const connectTerminal = () => {
     if (!ready || busy || !online) return;
-    void openTerminal(code, { pairing: pairingReady ? pairing : null });
+    void openTerminal(code, {
+      pairing: pairingReady ? pairing : null,
+      server: selectedServer,
+    });
   };
 
   /** 回车：接着最近一次的连法（要配对码时输完配对码按回车） */
@@ -387,6 +470,16 @@ function ConnectCard() {
             {t("connect.title")}
           </h2>
         </div>
+        {api.serverSettings && (
+          <button
+            type="button"
+            className="ghost-btn small"
+            title={t("connect.manageServers")}
+            onClick={() => store.openSettings("server")}
+          >
+            {servers.length <= 1 && activeEp ? activeEp.name : t("connect.manageServers")}
+          </button>
+        )}
       </header>
 
       <div className="field">
@@ -475,6 +568,39 @@ function ConnectCard() {
         </div>
       )}
 
+      {servers.length > 1 && (
+        <div className="field">
+          <div className="field-label">
+            <span>{t("connect.server")}</span>
+            {api.serverSettings && (
+              <button type="button" className="text-btn" onClick={() => store.openSettings("server")}>
+                {t("connect.manageServers")}
+              </button>
+            )}
+          </div>
+          <div className="segmented wrap server-picks" role="group" aria-label={t("connect.server")}>
+            {servers.map((ep) => {
+              const selected = selectedServer === ep.server;
+              const tone = ep.state.state === "connected" ? "good" : ep.state.state === "connecting" ? "trying" : "closed";
+              return (
+                <button
+                  key={ep.server}
+                  type="button"
+                  className={selected ? "active" : ""}
+                  aria-pressed={selected}
+                  title={ep.server}
+                  disabled={busy}
+                  onClick={() => store.patchDraft({ server: ep.server, error: null })}
+                >
+                  <span className={`dot ${tone}`} />
+                  <span>{ep.name}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="field">
         <div className="field-label">
           <span>{t("connect.quality")}</span>
@@ -505,12 +631,12 @@ function ConnectCard() {
         </div>
       )}
       {/* 连不上服务器：说明为什么连接按钮不能点（会自动重试，重试期间也留着） */}
-      {!online && serverProblem && (
+      {!online && activeProblem && (
         <div className="alert" role="status">
-          <span className={`dot ${server.state === "connecting" ? "connecting" : "closed"}`} />
+          <span className={`dot ${activeState.state === "connecting" ? "connecting" : "closed"}`} />
           <span className="alert-text">
-            {problemText(serverProblem)}
-            <span className="alert-sub">{t(server.state === "connecting" ? "server.retrying" : "server.retryLater")}</span>
+            {problemText(activeProblem)}
+            <span className="alert-sub">{t(activeState.state === "connecting" ? "server.retrying" : "server.retryLater")}</span>
           </span>
         </div>
       )}
@@ -550,6 +676,7 @@ function MyDevices() {
   const busy = useStore((s) => s.draft.busy);
   const preset = useStore((s) => s.draft.preset);
   const decoders = useStore((s) => s.decoders);
+  const servers = useStore((s) => s.servers);
   const online = useStore((s) => s.server.state === "connected");
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
@@ -573,12 +700,18 @@ function MyDevices() {
       </section>
     ) : null;
   }
-  // 桌面会话开着的显示"已打开"、点一下切过去；终端可以开好几个，不算
-  const open = new Map(sessions.filter(isDesktop).map((s) => [s.code, s]));
+  const devKey = (d: Pick<SavedDevice, "code" | "server">) => `${d.server ?? ""}::${d.code}`;
+  const findOpen = (d: SavedDevice) =>
+    sessions
+      .filter(isDesktop)
+      .find((s) => s.code === d.code && (!d.server || !s.server || s.server === d.server));
   const shown = devices.filter((d) => matchDevice(d, query));
-  const disabled = busy || !online;
+  const globalDisabled = busy || !online;
   /** 用上次的画质连（没记下画质的用主页上选的） */
-  const openDevice = (d: SavedDevice) => void openSession(d.code, d.quality ?? presetSettings(preset, bestCodec(decoders)));
+  const openDevice = (d: SavedDevice) =>
+    void openSession(d.code, d.quality ?? presetSettings(preset, bestCodec(decoders)), {
+      server: d.server ?? null,
+    });
 
   return (
     <section className="devices" aria-labelledby="devices-title">
@@ -619,22 +752,30 @@ function MyDevices() {
       )}
 
       <div className="device-grid">
-        {shown.map((d) => (
-          <DeviceItem
-            key={d.code}
-            d={d}
-            session={open.get(d.code)}
-            disabled={disabled}
-            editing={editing === d.code}
-            onOpen={() => openDevice(d)}
-            onTerminal={() => void openTerminal(d.code)}
-            onEdit={(on) => setEditing(on ? d.code : null)}
-            onForget={() => {
-              forgetDevice(d.code);
-              setRemoved(d);
-            }}
-          />
-        ))}
+        {shown.map((d) => {
+          const key = devKey(d);
+          const ep = d.server ? servers.find((s) => s.server === d.server) : undefined;
+          const devOnline = d.server && servers.length > 0 ? ep?.state.state === "connected" : online;
+          const disabled = busy || !devOnline || globalDisabled && !devOnline;
+          const serverLabel = servers.length > 1 && d.server ? ep?.name ?? d.server : null;
+          return (
+            <DeviceItem
+              key={key}
+              d={d}
+              serverLabel={serverLabel}
+              session={findOpen(d)}
+              disabled={disabled}
+              editing={editing === key}
+              onOpen={() => openDevice(d)}
+              onTerminal={() => void openTerminal(d.code, { server: d.server ?? null })}
+              onEdit={(on) => setEditing(on ? key : null)}
+              onForget={() => {
+                forgetDevice(d.code, d.server);
+                setRemoved(d);
+              }}
+            />
+          );
+        })}
       </div>
       {shown.length === 0 && <p className="devices-empty">{t("devices.noMatch")}</p>}
     </section>
@@ -643,6 +784,7 @@ function MyDevices() {
 
 function DeviceItem({
   d,
+  serverLabel,
   session,
   disabled,
   editing,
@@ -652,6 +794,7 @@ function DeviceItem({
   onForget,
 }: {
   d: SavedDevice;
+  serverLabel: string | null;
   /** 已经打开的标签（点一下就切过去） */
   session: RemoteSession | undefined;
   disabled: boolean;
@@ -673,7 +816,7 @@ function DeviceItem({
     : relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
   const p = d.quality ? matchPreset(d.quality) : null;
   const finish = (value: string | null) => {
-    if (value !== null) renameDevice(d.code, value);
+    if (value !== null) renameDevice(d.code, value, d.server);
     onEdit(false);
   };
 
@@ -682,7 +825,7 @@ function DeviceItem({
       role="button"
       tabIndex={0}
       className={`device-item ${session ? "open" : ""} ${off ? "disabled" : ""} ${editing ? "editing" : ""}`}
-      title={[title !== d.name && d.name, d.os, fmtCode(d.code)].filter(Boolean).join(" · ")}
+      title={[title !== d.name && d.name, d.os, d.server, fmtCode(d.code)].filter(Boolean).join(" · ")}
       aria-disabled={off}
       onClick={() => !off && !editing && onOpen()}
       onKeyDown={(e) => e.key === "Enter" && !off && !editing && onOpen()}
@@ -711,6 +854,7 @@ function DeviceItem({
         <span className="device-sub">
           {session && <span className={`dot ${session.state}`} />}
           <span className="device-code">{fmtCode(d.code)}</span>
+          {serverLabel && <span className="badge subtle">{serverLabel}</span>}
           {status && <span className="ellipsis">· {status}</span>}
           {!session && d.quality && <span className="ellipsis">· {p ? presetName(p) : t("connect.customQuality")}</span>}
         </span>

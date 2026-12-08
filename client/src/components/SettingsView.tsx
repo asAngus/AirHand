@@ -7,7 +7,16 @@
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { api, toProblem, type HostState, type Problem, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
+import {
+  api,
+  toProblem,
+  type HostState,
+  type ServerProfile,
+  type ServerProfileView,
+  type ServersConfig,
+  type UpdateChannel,
+  type UpdateStatus,
+} from "../lib/api";
 import { hostAction } from "../lib/actions";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
@@ -438,8 +447,10 @@ function ServerPage() {
   const problem = useStore((s) => s.serverProblem);
   const switching = useStore((s) => s.switchingServer);
   const app = useStore((s) => s.app);
-  const [editing, setEditing] = useState(false);
-  // 刚换了服务器设置、和控制端服务断开的那一下也写"正在连接"
+  if (api.serverSettings) {
+    return <MultiServerPage />;
+  }
+  // 网页版只读展示单服务端
   const state = switching && server.state === "disconnected" ? "connecting" : server.state;
   const tone = status === "connected" ? "good" : status === "connecting" ? "warn" : "bad";
   return (
@@ -470,105 +481,273 @@ function ServerPage() {
             {t(`server.short.${status}`)}
           </span>
         </Row>
-        {app &&
-          (editing && api.serverSettings ? (
-            <div className="row stack">
-              <ServerForm
-                onCancel={() => setEditing(false)}
-                onSaved={(cfg, changed) => {
-                  setEditing(false);
-                  if (changed) store.serverSwitched();
-                  store.setApp({ ...app, server: cfg.server, pinned: cfg.fingerprint !== "" });
-                }}
-              />
-            </div>
-          ) : (
-            <Row
-              title={t("server.address")}
-              desc={
-                <>
-                  <span className="mono">{app.server}</span>
-                  {!app.pinned && (
-                    <span className="badge warn" title={t("server.unpinnedHint")}>
-                      {t("server.unpinned")}
-                    </span>
-                  )}
-                </>
-              }
-            >
-              {api.serverSettings && (
-                <button className="ghost-btn small" onClick={() => setEditing(true)}>
-                  {t("server.edit")}
-                </button>
-              )}
-            </Row>
-          ))}
+        {app && (
+          <Row
+            title={t("server.address")}
+            desc={
+              <>
+                <span className="mono">{app.server}</span>
+                {!app.pinned && (
+                  <span className="badge warn" title={t("server.unpinnedHint")}>
+                    {t("server.unpinned")}
+                  </span>
+                )}
+              </>
+            }
+          />
+        )}
       </Group>
     </>
   );
 }
 
-/**
- * 改服务器地址和证书指纹（桌面版）。规则和 Rust 的一样（见 server-config.ts），填得不对时就在输入框下面说明、不让保存。
- * 保存后 Rust 写进 config.toml，本机的被控端和主窗口马上换过去；`changed`：设置变了（和控制端服务的连接会断开一下）
- */
-function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg: ServerConfig, changed: boolean) => void }) {
+/** 桌面版多服务端管理：增删改、启停开关、首次连接指纹固定 */
+function MultiServerPage() {
   const t = useT();
   const settings = api.serverSettings!;
-  const [cfg, setCfg] = useState<ServerConfig | null>(null);
-  const [address, setAddress] = useState("");
-  const [fingerprint, setFingerprint] = useState("");
+  const endpoints = useStore((s) => s.servers);
+  const app = useStore((s) => s.app);
+  const switching = useStore((s) => s.switchingServer);
+  const [cfg, setCfg] = useState<ServersConfig | null>(null);
+  const [editingId, setEditingId] = useState<string | "new" | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<Problem | null>(null);
-  const addressId = useId();
-  const fpId = useId();
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
-    settings.get().then(
-      (c) => {
-        if (!live) return;
-        setCfg(c);
-        setAddress(c.server);
-        setFingerprint(c.fingerprint);
-      },
-      (e) => live && setError(toProblem(e)),
+    settings.getAll().then(
+      (c) => live && setCfg(c),
+      (e) => live && setError(problemText(toProblem(e))),
     );
     return () => {
       live = false;
     };
   }, [settings]);
 
-  if (!cfg) {
-    return error ? (
-      <div className="alert bad" role="alert">
-        <IconWarn size={16} />
-        <span className="alert-text">{problemText(error)}</span>
-      </div>
-    ) : (
-      <div className="loading">
-        <span className="spinner tiny" />
-      </div>
-    );
-  }
-
-  const addressOk = validServer(address);
-  const fp = normalizeFingerprint(fingerprint);
-  const changed = address.trim() !== cfg.server || fp !== cfg.fingerprint;
-  const isDefault = address.trim() === cfg.defaultServer && fp === cfg.defaultFingerprint;
-  // 没有固定指纹、还是这个服务器时，给看第一次连接时记住的证书（可以和服务器日志对一下，一键固定）
-  const remembered = !fp && address.trim() === cfg.server ? cfg.remembered : null;
-  const canSave = addressOk && fp !== null && changed && !busy;
-
-  const save = async () => {
-    if (!canSave || fp === null) return;
+  const applyProfiles = async (nextList: ServerProfile[]) => {
     setBusy(true);
     setError(null);
     try {
-      const next = await settings.set(address.trim(), fp);
-      onSaved(next, next.server !== cfg.server || next.fingerprint !== cfg.fingerprint);
+      const updated = await settings.setAll(nextList);
+      setCfg(updated);
+      store.serverSwitched();
+      const primary = updated.profiles.find((p) => p.enabled) ?? updated.profiles[0];
+      if (app && primary) {
+        store.setApp({ ...app, server: primary.server, pinned: primary.fingerprint !== "" });
+      }
+      return true;
     } catch (e) {
-      setError(toProblem(e));
+      setError(problemText(toProblem(e)));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetTrust = async (server: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await settings.forgetTrust(server);
+      setCfg(updated);
+      store.serverSwitched();
+    } catch (e) {
+      setError(problemText(toProblem(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!cfg) {
+    return (
+      <>
+        <h1 className="page-title">{t("settings.server")}</h1>
+        {error ? (
+          <div className="alert bad" role="alert">
+            <IconWarn size={16} />
+            <span className="alert-text">{error}</span>
+          </div>
+        ) : (
+          <div className="loading">
+            <span className="spinner tiny" />
+          </div>
+        )}
+      </>
+    );
+  }
+
+  const profiles = cfg.profiles;
+  const enabledCount = profiles.filter((p) => p.enabled).length;
+
+  return (
+    <>
+      <h1 className="page-title">{t("settings.server")}</h1>
+      <Group title={t("server.title")} foot={t("server.multiApplyHint")}>
+        {profiles.map((p) => {
+          const ep = endpoints.find((e) => e.server === p.server || e.id === p.id);
+          const st = !p.enabled
+            ? "disabled"
+            : switching && ep?.state.state === "disconnected"
+              ? "connecting"
+              : (ep?.state.state ?? "connecting");
+          const tone = st === "connected" ? "good" : st === "connecting" ? "warn" : st === "disconnected" ? "bad" : "muted";
+          const isEditing = editingId === p.id;
+          return isEditing ? (
+            <div key={p.id} className="row stack">
+              <ServerProfileForm
+                initial={p}
+                cfg={cfg}
+                otherAddresses={profiles.filter((x) => x.id !== p.id).map((x) => x.server)}
+                onCancel={() => setEditingId(null)}
+                onForgetTrust={resetTrust}
+                onSave={async (draft) => {
+                  const next = profiles.map((x) => (x.id === p.id ? draft : x));
+                  if (await applyProfiles(next)) setEditingId(null);
+                }}
+              />
+            </div>
+          ) : (
+            <div key={p.id} className={`row server-row ${!p.enabled ? "disabled" : ""}`}>
+              <div className="row-text">
+                <div className="row-title server-row-head">
+                  <span>{p.name}</span>
+                  <span className={`status-pill ${tone} ${st === "connecting" ? "trying" : ""}`}>
+                    <span className="dot" />
+                    {st === "disabled"
+                      ? t("server.disabled")
+                      : t(`server.short.${st === "disconnected" ? "offline" : st}`)}
+                  </span>
+                </div>
+                <div className="row-desc server-row-desc">
+                  <span className="mono">{p.server}</span>
+                  {p.fingerprint === "" && (
+                    <span className="badge warn" title={t("server.unpinnedHint")}>
+                      {t("server.unpinned")}
+                    </span>
+                  )}
+                </div>
+                {p.enabled && ep?.state.state === "disconnected" && !switching && (
+                  <div className="row-desc error-text">
+                    {problemText(ep.state.reason)}
+                    {!p.fingerprint && ep.state.reason.kind === "certMismatch" && (
+                      <>
+                        {" "}
+                        <button type="button" className="text-btn" disabled={busy} onClick={() => void resetTrust(p.server)}>
+                          {t("server.resetTrust")}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="row-control server-row-actions">
+                <button className="ghost-btn small" disabled={busy} onClick={() => setEditingId(p.id)}>
+                  {t("server.edit")}
+                </button>
+                {profiles.length > 1 && (
+                  <button
+                    className="danger-ghost small"
+                    disabled={busy || (p.enabled && enabledCount <= 1)}
+                    title={p.enabled && enabledCount <= 1 ? t("server.needOneEnabled") : undefined}
+                    onClick={() => void applyProfiles(profiles.filter((x) => x.id !== p.id))}
+                  >
+                    {t("server.delete")}
+                  </button>
+                )}
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="switch"
+                  aria-label={t("server.enabled")}
+                  checked={p.enabled}
+                  disabled={busy || (p.enabled && enabledCount <= 1)}
+                  title={p.enabled && enabledCount <= 1 ? t("server.needOneEnabled") : undefined}
+                  onChange={(e) => {
+                    const next = profiles.map((x) => (x.id === p.id ? { ...x, enabled: e.target.checked } : x));
+                    void applyProfiles(next);
+                  }}
+                />
+              </div>
+            </div>
+          );
+        })}
+        {editingId === "new" ? (
+          <div className="row stack">
+            <ServerProfileForm
+              initial={null}
+              cfg={cfg}
+              otherAddresses={profiles.map((x) => x.server)}
+              onCancel={() => setEditingId(null)}
+              onSave={async (draft) => {
+                if (await applyProfiles([...profiles, draft])) setEditingId(null);
+              }}
+            />
+          </div>
+        ) : (
+          <div className="row">
+            <button className="ghost-btn small" disabled={busy || profiles.length >= 16} onClick={() => setEditingId("new")}>
+              + {t("server.add")}
+            </button>
+          </div>
+        )}
+      </Group>
+      {error && (
+        <div className="alert bad" role="alert">
+          <IconWarn size={16} />
+          <span className="alert-text">{error}</span>
+        </div>
+      )}
+    </>
+  );
+}
+
+function ServerProfileForm({
+  initial,
+  cfg,
+  otherAddresses,
+  onCancel,
+  onForgetTrust,
+  onSave,
+}: {
+  initial: ServerProfileView | null;
+  cfg: ServersConfig;
+  otherAddresses: string[];
+  onCancel: () => void;
+  onForgetTrust?: (server: string) => Promise<void>;
+  onSave: (profile: ServerProfile) => Promise<void>;
+}) {
+  const t = useT();
+  const [name, setName] = useState(initial?.name ?? "");
+  const [address, setAddress] = useState(initial?.server ?? "");
+  const [fingerprint, setFingerprint] = useState(initial?.fingerprint ?? "");
+  const [busy, setBusy] = useState(false);
+  const nameId = useId();
+  const addressId = useId();
+  const fpId = useId();
+
+  const cleanAddr = address.trim();
+  const addressOk = validServer(cleanAddr);
+  const duplicate = cleanAddr !== "" && otherAddresses.includes(cleanAddr);
+  const fp = normalizeFingerprint(fingerprint);
+  const cleanName = name.trim() || cleanAddr;
+  const unchanged =
+    !!initial && cleanName === initial.name && cleanAddr === initial.server && fp === initial.fingerprint;
+  const isDefault = cleanAddr === cfg.defaultServer && fp === cfg.defaultFingerprint;
+  const remembered = initial && !fp && cleanAddr === initial.server ? initial.remembered : null;
+  const canSave = addressOk && !duplicate && fp !== null && !unchanged && !busy;
+
+  const submit = async () => {
+    if (!canSave || fp === null) return;
+    setBusy(true);
+    try {
+      await onSave({
+        id: initial?.id ?? `srv-${Date.now().toString(36)}`,
+        name: cleanName,
+        server: cleanAddr,
+        fingerprint: fp,
+        enabled: initial?.enabled ?? true,
+      });
+    } finally {
       setBusy(false);
     }
   };
@@ -578,16 +757,33 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
       className="form"
       onSubmit={(e) => {
         e.preventDefault();
-        void save();
+        void submit();
       }}
     >
+      <div className="field">
+        <label className="field-label" htmlFor={nameId}>
+          <span>
+            {t("server.name")} <span className="field-optional">{t("server.optional")}</span>
+          </span>
+        </label>
+        <input
+          id={nameId}
+          className="text-input"
+          value={name}
+          placeholder={t("server.namePlaceholder")}
+          autoComplete="off"
+          disabled={busy}
+          onChange={(e) => setName(e.target.value)}
+        />
+      </div>
+
       <div className="field">
         <label className="field-label" htmlFor={addressId}>
           {t("server.address")}
         </label>
         <input
           id={addressId}
-          className={`text-input mono ${address.trim() && !addressOk ? "invalid" : ""}`}
+          className={`text-input mono ${cleanAddr && (!addressOk || duplicate) ? "invalid" : ""}`}
           value={address}
           placeholder={cfg.defaultServer}
           spellCheck={false}
@@ -597,7 +793,8 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
           disabled={busy}
           onChange={(e) => setAddress(e.target.value)}
         />
-        {address.trim() && !addressOk && <div className="field-error">{t("server.invalidAddress")}</div>}
+        {cleanAddr && !addressOk && <div className="field-error">{t("server.invalidAddress")}</div>}
+        {addressOk && duplicate && <div className="field-error">{t("server.duplicate")}</div>}
       </div>
 
       <div className="field">
@@ -617,11 +814,10 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
           autoCapitalize="off"
           disabled={busy}
           onChange={(e) => setFingerprint(e.target.value)}
-          // 指纹里没有换行：回车和地址栏一样是保存
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              void save();
+              void submit();
             }
           }}
         />
@@ -634,23 +830,26 @@ function ServerForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (cfg
           <div className="remembered">
             <div className="remembered-head">
               <span>{t("server.remembered")}</span>
-              <button type="button" className="text-btn" disabled={busy} onClick={() => setFingerprint(remembered)}>
-                {t("server.pinRemembered")}
-              </button>
+              <span className="remembered-actions">
+                {onForgetTrust && initial && (
+                  <button
+                    type="button"
+                    className="text-btn"
+                    disabled={busy}
+                    onClick={() => void onForgetTrust(initial.server)}
+                  >
+                    {t("server.clearRemembered")}
+                  </button>
+                )}
+                <button type="button" className="text-btn" disabled={busy} onClick={() => setFingerprint(remembered)}>
+                  {t("server.pinRemembered")}
+                </button>
+              </span>
             </div>
             <div className="mono">{remembered}</div>
           </div>
         )}
       </div>
-
-      <div className="field-hint">{t("server.applyHint")}</div>
-
-      {error && (
-        <div className="alert bad" role="alert">
-          <IconWarn size={16} />
-          <span className="alert-text">{problemText(error)}</span>
-        </div>
-      )}
 
       <div className="form-actions">
         {!isDefault && (

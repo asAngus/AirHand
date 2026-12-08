@@ -2215,12 +2215,69 @@ label.row-title {
   justify-content: space-between;
   gap: 12px;
 }
+.remembered-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
 .remembered .mono {
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--text-3);
   overflow-wrap: anywhere;
   user-select: text;
+}
+.host-server-codes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.host-server-code {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--r);
+  background: var(--sunken);
+}
+.host-server-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 550;
+}
+.big-code.compact {
+  font-size: 24px;
+  line-height: 1.2;
+}
+.server-picks button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.server-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.server-row-desc {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.server-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.error-text {
+  color: var(--bad);
+}
+.badge.subtle {
+  background: var(--sunken);
+  color: var(--text-2);
 }
 .loading {
   display: flex;

@@ -117,9 +117,23 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
         return;
     };
     let mut status = state.hub.subscribe();
-    let mut links = config::watch_link();
+    let mut links = config::watch_links();
+    let active = links.borrow_and_update().clone();
+    let endpoints: Vec<airhand_link::console::ServerEndpoint> = active
+        .iter()
+        .map(|sl| airhand_link::console::ServerEndpoint {
+            id: sl.id.clone(),
+            name: sl.name.clone(),
+            link: sl.link.clone(),
+        })
+        .collect();
+    let primary_link = active
+        .first()
+        .map(|sl| sl.link.clone())
+        .unwrap_or_else(config::link);
     let setup = Setup {
-        link: links.borrow_and_update().clone(),
+        link: primary_link,
+        servers: endpoints,
         identity,
         info: serde_json::to_value(crate::app_info()).unwrap_or_default(),
         // 控制台自己显示和服务器的连接，托盘只显示被控端的

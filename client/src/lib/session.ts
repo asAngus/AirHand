@@ -122,6 +122,7 @@ export class RemoteSession implements GamepadTarget {
   readonly kind = "desktop" as const;
   readonly id = `s${nextId++}`;
   readonly code: string;
+  server: string | null = null;
   /** 画面：包着每一路画面的 canvas（只看一个显示器时只有一个）。键盘焦点、鼠标事件、锁定指针都在它上面 */
   readonly screen: HTMLDivElement;
 
@@ -307,12 +308,14 @@ export class RemoteSession implements GamepadTarget {
   constructor(
     code: string,
     settings: QualitySettings,
-    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand">,
+    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "server">,
     pairing?: string | null,
+    server?: string | null,
   ) {
     this.code = code;
     this.codeNum = Number(code.replace(/\D/g, ""));
     this.settings = settings;
+    this.server = server ?? saved?.server ?? null;
     if (saved) {
       this.resume = saved.resume;
       this.hostName = saved.name;
@@ -464,6 +467,7 @@ export class RemoteSession implements GamepadTarget {
           resume: this.resume,
           hostKey: this.hostKey,
           pairing: this.pairing,
+          server: this.server,
           settings: sent,
           audio,
           view,
@@ -492,6 +496,7 @@ export class RemoteSession implements GamepadTarget {
     this.pairing = null;
     this.connectedOnce = true;
     this.sid = info.sid;
+    if (info.server) this.server = info.server;
     this.hostName = info.hostName;
     this.hostOs = info.hostOs;
     // 收到对方的 hello 才算开始；
@@ -599,8 +604,9 @@ export class RemoteSession implements GamepadTarget {
   }
 
   /** 服务器通知：控制码为 `code` 的被控端重新上线了 */
-  hostOnline(code: number) {
+  hostOnline(code: number, server?: string) {
     if (code !== this.codeNum || this.disposed) return;
+    if (server && this.server && server !== this.server) return;
     this.onlineAt = performance.now();
     if (this.state === "waiting") this.retryNow();
   }

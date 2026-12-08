@@ -29,12 +29,27 @@ pub struct AppStatus {
     pub update: crate::update::UpdateStatus,
 }
 
+/// 单台服务器上的被控端状态
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostServerStatus {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub state: ServerState,
+    #[serde(default)]
+    pub code: Option<u32>,
+}
+
 /// 被控端的状态。Windows 安装版由系统服务里的被控端经命名管道发给托盘（见 `winsvc::ipc`）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostStatus {
     pub server: ServerState,
     /// 控制码（已连接时有效）
     pub code: Option<u32>,
+    /// 所有启用中转服务器的被控端状态（多服务端管理）
+    #[serde(default)]
+    pub servers: Vec<HostServerStatus>,
     /// 正在控制本机的控制端
     pub controllers: Vec<Controller>,
     /// 配对码（6 位数字，见 `airhand_proto::handshake` 的"配对"）。`None`：还不知道（被控端还没启动、托盘还没连上服务里的被控端）
@@ -65,6 +80,7 @@ impl Default for HostStatus {
         Self {
             server: ServerState::Connecting,
             code: None,
+            servers: Vec::new(),
             controllers: Vec::new(),
             pairing: None,
             pairing_locked: false,
@@ -114,6 +130,16 @@ pub fn new_hub() -> StatusHub {
 /// 和界面之间的 JSON 是 camelCase（见 `client/src/lib/api.ts` 的 `HostState`）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HostServerView {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub state: ServerState,
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostView {
     /// 本机有被控端（调试构建只当控制端时没有：主窗口里不显示"本机"）
     pub available: bool,
@@ -123,6 +149,8 @@ pub struct HostView {
     pub server: ServerState,
     /// 控制码（6 位数字，连上服务器时才有）
     pub code: Option<String>,
+    /// 各中转服务器的被控端状态与控制码
+    pub servers: Vec<HostServerView>,
     pub pairing: Option<String>,
     pub pairing_locked: bool,
     pub paired: usize,
@@ -200,11 +228,26 @@ impl HostView {
             (ServerState::Connected, Some(c)) => Some(format!("{c:06}")),
             _ => None,
         };
+        let servers = h
+            .servers
+            .iter()
+            .map(|s| HostServerView {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                server: s.server.clone(),
+                state: s.state.clone(),
+                code: match (&s.state, s.code) {
+                    (ServerState::Connected, Some(c)) => Some(format!("{c:06}")),
+                    _ => None,
+                },
+            })
+            .collect();
         Self {
             available: hosting,
             runtime,
             server: h.server.clone(),
             code,
+            servers,
             pairing: h.pairing.clone(),
             pairing_locked: h.pairing_locked,
             paired: h.paired,

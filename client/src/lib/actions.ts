@@ -17,6 +17,15 @@ let pending: Session | null = null;
  */
 export interface OpenOptions {
   pairing?: string | null;
+  server?: string | null;
+}
+
+function findSavedDevice(devicesList: SavedDevice[], code: string, server?: string | null): SavedDevice | undefined {
+  const target = server?.trim() || null;
+  return (
+    (target ? devicesList.find((d) => d.code === code && (d.server ?? null) === target) : undefined) ??
+    devicesList.find((d) => d.code === code)
+  );
 }
 
 /**
@@ -25,7 +34,16 @@ export interface OpenOptions {
  */
 export async function openSession(code: string, settings: QualitySettings, opts: OpenOptions = {}): Promise<void> {
   const st = store.get();
-  const dup = st.sessions.filter(isDesktop).find((s) => s.code === code);
+  const saved = findSavedDevice(st.devices, code, opts.server ?? st.draft.server);
+  const server =
+    opts.server ??
+    st.draft.server ??
+    saved?.server ??
+    st.servers.find((s) => s.state.state === "connected")?.server ??
+    null;
+  const dup = st.sessions
+    .filter(isDesktop)
+    .find((s) => s.code === code && (!server || !s.server || s.server === server));
   if (dup) {
     store.setView(dup.id);
     if (dup.state === "closed") {
@@ -36,11 +54,8 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   }
   if (st.draft.busy) return;
   if (st.view !== "home") store.setView("home");
-  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: false });
-  // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
-  // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
-  const saved = st.devices.find((d) => d.code === code);
-  const s = new RemoteSession(code, settings, saved, opts.pairing);
+  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: false, server });
+  const s = new RemoteSession(code, settings, saved, opts.pairing, server);
   pending = s;
   try {
     await s.open();
@@ -71,14 +86,19 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
   const st = store.get();
   if (st.draft.busy) return;
   if (st.view !== "home") store.setView("home");
-  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: true });
-  // 和桌面会话一样：我的设备里有的带着上次的重连凭证、只认记着的对方公钥
-  const saved = st.devices.find((d) => d.code === code);
+  const saved = findSavedDevice(st.devices, code, opts.server ?? st.draft.server);
+  const server =
+    opts.server ??
+    st.draft.server ??
+    saved?.server ??
+    st.servers.find((srv) => srv.state.state === "connected")?.server ??
+    null;
+  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: true, server });
   // 终端（xterm.js）用到时才加载：不开终端的不用多下载它
   let s: TerminalSession;
   try {
     const { TerminalSession } = await import("./terminal");
-    s = new TerminalSession(code, saved, opts.pairing);
+    s = new TerminalSession(code, saved, opts.pairing, server);
   } catch (e) {
     store.patchDraft({ busy: false, error: toProblem(e) });
     return;
@@ -118,8 +138,8 @@ export function closeTab(view: string) {
 export function reopenLast() {
   const r = store.get().recent[0];
   if (!r) return;
-  if (r.settings) void openSession(r.code, r.settings);
-  else void openTerminal(r.code);
+  if (r.settings) void openSession(r.code, r.settings, { server: r.server ?? null });
+  else void openTerminal(r.code, { server: r.server ?? null });
 }
 
 // ── 本机 ──
@@ -139,7 +159,12 @@ export async function loadDevices() {
   });
   // 读的时候控制台里可能已经记下了新连上的（很少见）：合在一起
   const now = store.get().devices;
-  const merged = list ? devices.sortDevices([...now, ...list.filter((d) => !now.some((x) => x.code === d.code))]) : now;
+  const merged = list
+    ? devices.sortDevices([
+        ...now,
+        ...list.filter((d) => !now.some((x) => x.code === d.code && (x.server ?? null) === (d.server ?? null))),
+      ])
+    : now;
   store.setDevices(merged.slice(0, devices.MAX_DEVICES), list !== null);
   if (list && now.length > 0) saveDevices();
 }
@@ -171,7 +196,7 @@ function setDevices(list: SavedDevice[]) {
   saveDevices();
 }
 
-/** 连上了：记下这台电脑（名字、系统、重连凭证、画质、鼠标模式、时间） */
+/** 连上了：记下这台电脑（名字、系统、重连凭证、画质、鼠标模式、所属服务端、时间） */
 export function rememberSession(s: RemoteSession) {
   const seen = {
     code: s.code,
@@ -181,6 +206,7 @@ export function rememberSession(s: RemoteSession) {
     quality: s.settings,
     hostKey: s.hostKey,
     mouse: s.mouseMode,
+    server: s.server,
     swapCtrlCommand: s.swapCtrlCommand,
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
@@ -195,23 +221,27 @@ function rememberTerminal(s: TerminalSession) {
     resume: s.resumeToken,
     quality: null,
     hostKey: s.hostKey,
+    server: s.server,
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
 
 /** 画质改了：下次用同样的画质连（只更新已经记下的） */
 function rememberQuality(s: RemoteSession) {
-  setDevices(devices.patchDevice(store.get().devices, s.code, { quality: s.settings }));
+  setDevices(devices.patchDevice(store.get().devices, s.code, { quality: s.settings }, s.server));
 }
 
 /** 输入偏好按设备记住（只更新已经记下的） */
 function rememberInputSettings(s: RemoteSession) {
-  setDevices(devices.patchDevice(store.get().devices, s.code, { mouse: s.mouseMode, swapCtrlCommand: s.swapCtrlCommand }));
+  setDevices(
+    devices.patchDevice(store.get().devices, s.code, { mouse: s.mouseMode, swapCtrlCommand: s.swapCtrlCommand }, s.server),
+  );
 }
 
-export const renameDevice = (code: string, name: string) =>
-  setDevices(devices.renameDevice(store.get().devices, code, name));
-export const forgetDevice = (code: string) => setDevices(devices.forgetDevice(store.get().devices, code));
+export const renameDevice = (code: string, name: string, server?: string | null) =>
+  setDevices(devices.renameDevice(store.get().devices, code, name, server));
+export const forgetDevice = (code: string, server?: string | null) =>
+  setDevices(devices.forgetDevice(store.get().devices, code, server));
 export const restoreDevice = (d: SavedDevice) => setDevices(devices.restoreDevice(store.get().devices, d));
 
 /** 等正在保存的存完（关闭窗口之前） */
@@ -223,9 +253,10 @@ export function focusActive() {
   st.sessions.find((s) => s.id === st.view)?.focus();
 }
 
-/** 主页上的连接：清空输入（画质的选择留着） */
+/** 主页上的连接：清空输入（画质、服务器的选择留着） */
 export function resetDraft() {
-  store.patchDraft({ ...emptyDraft(), preset: store.get().draft.preset });
+  const { preset, server } = store.get().draft;
+  store.patchDraft({ ...emptyDraft(), preset, server });
 }
 
 // ── 关闭窗口 ──

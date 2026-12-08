@@ -18,7 +18,7 @@ function run(c: NonNullable<Confirm>) {
       return void quitApp();
     case "newCode":
       store.setConfirm(null);
-      return hostAction({ cmd: "newCode" });
+      return hostAction({ cmd: "newCode", server: c.server });
     case "forgetPaired":
       store.setConfirm(null);
       return hostAction({ cmd: "forgetPaired" });

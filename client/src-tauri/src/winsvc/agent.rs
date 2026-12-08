@@ -67,6 +67,7 @@ pub fn run(args: &[String]) -> i32 {
     let host = HostService::start(hub.clone(), HostCode::default());
     let agent = super::ipc::Agent {
         cmds: host.commands(),
+        targeted_new_code: Some(host.targeted_new_code()),
         autostart: Arc::new(watch::Sender::new(config::settings().autostart)),
         gate: host.gate().clone(),
     };

@@ -447,13 +447,16 @@ fn on_console_destroyed(app: &AppHandle) {
 /// 主窗口里对本机（被控端）和 Airhand 本身的操作（`app_action` 命令）。托盘菜单里的几项也走这里。
 /// 和界面之间的 JSON 是 `{ "cmd": "setLockOnEnd", "on": true }` 这样（见 `client/src/lib/api.ts` 的 `HostAction`）；
 /// 只有某个系统才有的操作在别的系统上什么也不做
-#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase")]
 enum Action {
     /// 断开所有正在控制本机的控制端
     KickAll,
-    /// 更换控制码（旧码立即失效，配对也全部作废）
-    NewCode,
+    /// 更换控制码（旧码立即失效，配对也全部作废）；可指定只换某台服务端
+    NewCode {
+        #[serde(default)]
+        server: Option<String>,
+    },
     /// 换一个配对码（暂停了的配对随之恢复）
     NewPairing,
     /// 忘掉所有配对过的控制端
@@ -504,13 +507,21 @@ fn do_action(app: &AppHandle, action: Action) {
     info!(?action, "action from the main window");
     let state = app.state::<AppState>();
     match action {
-        Action::KickAll | Action::NewCode => {
-            let cmd = match action {
-                Action::KickAll => HostCmd::KickAll,
-                _ => HostCmd::NewCode,
-            };
+        Action::KickAll => {
             if let Some(h) = &state.services.lock().unwrap().host {
-                h.send(cmd);
+                h.send(HostCmd::KickAll);
+            }
+        }
+        Action::NewCode { server } => {
+            if let Some(h) = &state.services.lock().unwrap().host {
+                match h {
+                    Hosting::InProcess(host) => host.new_code_for(server),
+                    #[cfg(windows)]
+                    Hosting::Service(link) => match server {
+                        Some(s) => link.send(winsvc::ipc::ToAgent::NewCodeFor { server: s }),
+                        None => link.send(winsvc::ipc::ToAgent::NewCode),
+                    },
+                }
             }
         }
         Action::NewPairing | Action::ForgetPaired => {
@@ -731,6 +742,101 @@ async fn devices_save(
 }
 
 /// 中转服务器的设置（控制台的服务器详情里显示、修改）
+#[tauri::command]
+async fn servers_config() -> Result<config::ServersConfig, Problem> {
+    tauri::async_runtime::spawn_blocking(config::servers_config)
+        .await
+        .map_err(Problem::failed)
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn set_servers_config(
+    state: tauri::State<'_, AppState>,
+    profiles: Vec<config::ServerProfile>,
+) -> Result<config::ServersConfig, Problem> {
+    #[cfg(windows)]
+    if state.service_mode {
+        let mut links = config::watch_links();
+        {
+            let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
+            let sv = state.services.lock().unwrap();
+            match &sv.host {
+                Some(Hosting::Service(link)) if connected => {
+                    link.send(winsvc::ipc::ToAgent::SetServers {
+                        profiles: profiles.clone(),
+                    });
+                }
+                _ => {
+                    return Err(Problem::failed(
+                        "the Airhand service isn't reachable from this session",
+                    ));
+                }
+            }
+        }
+        let expected_servers: Vec<String> = profiles
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.server.trim().to_string())
+            .collect();
+        let applied = links.wait_for(|cur| {
+            cur.len() == expected_servers.len()
+                && cur
+                    .iter()
+                    .zip(&expected_servers)
+                    .all(|(a, b)| a.link.server == *b)
+        });
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), applied).await,
+            Ok(Ok(_))
+        ) {
+            return Err(Problem::failed(
+                "the Airhand service didn't apply the new server settings (see its log)",
+            ));
+        }
+        return servers_config().await;
+    }
+    tauri::async_runtime::spawn_blocking(move || config::set_servers(profiles))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))?;
+    servers_config().await
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn forget_server_trust(
+    state: tauri::State<'_, AppState>,
+    server: String,
+) -> Result<config::ServersConfig, Problem> {
+    #[cfg(windows)]
+    if state.service_mode {
+        let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
+        let sv = state.services.lock().unwrap();
+        match &sv.host {
+            Some(Hosting::Service(link)) if connected => {
+                link.send(winsvc::ipc::ToAgent::ForgetTrust {
+                    server: server.clone(),
+                });
+            }
+            _ => {
+                return Err(Problem::failed(
+                    "the Airhand service isn't reachable from this session",
+                ));
+            }
+        }
+        drop(sv);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        config::refresh_links();
+        return servers_config().await;
+    }
+    tauri::async_runtime::spawn_blocking(move || config::forget_trust(&server))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))?;
+    servers_config().await
+}
+
 #[tauri::command]
 async fn server_config() -> Result<config::ServerConfig, Problem> {
     // 要读配置文件里记住的证书
@@ -1057,6 +1163,9 @@ pub fn run() {
             devices_save,
             server_config,
             set_server_config,
+            servers_config,
+            set_servers_config,
+            forget_server_trust,
             update_status,
             update_check,
             update_install,

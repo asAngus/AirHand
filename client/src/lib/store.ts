@@ -2,7 +2,17 @@
 // "我的设备"保存在 config.toml 里（见 actions.ts 的 saveDevices）；画面增强、本地光标、滚屏方式是这台电脑自己显示的偏好，
 // 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
-import type { AppInfo, Codec, HostState, Problem, QualitySettings, SavedDevice, ServerState, UpdateStatus } from "./api";
+import type {
+  AppInfo,
+  Codec,
+  HostState,
+  Problem,
+  QualitySettings,
+  SavedDevice,
+  ServerEndpointState,
+  ServerState,
+  UpdateStatus,
+} from "./api";
 import { fmtCode } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
@@ -26,6 +36,8 @@ export type SettingsSection = "general" | "host" | "server" | "updates" | "about
 export interface Draft {
   digits: string[];
   preset: PresetId;
+  /** 指定要使用的中转服务器地址（null 时优先用已连接的主服务器） */
+  server: string | null;
   /** 配对码（对方要求配对时才显示这一栏，见 ConnectView） */
   pairing: string;
   /** 最近一次连的是终端（要配对码时按回车接着开终端） */
@@ -39,6 +51,7 @@ export interface Draft {
 export interface Recent {
   code: string;
   name: string;
+  server?: string | null;
   settings: QualitySettings | null;
 }
 
@@ -48,7 +61,7 @@ export interface Recent {
 export type Confirm =
   | null
   | { kind: "close"; sessions: number }
-  | { kind: "newCode" }
+  | { kind: "newCode"; server?: string; serverName?: string }
   | { kind: "forgetPaired"; n: number }
   | { kind: "quit" };
 
@@ -70,6 +83,8 @@ interface State {
   devicesSaved: boolean;
   confirm: Confirm;
   server: ServerState;
+  /** 所有已启用的中转服务器连接状态 */
+  servers: ServerEndpointState[];
   /**
    * 最近一次连不上服务器的原因。断开后会自动重试（状态在 disconnected 和 connecting 之间来回），
    * 重试期间也保留它，界面就不会一会儿显示错误、一会儿又消失；连上后清除
@@ -144,6 +159,7 @@ function saveLocal(key: string, value: string) {
 export const emptyDraft = (): Draft => ({
   digits: Array(6).fill(""),
   preset: DEFAULT_PRESET,
+  server: null,
   pairing: "",
   terminal: false,
   busy: false,
@@ -162,6 +178,7 @@ let state: State = {
   devicesSaved: false,
   confirm: null,
   server: { state: "connecting" },
+  servers: [],
   serverProblem: null,
   switchingServer: false,
   app: null,
@@ -239,6 +256,25 @@ export const store = {
     set({ server, serverProblem, switchingServer });
     if (server.state === "connected" && was !== "connected") for (const s of state.sessions) s.serverConnected();
   },
+  setServers: (servers: ServerEndpointState[]) => {
+    const prev = state.servers;
+    let draft = state.draft;
+    if (draft.server && servers.length > 0 && !servers.some((s) => s.server === draft.server || s.id === draft.server)) {
+      draft = { ...draft, server: null };
+    }
+    set({ servers, draft });
+    // 若某台重连中的服务端刚刚恢复为 connected，唤醒等待该服务端的会话立即重连
+    for (const ep of servers) {
+      if (ep.state.state === "connected") {
+        const wasConnected = prev.some((p) => p.server === ep.server && p.state.state === "connected");
+        if (!wasConnected) {
+          for (const s of state.sessions) {
+            if (!s.server || s.server === ep.server || s.server === ep.id) s.serverConnected();
+          }
+        }
+      }
+    }
+  },
   /** 刚在控制台里换了服务器设置：之前的问题是旧服务器的，不算了；重连期间不算离线（见 switchingServer） */
   serverSwitched: () => {
     clearTimeout(switchingTimer);
@@ -248,8 +284,8 @@ export const store = {
     set({ switchingServer: true, serverProblem: null });
   },
   /** 在等的被控端重新上线了（见 RemoteSession.hostOnline） */
-  hostOnline: (code: number) => {
-    for (const s of state.sessions) s.hostOnline(code);
+  hostOnline: (code: number, server?: string) => {
+    for (const s of state.sessions) s.hostOnline(code, server);
   },
   setApp: (app: AppInfo) => set({ app }),
   setHost: (host: HostState) => set({ host }),
@@ -310,8 +346,10 @@ export const store = {
     set({
       sessions: [...state.sessions, s],
       view: s.id,
-      draft: { ...emptyDraft(), preset: state.draft.preset },
-      recent: state.recent.filter((r) => r.code !== s.code || (r.settings === null) !== (s.kind === "terminal")),
+      draft: { ...emptyDraft(), preset: state.draft.preset, server: state.draft.server },
+      recent: state.recent.filter(
+        (r) => r.code !== s.code || (r.server ?? null) !== (s.server ?? null) || (r.settings === null) !== (s.kind === "terminal"),
+      ),
     }),
   /** 关闭会话标签（断开连接）。和浏览器一样，关掉当前标签后显示右边的，没有就显示左边的 */
   remove: (id: string) => {
@@ -322,8 +360,10 @@ export const store = {
     const sessions = state.sessions.filter((x) => x.id !== id);
     const settings = isDesktop(s) ? s.settings : null;
     const recent = [
-      { code: s.code, name: s.hostName, settings },
-      ...state.recent.filter((r) => r.code !== s.code || (r.settings === null) !== (settings === null)),
+      { code: s.code, name: s.hostName, server: s.server, settings },
+      ...state.recent.filter(
+        (r) => r.code !== s.code || (r.server ?? null) !== (s.server ?? null) || (r.settings === null) !== (settings === null),
+      ),
     ].slice(0, MAX_RECENT);
     let { view } = state;
     if (view === id || (view === "grid" && !sessions.some(isDesktop))) {
@@ -363,7 +403,12 @@ export function useStore<T>(select: (s: State) => T): T {
 
 /** 会话显示的名字：在我的设备里起过名字就用它，否则用对方的设备名，都没有就是控制码 */
 export function useSessionTitle(s: Session): string {
-  const alias = useStore((st) => st.devices.find((d) => d.code === s.code)?.alias ?? null);
+  const alias = useStore(
+    (st) =>
+      st.devices.find((d) => d.code === s.code && (d.server ?? null) === (s.server ?? null))?.alias ??
+      st.devices.find((d) => d.code === s.code)?.alias ??
+      null,
+  );
   return alias || s.hostName || fmtCode(s.code);
 }
 

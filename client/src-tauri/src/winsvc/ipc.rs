@@ -67,6 +67,9 @@ pub struct AgentStatus {
     /// 托盘这边再换（见 [`ToAgent::SetServer`]）
     #[serde(default)]
     pub server: Option<crate::config::ServerChoice>,
+    /// 所有中转服务器配置（含禁用的）：托盘跟随同步到本进程 [`config::apply_servers`]
+    #[serde(default)]
+    pub servers: Vec<crate::config::ServerProfile>,
 }
 
 /// 托盘 → 被控端
@@ -118,6 +121,18 @@ pub enum ToAgent {
     SetServer {
         server: String,
         fingerprint: String,
+    },
+    /// 控制台里管理的多服务端配置：写进 config.toml 并立即应用到被控端，随后 via `AgentStatus::servers` 通知托盘
+    SetServers {
+        profiles: Vec<crate::config::ServerProfile>,
+    },
+    /// 只针对某台服务端换新的控制码
+    NewCodeFor {
+        server: String,
+    },
+    /// 清除已记住的服务端证书指纹并重连
+    ForgetTrust {
+        server: String,
     },
 }
 
@@ -175,8 +190,19 @@ pub(super) fn create(name: &str, first: bool) -> Result<NamedPipeServer> {
 #[derive(Clone)]
 pub struct Agent {
     pub cmds: mpsc::UnboundedSender<HostCmd>,
+    pub targeted_new_code: Option<mpsc::UnboundedSender<Option<String>>>,
     pub autostart: Arc<watch::Sender<bool>>,
     pub gate: Arc<DesktopGate>,
+}
+
+impl Agent {
+    fn host_new_code_for(&self, server: Option<String>) {
+        if let Some(tx) = &self.targeted_new_code {
+            let _ = tx.send(server);
+        } else if server.is_none() {
+            let _ = self.cmds.send(HostCmd::NewCode);
+        }
+    }
 }
 
 /// 在本会话的管道上接受托盘的连接
@@ -235,15 +261,30 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
     let mut lines = BufReader::new(r).lines();
     let mut hub_rx = hub.subscribe();
     let mut auto_rx = agent.autostart.subscribe();
-    let mut link_rx = crate::config::watch_link();
+    let mut link_rx = crate::config::watch_links();
     let mut last: Option<AgentStatus> = None;
     loop {
+        let active_links = link_rx.borrow_and_update().clone();
+        let primary = active_links
+            .first()
+            .map(|l| crate::config::ServerChoice::of(&l.link))
+            .unwrap_or_else(|| crate::config::ServerChoice::of(&crate::config::link()));
+        let profiles = crate::config::servers_config()
+            .profiles
+            .into_iter()
+            .map(|v| crate::config::ServerProfile {
+                id: v.id,
+                name: v.name,
+                server: v.server,
+                fingerprint: v.fingerprint,
+                enabled: v.enabled,
+            })
+            .collect();
         let status = AgentStatus {
             host: hub_rx.borrow_and_update().host.clone(),
             autostart: *auto_rx.borrow_and_update(),
-            server: Some(crate::config::ServerChoice::of(
-                &link_rx.borrow_and_update(),
-            )),
+            server: Some(primary),
+            servers: profiles,
         };
         if last.as_ref() != Some(&status) {
             send_line(&mut w, &status).await?;
@@ -341,6 +382,25 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => warn!("can't change the relay server: {e:#}"),
                 Err(e) => warn!("can't change the relay server: {e}"),
+            }
+        }
+        ToAgent::SetServers { profiles } => {
+            let r = tokio::task::spawn_blocking(move || crate::config::set_servers(profiles)).await;
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("can't update relay server profiles: {e:#}"),
+                Err(e) => warn!("can't update relay server profiles: {e}"),
+            }
+        }
+        ToAgent::NewCodeFor { server } => {
+            agent.host_new_code_for(Some(server));
+        }
+        ToAgent::ForgetTrust { server } => {
+            let r = tokio::task::spawn_blocking(move || crate::config::forget_trust(&server)).await;
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("can't forget server trust: {e:#}"),
+                Err(e) => warn!("can't forget server trust: {e}"),
             }
         }
         ToAgent::SetAutostart { on } => {
@@ -538,7 +598,9 @@ async fn talk(
                 let st: AgentStatus = serde_json::from_str(&line)?;
                 *seen_running = true;
                 // 控制台跟着被控端用同一个服务器（控制台里改了服务器设置时，被控端换好了才到这里）
-                if let Some(server) = &st.server {
+                if !st.servers.is_empty() {
+                    crate::config::apply_servers(&st.servers);
+                } else if let Some(server) = &st.server {
                     crate::config::apply_server(server);
                 }
                 hub.send_modify(|s| {
@@ -573,6 +635,7 @@ mod tests {
         let autostart = Arc::new(watch::Sender::new(true));
         let agent = Agent {
             cmds: cmd_tx,
+            targeted_new_code: None,
             autostart,
             gate: DesktopGate::load(hub.clone()),
         };

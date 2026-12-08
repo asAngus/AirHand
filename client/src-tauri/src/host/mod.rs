@@ -27,6 +27,7 @@ pub mod virtual_display;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use airhand_link::ServerState;
@@ -42,7 +43,7 @@ use tracing::{info, warn};
 pub use airhand_link::host::HostCmd;
 
 use crate::config;
-use crate::status::StatusHub;
+use crate::status::{HostServerStatus, StatusHub};
 
 /// 在"每显示器 DPI 感知"上下文中执行（线程级）。
 ///
@@ -160,20 +161,21 @@ pub(crate) fn missing_permission(e: &anyhow::Error) -> bool {
 /// 刚装好（还没有控制码）时每次都会领到一个新的，更换过控制码时又会把换掉的旧控制码取回来。
 /// 只在内存里：配置文件写不进去时，这次运行里也不会丢
 #[derive(Clone, Default)]
-pub struct HostCode(Arc<Mutex<Option<Option<Reclaim>>>>);
+pub struct HostCode(Arc<Mutex<HashMap<String, Option<Reclaim>>>>);
 
 impl HostCode {
-    /// 现在的控制码，`None`：还没有（让服务器分配一个）。第一次用时从配置文件读。不在创建时读：
-    /// Windows 安装版的托盘也有一份但用不到，它解不开服务保存的密钥
-    fn current(&self) -> Option<Reclaim> {
-        *self.lock().get_or_insert_with(|| config::settings().code())
+    fn current_for(&self, server: &str) -> Option<Reclaim> {
+        *self
+            .lock()
+            .entry(server.to_string())
+            .or_insert_with(|| config::settings().code_for(server))
     }
 
-    fn set(&self, code: Option<Reclaim>) {
-        *self.lock() = Some(code);
+    fn set_for(&self, server: &str, code: Option<Reclaim>) {
+        self.lock().insert(server.to_string(), code);
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<Option<Reclaim>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Option<Reclaim>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -181,6 +183,7 @@ impl HostCode {
 pub struct HostService {
     task: JoinHandle<()>,
     cmd: mpsc::UnboundedSender<HostCmd>,
+    targeted_new_code: mpsc::UnboundedSender<Option<String>>,
     gate: Arc<DesktopGate>,
     /// 被控端运行期间按"不自动睡眠"不让电脑空闲睡眠（macOS，见 [`power`]）
     _hosting: power::Hosting,
@@ -206,10 +209,12 @@ impl HostService {
         });
         let gate = DesktopGate::load(hub.clone());
         let (cmd, rx) = mpsc::unbounded_channel();
-        let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx));
+        let (targeted_new_code, targeted_rx) = mpsc::unbounded_channel();
+        let task = tauri::async_runtime::spawn(run(hub, gate.clone(), code, rx, targeted_rx));
         Self {
             task,
             cmd,
+            targeted_new_code,
             gate,
             _hosting: power::hosting(),
         }
@@ -217,6 +222,17 @@ impl HostService {
 
     pub fn send(&self, c: HostCmd) {
         let _ = self.cmd.send(c);
+    }
+
+    /// 仅给指定的服务端（按 `id` 或地址匹配）换新的控制码；`None` 时全部更换
+    pub fn new_code_for(&self, server: Option<String>) {
+        let _ = self.targeted_new_code.send(server);
+    }
+
+    /// 按服务端换控制码的内部通道（供 Windows 服务转发）
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn targeted_new_code(&self) -> mpsc::UnboundedSender<Option<String>> {
+        self.targeted_new_code.clone()
     }
 
     /// 本机的身份、配对码、配对过的控制端（托盘菜单里换配对码、忘掉配对过的控制端）
@@ -238,60 +254,121 @@ impl Drop for HostService {
     }
 }
 
+fn sync_aggregate_host(host: &mut crate::status::HostStatus) {
+    let best = host
+        .servers
+        .iter()
+        .find(|s| matches!(s.state, ServerState::Connected) && s.code.is_some())
+        .or_else(|| {
+            host.servers
+                .iter()
+                .find(|s| matches!(s.state, ServerState::Connected))
+        })
+        .or_else(|| {
+            host.servers
+                .iter()
+                .find(|s| matches!(s.state, ServerState::Connecting))
+        })
+        .or_else(|| host.servers.first());
+    if let Some(b) = best {
+        host.server = b.state.clone();
+        host.code = b.code;
+    } else {
+        host.server = ServerState::Connecting;
+        host.code = None;
+    }
+}
+
 async fn run(
     hub: StatusHub,
     gate: Arc<DesktopGate>,
     code: HostCode,
     mut cmds: mpsc::UnboundedReceiver<HostCmd>,
+    mut targeted_new_code: mpsc::UnboundedReceiver<Option<String>>,
 ) {
     // 上次意外退出时虚拟显示器还启用着、防窥撤下的本机显示器还没放回来：先恢复，再接会话
     let _ = tokio::task::spawn_blocking(virtual_display::recover).await;
-    let events = Arc::new(TrayStatus {
-        hub,
-        gate: gate.clone(),
-        code: code.clone(),
-    });
-    let mut links = config::watch_link();
+    let mut links = config::watch_links();
     loop {
-        let link = links.borrow_and_update().clone();
-        {
-            // 现在的控制码（第一次启动时是 config.toml 里保存的）：第一次连接就取回它
-            let reclaim = code.current();
-            // 换服务器时要把这一轮整个丢掉：命令经一个每轮新建的通道转过去
+        let active = links.borrow_and_update().clone();
+        let initial_servers: Vec<HostServerStatus> = active
+            .iter()
+            .map(|sl| HostServerStatus {
+                id: sl.id.clone(),
+                name: sl.name.clone(),
+                server: sl.link.server.clone(),
+                state: ServerState::Connecting,
+                code: None,
+            })
+            .collect();
+        hub.send_modify(|s| {
+            s.host.servers = initial_servers;
+            s.host.controllers.clear();
+            sync_aggregate_host(&mut s.host);
+        });
+
+        let mut cmd_txs = Vec::with_capacity(active.len());
+        let mut runner_tasks = tokio::task::JoinSet::new();
+        for (idx, sl) in active.iter().enumerate() {
+            let server_addr = sl.link.server.clone();
+            let reclaim = code.current_for(&server_addr);
             let (tx, rx) = mpsc::unbounded_channel();
-            let gate = gate.clone();
-            let host = airhand_link::host::run(
-                link,
-                config::persistent(),
-                reclaim,
-                events.clone(),
-                move |inc| {
-                    let gate = gate.clone();
-                    async move {
-                        let _ = session::run(inc, gate).await;
-                    }
-                },
-                rx,
-            );
-            tokio::pin!(host);
-            loop {
-                tokio::select! {
-                    // 不会结束（一直重连）
-                    () = &mut host => break,
-                    Some(cmd) = cmds.recv() => {
-                        let _ = tx.send(cmd);
-                    }
-                    // 控制台里换了服务器设置（见 config::set_server）
-                    Ok(()) = links.changed() => {
-                        info!("the relay server settings changed, reconnecting the host");
+            cmd_txs.push((sl.id.clone(), server_addr.clone(), tx));
+            let events = Arc::new(TrayStatus {
+                hub: hub.clone(),
+                gate: gate.clone(),
+                code: code.clone(),
+                index: idx,
+                server_addr,
+            });
+            let g = gate.clone();
+            let link = sl.link.clone();
+            runner_tasks.spawn(async move {
+                airhand_link::host::run(
+                    link,
+                    config::persistent(),
+                    reclaim,
+                    events,
+                    move |inc| {
+                        let gate = g.clone();
+                        async move {
+                            let _ = session::run(inc, gate).await;
+                        }
+                    },
+                    rx,
+                )
+                .await;
+            });
+        }
+
+        loop {
+            tokio::select! {
+                Some(_) = runner_tasks.join_next(), if !runner_tasks.is_empty() => {
+                    if runner_tasks.is_empty() {
                         break;
                     }
                 }
+                Some(cmd) = cmds.recv() => {
+                    for (_, _, tx) in &cmd_txs {
+                        let _ = tx.send(cmd);
+                    }
+                }
+                Some(target) = targeted_new_code.recv() => {
+                    for (id, srv, tx) in &cmd_txs {
+                        if target.as_deref().is_none_or(|t| t == id || t == srv) {
+                            let _ = tx.send(HostCmd::NewCode);
+                        }
+                    }
+                }
+                // 控制台里换了服务器设置（见 config::set_servers / set_server）
+                Ok(()) = links.changed() => {
+                    info!("the relay server settings changed, reconnecting the host");
+                    break;
+                }
             }
         }
-        // 旧的连接和它上面的会话已经随着上面那一轮结束了：托盘里的控制码、正在控制本机的控制端都清掉，
-        // 用新的设置重新连接（控制码照样先试着取回）
-        events.offline();
+        runner_tasks.abort_all();
+        while runner_tasks.join_next().await.is_some() {}
     }
 }
 
@@ -300,11 +377,13 @@ struct TrayStatus {
     hub: StatusHub,
     gate: Arc<DesktopGate>,
     code: HostCode,
+    index: usize,
+    server_addr: String,
 }
 
 /// 保存控制码（找不到配置文件的位置时什么也不做）。写不进去只是下次启动时换一个控制码，不影响这次运行
-async fn save_code(code: Option<Reclaim>) {
-    let r = tokio::task::spawn_blocking(move || config::save_code(code)).await;
+async fn save_code(server: String, code: Option<Reclaim>) {
+    let r = tokio::task::spawn_blocking(move || config::save_code_for(&server, code)).await;
     if let Ok(Err(e)) = r {
         warn!("can't save the control code: {e:#}");
     }
@@ -313,24 +392,37 @@ async fn save_code(code: Option<Reclaim>) {
 impl HostEvents for TrayStatus {
     fn server(&self, state: ServerState) {
         self.hub.send_if_modified(|st| {
-            let changed = st.host.server != state;
-            st.host.server = state;
-            changed
+            let Some(entry) = st.host.servers.get_mut(self.index) else {
+                let changed = st.host.server != state;
+                st.host.server = state;
+                return changed;
+            };
+            if entry.state == state {
+                return false;
+            }
+            entry.state = state;
+            sync_aggregate_host(&mut st.host);
+            true
         });
     }
 
     async fn registered(&self, code: Reclaim, changed: bool) {
         // 先记下来再保存：保存的时候被控端被停下（任务在这里被中止）也不丢
-        self.code.set(Some(code));
+        self.code.set_for(&self.server_addr, Some(code));
         if changed {
-            save_code(Some(code)).await;
+            save_code(self.server_addr.clone(), Some(code)).await;
         }
-        self.hub.send_modify(|s| s.host.code = Some(code.code));
+        self.hub.send_modify(|s| {
+            if let Some(entry) = s.host.servers.get_mut(self.index) {
+                entry.code = Some(code.code);
+            }
+            sync_aggregate_host(&mut s.host);
+        });
     }
 
     async fn released(&self) {
-        self.code.set(None);
-        save_code(None).await;
+        self.code.set_for(&self.server_addr, None);
+        save_code(self.server_addr.clone(), None).await;
     }
 
     fn ended(&self, session_id: u64) {
@@ -340,8 +432,17 @@ impl HostEvents for TrayStatus {
 
     fn offline(&self) {
         self.hub.send_modify(|s| {
-            s.host.code = None;
-            s.host.controllers.clear();
+            if let Some(entry) = s.host.servers.get_mut(self.index) {
+                entry.code = None;
+            }
+            sync_aggregate_host(&mut s.host);
+            if s.host
+                .servers
+                .iter()
+                .all(|srv| !matches!(srv.state, ServerState::Connected))
+            {
+                s.host.controllers.clear();
+            }
         });
     }
 
@@ -364,12 +465,23 @@ mod tests {
     #[tokio::test]
     async fn restarted_host_reclaims_the_current_code() {
         let code = HostCode::default();
-        assert_eq!(code.current(), None);
+        assert_eq!(code.current_for("relay.example.com:4433"), None);
         let hub = crate::status::new_hub();
+        hub.send_modify(|s| {
+            s.host.servers = vec![HostServerStatus {
+                id: "default".into(),
+                name: "relay.example.com:4433".into(),
+                server: "relay.example.com:4433".into(),
+                state: ServerState::Connected,
+                code: None,
+            }];
+        });
         let events = TrayStatus {
             hub: hub.clone(),
             gate: DesktopGate::load(hub.clone()),
             code: code.clone(),
+            index: 0,
+            server_addr: "relay.example.com:4433".into(),
         };
         // 托盘里只有一份，被控端每次启动拿的是它的克隆
         let next_start = code.clone();
@@ -379,7 +491,7 @@ mod tests {
             secret: [1; 16],
         };
         events.registered(first, true).await;
-        assert_eq!(next_start.current(), Some(first));
+        assert_eq!(next_start.current_for("relay.example.com:4433"), Some(first));
         assert_eq!(hub.borrow().host.code, Some(123_456));
 
         // 断开所有控制端之后服务器换了密钥
@@ -388,16 +500,16 @@ mod tests {
             ..first
         };
         events.registered(rekeyed, true).await;
-        assert_eq!(next_start.current(), Some(rekeyed));
+        assert_eq!(next_start.current_for("relay.example.com:4433"), Some(rekeyed));
 
         // 更换控制码：先放弃旧的（这时停下的话，再启动时领一个新的，不会取回旧的），再领到新的
         events.released().await;
-        assert_eq!(next_start.current(), None);
+        assert_eq!(next_start.current_for("relay.example.com:4433"), None);
         let second = Reclaim {
             code: 654_321,
             secret: [3; 16],
         };
         events.registered(second, true).await;
-        assert_eq!(next_start.current(), Some(second));
+        assert_eq!(next_start.current_for("relay.example.com:4433"), Some(second));
     }
 }

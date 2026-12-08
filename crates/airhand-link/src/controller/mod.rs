@@ -340,6 +340,30 @@ impl Command {
             | Command::TerminalClose { sid, .. } => *sid,
         }
     }
+
+    /// 改写这个命令的会话编号（多服务端控制台路由用）
+    pub fn set_sid(&mut self, new_sid: u32) {
+        match self {
+            Command::Input { sid, .. }
+            | Command::Settings { sid, .. }
+            | Command::Keyframe { sid, .. }
+            | Command::Display { sid, .. }
+            | Command::View { sid, .. }
+            | Command::Audio { sid, .. }
+            | Command::Mic { sid, .. }
+            | Command::Privacy { sid, .. }
+            | Command::Clipboard { sid, .. }
+            | Command::ClipboardSync { sid, .. }
+            | Command::ClipboardCleared { sid }
+            | Command::Ack { sid, .. }
+            | Command::Disconnect { sid }
+            | Command::TerminalOpen { sid, .. }
+            | Command::TerminalInput { sid, .. }
+            | Command::TerminalResize { sid, .. }
+            | Command::TerminalAck { sid, .. }
+            | Command::TerminalClose { sid, .. } => *sid = new_sid,
+        }
+    }
 }
 
 type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<SessionGrant, Problem>>>>>;

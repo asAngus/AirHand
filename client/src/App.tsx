@@ -65,6 +65,7 @@ function Main() {
       setLang(info.lang);
     });
     void api.serverStatus().then(store.setServer);
+    void api.serversStatus?.().then(store.setServers);
     // 本机的被控端（桌面版）：主页上的控制码、谁在控制本机，设置里本机的选项
     const unHost = api.host?.onChanged(store.setHost);
     void api.host?.state().then(store.setHost);
@@ -74,6 +75,7 @@ function Main() {
     void loadDevices();
     void supportedDecoders().then(store.setDecoders);
     const unStatus = api.onServerStatus(store.setServer);
+    const unServers = api.onServersStatus?.(store.setServers);
     const unOnline = api.onHostOnline(store.hostOnline);
     // 关闭窗口（标题栏的关闭按钮、任务栏、Alt+F4、macOS 的红灯）：有会话时先确认
     const unClose = api.frame?.onCloseRequested(allowClose);
@@ -106,6 +108,7 @@ function Main() {
     const unWinFs = api.onWindowFullscreenExit(exitImmersive);
     return () => {
       unStatus();
+      unServers?.();
       unOnline();
       unLang();
       unHost?.();

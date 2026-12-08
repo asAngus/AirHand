@@ -68,6 +68,15 @@ export type ServerState =
   | { state: "connected" }
   | { state: "disconnected"; reason: Problem };
 
+/** 控制台并发连接的单个中转服务器状态（crates/airhand-link/src/console.rs 的 ServerEndpointState） */
+export interface ServerEndpointState {
+  id: string;
+  name: string;
+  server: string;
+  pinned: boolean;
+  state: ServerState;
+}
+
 /**
  * 显示给用户的问题，与 Rust 端 airhand_link::Problem 一一对应（JSON 以 kind 区分）。
  *
@@ -161,6 +170,26 @@ export interface ServerConfig {
   defaultFingerprint: string;
 }
 
+/** 多服务端配置里的单条服务器（与 Rust config::ServerProfile 对应） */
+export interface ServerProfile {
+  id: string;
+  name: string;
+  server: string;
+  fingerprint: string;
+  enabled: boolean;
+}
+
+export interface ServerProfileView extends ServerProfile {
+  remembered: string | null;
+}
+
+/** 控制台多服务端配置（与 Rust config::ServersConfig 对应） */
+export interface ServersConfig {
+  profiles: ServerProfileView[];
+  defaultServer: string;
+  defaultFingerprint: string;
+}
+
 /** 正在控制本机的一个控制端（Rust 的 status::ControllerView） */
 export interface HostController {
   id: number;
@@ -172,6 +201,15 @@ export interface HostController {
   safety: string | null;
   /** 开的是远程终端（不看画面） */
   terminal: boolean;
+}
+
+/** 单台服务器上的被控端状态（与 Rust status::HostServerView 对应） */
+export interface HostServerView {
+  id: string;
+  name: string;
+  server: string;
+  state: ServerState;
+  code: string | null;
 }
 
 /**
@@ -186,6 +224,8 @@ export interface HostState {
   server: ServerState;
   /** 控制码（6 位数字，连上服务器时才有） */
   code: string | null;
+  /** 所有已启用中转服务器上的被控端状态与控制码 */
+  servers?: HostServerView[];
   pairing: string | null;
   /** 有人多次输错配对码，配对暂停了：换一个配对码才恢复 */
   pairingLocked: boolean;
@@ -213,7 +253,7 @@ export interface HostState {
 /** 主窗口里对本机和 Airhand 本身的操作（与 Rust 的 Action 对应，以 cmd 区分） */
 export type HostAction =
   | { cmd: "kickAll" }
-  | { cmd: "newCode" }
+  | { cmd: "newCode"; server?: string }
   | { cmd: "newPairing" }
   | { cmd: "forgetPaired" }
   | { cmd: "setLockOnEnd"; on: boolean }
@@ -243,6 +283,9 @@ export interface ServerSettings {
    * 会话自己重试。返回换好之后的设置
    */
   set(server: string, fingerprint: string): Promise<ServerConfig>;
+  getAll(): Promise<ServersConfig>;
+  setAll(profiles: ServerProfile[]): Promise<ServersConfig>;
+  forgetTrust(server: string): Promise<ServersConfig>;
 }
 
 /** 更新通道（与 Rust 的 update::Channel 对应）：正式版（默认）/ 也升级到预发布版（-rc.N） */
@@ -312,6 +355,8 @@ export interface SavedDevice {
   quality: QualitySettings | null;
   /** 上次用的鼠标模式；没有（自动、之前的版本、网页版刚记下的）就是自动 */
   mouse?: MouseMode | null;
+  /** 设备所属的中转服务器地址 */
+  server?: string | null;
   /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
   swapCtrlCommand?: boolean;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
@@ -334,6 +379,8 @@ export interface SessionInfo {
   hostKey: string;
   /** 安全码：对方托盘里显示的是同一个 */
   safety: string;
+  /** 本次会话实际走的中转服务器地址 */
+  server?: string;
 }
 
 /**
@@ -347,6 +394,8 @@ export interface ConnectOptions {
   hostKey: string | null;
   /** 配对码（对方要求配对时） */
   pairing: string | null;
+  /** 指定要使用的中转服务器（id 或 host:port）；不带则优先用已连接的主服务器 */
+  server?: string | null;
   /** 开始时的画质：在端到端握手里交给对方，它一开始就按这个建编码器 */
   settings: QualitySettings;
   /** 开始时要不要声音（同上） */
@@ -600,6 +649,8 @@ export interface Backend {
   serverStatus(): Promise<ServerState>;
   /** 返回取消订阅的函数 */
   onServerStatus(cb: (s: ServerState) => void): () => void;
+  serversStatus?(): Promise<ServerEndpointState[]>;
+  onServersStatus?(cb: (s: ServerEndpointState[]) => void): () => void;
   /** 会话的画面：canvas 交给 Worker 绘制（之后主线程不能再画它），`out` 收它的消息 */
   view(canvas: HTMLCanvasElement, out: ViewOutput): MediaView;
   /**
@@ -614,7 +665,7 @@ export interface Backend {
     clipboard: boolean,
   ): Promise<SessionInfo>;
   /** 在等的被控端（connect 返回过 hostOffline）重新上线了，参数是控制码（数字）。返回取消订阅的函数 */
-  onHostOnline(cb: (code: number) => void): () => void;
+  onHostOnline(cb: (code: number, server?: string) => void): () => void;
   /** 对会话的操作（画面的确认由 Worker 在收到画面时自己发） */
   command(c: Command): Promise<void>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */

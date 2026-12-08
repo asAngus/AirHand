@@ -109,9 +109,30 @@ pub enum WsMessage {
     Close,
 }
 
+/// 控制台要同时连上的一个中转服务器
+#[derive(Clone)]
+pub struct ServerEndpoint {
+    pub id: String,
+    pub name: String,
+    pub link: Arc<LinkConfig>,
+}
+
+/// 发给控制台的每个服务器连接状态
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerEndpointState {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub pinned: bool,
+    pub state: ServerState,
+}
+
 /// 一个控制台用到的、由宿主（桌面版 / 网页版）给的东西
 pub struct Setup {
     pub link: Arc<LinkConfig>,
+    /// 多个并发中转服务器；为空时按 `link` 构造单一默认项
+    pub servers: Vec<ServerEndpoint>,
     /// 本机的身份（端到端加密，见 [`crate::controller`] 的"端到端加密"）
     pub identity: Identity,
     /// `appInfo` 的回答
@@ -204,6 +225,8 @@ pub enum Call {
         ch: u32,
         #[serde(default)]
         clipboard: bool,
+        #[serde(default)]
+        server: Option<String>,
         #[serde(flatten)]
         opts: ConnectOptions,
     },
@@ -281,12 +304,17 @@ pub enum Out<'a> {
     Server {
         state: &'a ServerState,
     },
+    Servers {
+        states: &'a [ServerEndpointState],
+    },
     Event {
         ch: u32,
         event: &'a SessionEvent,
     },
     HostOnline {
         code: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        server: Option<&'a str>,
     },
     /// 被控端要控制台这边复制的文件：列出目录（答 `fileListed`）
     FileList {
@@ -336,38 +364,99 @@ where
         }
     };
 
-    let _ = out.json(&Out::Server {
-        state: &ServerState::Connecting,
+    let endpoints = if setup.servers.is_empty() {
+        vec![ServerEndpoint {
+            id: "default".into(),
+            name: setup.link.server.clone(),
+            link: setup.link,
+        }]
+    } else {
+        setup.servers
+    };
+    let initial_states: Vec<ServerEndpointState> = endpoints
+        .iter()
+        .map(|ep| ServerEndpointState {
+            id: ep.id.clone(),
+            name: ep.name.clone(),
+            server: ep.link.server.clone(),
+            pinned: ep.link.pinned(),
+            state: ServerState::Connecting,
+        })
+        .collect();
+    let agg_init = aggregate_state(&initial_states);
+    let _ = out.json(&Out::Server { state: &agg_init });
+    let _ = out.json(&Out::Servers {
+        states: &initial_states,
     });
-    let report: Report = {
-        let out = out.clone();
-        let host = setup.report;
-        let last = Mutex::new(ServerState::Connecting);
-        Arc::new(move |s: ServerState| {
-            if let Some(r) = &host {
-                r(s.clone());
-            }
-            let mut last = last.lock().unwrap();
-            if *last != s {
-                let _ = out.json(&Out::Server { state: &s });
-                *last = s;
-            }
-        })
-    };
-    let host_online: HostOnline = {
-        let out = out.clone();
-        Arc::new(move |code| {
-            let _ = out.json(&Out::HostOnline { code });
-        })
-    };
-    let mut console = Console {
-        svc: Arc::new(ControllerService::start(
-            setup.link,
+
+    let states = Arc::new(Mutex::new(initial_states));
+    let last_agg = Arc::new(Mutex::new(agg_init));
+    let host_report = setup.report;
+    let mut entries = Vec::with_capacity(endpoints.len());
+    for (idx, ep) in endpoints.into_iter().enumerate() {
+        let ep_server = ep.link.server.clone();
+        let report: Report = {
+            let out = out.clone();
+            let states = states.clone();
+            let last_agg = last_agg.clone();
+            let host = host_report.clone();
+            Arc::new(move |s: ServerState| {
+                let (changed_ep, agg_changed, snapshot) = {
+                    let mut list = states.lock().unwrap();
+                    let changed_ep = list[idx].state != s;
+                    if changed_ep {
+                        list[idx].state = s;
+                    }
+                    let agg = aggregate_state(&list);
+                    let mut prev = last_agg.lock().unwrap();
+                    let agg_changed = if *prev != agg {
+                        *prev = agg.clone();
+                        Some(agg)
+                    } else {
+                        None
+                    };
+                    (changed_ep, agg_changed, list.clone())
+                };
+                if let Some(agg) = agg_changed {
+                    if let Some(r) = &host {
+                        r(agg.clone());
+                    }
+                    let _ = out.json(&Out::Server { state: &agg });
+                }
+                if changed_ep {
+                    let _ = out.json(&Out::Servers { states: &snapshot });
+                }
+            })
+        };
+        let host_online: HostOnline = {
+            let out = out.clone();
+            let server = ep_server.clone();
+            Arc::new(move |code| {
+                let _ = out.json(&Out::HostOnline {
+                    code,
+                    server: Some(server.as_str()),
+                });
+            })
+        };
+        let svc = Arc::new(ControllerService::start(
+            ep.link,
             Handle::current(),
             report,
             host_online,
-            setup.identity,
-        )),
+            setup.identity.clone(),
+        ));
+        entries.push(ServerEntry {
+            id: ep.id,
+            server: ep_server,
+            svc,
+        });
+    }
+
+    let mut console = Console {
+        servers: entries,
+        states,
+        sids: Arc::default(),
+        next_sid: Arc::new(std::sync::atomic::AtomicU32::new(1)),
         local: Arc::new(LocalLink {
             out: out.clone(),
             next: std::sync::atomic::AtomicU32::new(1),
@@ -397,13 +486,19 @@ where
                 WsMessage::Text(text) => console.handle(&text),
                 WsMessage::Binary(b) => {
                     if let Some((sid, stream, seq)) = parse_ack(&b) {
-                        let _ = console.svc.ack(sid, stream, seq);
+                        if let Ok((svc, svc_sid)) = console.resolve_sid(sid) {
+                            let _ = svc.ack(svc_sid, stream, seq);
+                        }
                     } else if let Some((sid, packet)) = parse_mic(&b) {
-                        let _ = console.svc.mic(sid, packet);
+                        if let Ok((svc, svc_sid)) = console.resolve_sid(sid) {
+                            let _ = svc.mic(svc_sid, packet);
+                        }
                     } else if let Some((req, data)) = parse_file(&b) {
                         console.local.reply(req, Reply::Data(data));
                     } else if let Some((sid, png)) = parse_image(&b) {
-                        let _ = console.svc.offer_image(sid, png);
+                        if let Ok((svc, svc_sid)) = console.resolve_sid(sid) {
+                            let _ = svc.offer_image(svc_sid, png);
+                        }
                     }
                 }
                 WsMessage::Close => return Ok(()),
@@ -473,12 +568,53 @@ impl Outbox {
     }
 }
 
+type SidMap = Arc<Mutex<HashMap<u32, (Arc<ControllerService>, u32)>>>;
+type RemoteMap = Arc<Mutex<HashMap<(u32, u32), Arc<tokio::sync::Mutex<RemoteFile>>>>>;
+
+struct ServerEntry {
+    id: String,
+    server: String,
+    svc: Arc<ControllerService>,
+}
+
+fn aggregate_state(states: &[ServerEndpointState]) -> ServerState {
+    if states
+        .iter()
+        .any(|s| matches!(s.state, ServerState::Connected))
+    {
+        return ServerState::Connected;
+    }
+    if states
+        .iter()
+        .any(|s| matches!(s.state, ServerState::Connecting))
+    {
+        return ServerState::Connecting;
+    }
+    states
+        .first()
+        .map(|s| s.state.clone())
+        .unwrap_or(ServerState::Connecting)
+}
+
 /// 一个会话的输出：带上控制台选的 `ch` 发给控制台
 struct ConsoleUi {
     ch: u32,
     out: Outbox,
     /// [`Setup::session`] 给的：会话（连接中的、连上了的）拿着界面，会话结束时界面和它一起放开
     _guard: Option<SessionGuard>,
+    console_sid: Arc<std::sync::atomic::AtomicU32>,
+    sids: SidMap,
+    remote: RemoteMap,
+}
+
+impl Drop for ConsoleUi {
+    fn drop(&mut self) {
+        let sid = self.console_sid.load(std::sync::atomic::Ordering::Acquire);
+        if sid != 0 {
+            self.sids.lock().unwrap().remove(&sid);
+            self.remote.lock().unwrap().retain(|&(s, _), _| s != sid);
+        }
+    }
 }
 
 impl SessionUi for ConsoleUi {
@@ -500,11 +636,14 @@ impl SessionUi for ConsoleUi {
 }
 
 struct Console {
-    svc: Arc<ControllerService>,
+    servers: Vec<ServerEntry>,
+    states: Arc<Mutex<Vec<ServerEndpointState>>>,
+    sids: SidMap,
+    next_sid: Arc<std::sync::atomic::AtomicU32>,
     /// 控制台这边复制的文件：被控端来取时问控制台
     local: Arc<LocalLink>,
     /// 控制台在读的被控端复制的文件：(sid, 控制台选的编号) → 文件
-    remote: Arc<Mutex<HashMap<(u32, u32), Arc<tokio::sync::Mutex<RemoteFile>>>>>,
+    remote: RemoteMap,
     out: Outbox,
     info: Value,
     clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
@@ -639,6 +778,37 @@ impl std::io::Read for ConsoleReader {
 }
 
 impl Console {
+    fn resolve_sid(&self, console_sid: u32) -> Result<(Arc<ControllerService>, u32), Problem> {
+        self.sids
+            .lock()
+            .unwrap()
+            .get(&console_sid)
+            .cloned()
+            .ok_or(Problem::NoSession)
+    }
+
+    fn pick_server(&self, requested: Option<&str>) -> Result<(String, Arc<ControllerService>), Problem> {
+        let req = requested.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(target) = req {
+            return self
+                .servers
+                .iter()
+                .find(|s| s.id == target || s.server == target)
+                .map(|s| (s.server.clone(), s.svc.clone()))
+                .ok_or_else(|| Problem::failed(format!("server not enabled: {target}")));
+        }
+        let states = self.states.lock().unwrap();
+        let idx = states
+            .iter()
+            .position(|s| matches!(s.state, ServerState::Connected))
+            .unwrap_or(0);
+        self.servers
+            .get(idx)
+            .or_else(|| self.servers.first())
+            .map(|s| (s.server.clone(), s.svc.clone()))
+            .ok_or_else(|| Problem::failed("no relay server configured"))
+    }
+
     fn handle(&mut self, text: &str) {
         let req: Request = match serde_json::from_str(text) {
             Ok(r) => r,
@@ -661,6 +831,7 @@ impl Console {
                 code,
                 ch,
                 clipboard,
+                server,
                 opts,
             } => {
                 // 顺便回收已经结束的
@@ -670,6 +841,10 @@ impl Console {
                         .reply(req.id, Err(Problem::failed("too many pending connections")));
                     return;
                 }
+                let (server_addr, svc) = match self.pick_server(server.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => return self.out.reply(req.id, Err(e)),
+                };
                 // 终端会话不同步剪贴板（终端里的复制、粘贴由控制台自己处理）
                 let frontend = match self.clipboard {
                     Some(new) if !opts.terminal => Frontend::Desktop {
@@ -678,19 +853,36 @@ impl Console {
                     },
                     _ => Frontend::Browser,
                 };
-                let (svc, out) = (self.svc.clone(), self.out.clone());
+                let (out, sids, next_sid, remote) = (
+                    self.out.clone(),
+                    self.sids.clone(),
+                    self.next_sid.clone(),
+                    self.remote.clone(),
+                );
                 let guard = self.session.map(|new| new());
                 self.tasks.spawn(async move {
+                    let console_sid_slot = Arc::new(std::sync::atomic::AtomicU32::new(0));
                     let ui = Arc::new(ConsoleUi {
                         ch,
                         out: out.clone(),
                         _guard: guard,
+                        console_sid: console_sid_slot.clone(),
+                        sids: sids.clone(),
+                        remote,
                     });
                     let r = svc.connect(&code, opts, ui, frontend).await;
-                    out.reply(
-                        req.id,
-                        r.and_then(|info| serde_json::to_value(info).map_err(Problem::failed)),
-                    );
+                    let reply = r.and_then(|mut info| {
+                        let csid = next_sid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        sids.lock().unwrap().insert(csid, (svc.clone(), info.sid));
+                        console_sid_slot.store(csid, std::sync::atomic::Ordering::Release);
+                        info.sid = csid;
+                        let mut v = serde_json::to_value(&info).map_err(Problem::failed)?;
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("server".into(), Value::String(server_addr));
+                        }
+                        Ok(v)
+                    });
+                    out.reply(req.id, reply);
                 });
                 return;
             }
@@ -701,9 +893,10 @@ impl Console {
                     items,
                     known: Mutex::default(),
                 };
-                self.svc
-                    .offer_files(sid, Arc::new(files))
-                    .map(|()| Value::Null)
+                self.resolve_sid(sid).and_then(|(svc, svc_sid)| {
+                    svc.offer_files(svc_sid, Arc::new(files))
+                        .map(|()| Value::Null)
+                })
             }
             Call::OfferPaths { sid, paths } => {
                 if self.clipboard.is_none() {
@@ -712,7 +905,10 @@ impl Console {
                         Err(Problem::failed("local paths are only supported on desktop")),
                     );
                 }
-                let svc = self.svc.clone();
+                let (svc, svc_sid) = match self.resolve_sid(sid) {
+                    Ok(s) => s,
+                    Err(e) => return self.out.reply(req.id, Err(e)),
+                };
                 let out = self.out.clone();
                 self.tasks.spawn(async move {
                     let r = tokio::task::spawn_blocking(move || crate::files::LocalFs::new(&paths))
@@ -722,7 +918,8 @@ impl Console {
                             if local.is_empty() {
                                 Ok(Value::Null)
                             } else {
-                                svc.offer_files(sid, Arc::new(local)).map(|()| Value::Null)
+                                svc.offer_files(svc_sid, Arc::new(local))
+                                    .map(|()| Value::Null)
                             }
                         });
                     out.reply(req.id, r);
@@ -749,7 +946,10 @@ impl Console {
                 path,
                 recursive,
             } => {
-                let offer = match self.svc.remote_files(sid, clip) {
+                let offer = match self
+                    .resolve_sid(sid)
+                    .and_then(|(svc, svc_sid)| svc.remote_files(svc_sid, clip))
+                {
                     Ok(o) => o,
                     Err(e) => return self.out.reply(req.id, Err(e)),
                 };
@@ -781,11 +981,15 @@ impl Console {
                     let mut remote = self.remote.lock().unwrap();
                     match remote.get(&(sid, file)) {
                         Some(f) => Ok(f.clone()),
-                        None => self.svc.remote_files(sid, clip).map(|o| {
-                            let f = Arc::new(tokio::sync::Mutex::new(o.open(path, size, mtime)));
-                            remote.insert((sid, file), f.clone());
-                            f
-                        }),
+                        None => self
+                            .resolve_sid(sid)
+                            .and_then(|(svc, svc_sid)| svc.remote_files(svc_sid, clip))
+                            .map(|o| {
+                                let f =
+                                    Arc::new(tokio::sync::Mutex::new(o.open(path, size, mtime)));
+                                remote.insert((sid, file), f.clone());
+                                f
+                            }),
                     }
                 };
                 let out = self.out.clone();
@@ -822,7 +1026,13 @@ impl Console {
                 self.remote.lock().unwrap().remove(&(sid, file));
                 Ok(Value::Null)
             }
-            Call::Session(c) => self.svc.command(c).map(|()| Value::Null),
+            Call::Session(mut c) => match self.resolve_sid(c.sid()) {
+                Ok((svc, svc_sid)) => {
+                    c.set_sid(svc_sid);
+                    svc.command(c).map(|()| Value::Null)
+                }
+                Err(e) => Err(e),
+            },
         };
         self.out.reply(req.id, result);
     }
@@ -978,6 +1188,9 @@ mod tests {
             ch: 7,
             out,
             _guard: None,
+            console_sid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sids: Arc::default(),
+            remote: Arc::default(),
         };
         let mut packet = Vec::with_capacity(3 + airhand_proto::handshake::SEAL_OVERHEAD);
         packet.extend_from_slice(&[1, 2, 3]);
@@ -1012,6 +1225,7 @@ mod tests {
             code,
             ch,
             clipboard,
+            server: _,
             opts,
         } = r.call
         else {
@@ -1138,8 +1352,39 @@ mod tests {
             json!({ "type": "event", "ch": 3, "event": { "type": "clipboard", "text": "x" } })
         );
         assert_eq!(
-            v(&Out::HostOnline { code: 123_456 }),
+            v(&Out::HostOnline {
+                code: 123_456,
+                server: None,
+            }),
             json!({ "type": "hostOnline", "code": 123_456 })
+        );
+        assert_eq!(
+            v(&Out::HostOnline {
+                code: 123_456,
+                server: Some("192.168.20.90:4433"),
+            }),
+            json!({ "type": "hostOnline", "code": 123_456, "server": "192.168.20.90:4433" })
+        );
+        assert_eq!(
+            v(&Out::Servers {
+                states: &[ServerEndpointState {
+                    id: "lan".into(),
+                    name: "LAN".into(),
+                    server: "192.168.20.90:4433".into(),
+                    pinned: true,
+                    state: ServerState::Connected,
+                }]
+            }),
+            json!({
+                "type": "servers",
+                "states": [{
+                    "id": "lan",
+                    "name": "LAN",
+                    "server": "192.168.20.90:4433",
+                    "pinned": true,
+                    "state": { "state": "connected" }
+                }]
+            })
         );
     }
 
@@ -1186,6 +1431,7 @@ mod tests {
         let link = Arc::new(LinkConfig::new("127.0.0.1:9", "", "test", "test").unwrap());
         let setup = Setup {
             link,
+            servers: Vec::new(),
             identity: Identity::generate(),
             info: json!({ "version": "1" }),
             report: None,
@@ -1269,6 +1515,7 @@ mod tests {
         let link = Arc::new(LinkConfig::new("127.0.0.1:9", "", "test", "test").unwrap());
         let setup = Setup {
             link,
+            servers: Vec::new(),
             identity: Identity::generate(),
             info: json!({}),
             report: None,
@@ -1293,6 +1540,83 @@ mod tests {
         assert_eq!(reply["err"]["kind"], json!("notConnected"));
         assert_eq!(MADE.load(Ordering::SeqCst), 1);
         assert_eq!(HELD.load(Ordering::SeqCst), 0);
+        to_service.send(WsMessage::Close).unwrap();
+        served.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_server_console_emits_servers_and_rejects_unknown_server() {
+        let (to_console, mut from_service) = mpsc::unbounded_channel();
+        let (to_service, from_console) = mpsc::unbounded_channel();
+        let pipe = Pipe {
+            rx: from_console,
+            tx: to_console,
+        };
+        let l1 = Arc::new(LinkConfig::new("127.0.0.1:9", "", "test", "test").unwrap());
+        let l2 = Arc::new(LinkConfig::new("127.0.0.1:10", "", "test", "test").unwrap());
+        let setup = Setup {
+            link: l1.clone(),
+            servers: vec![
+                ServerEndpoint {
+                    id: "lan".into(),
+                    name: "LAN".into(),
+                    link: l1,
+                },
+                ServerEndpoint {
+                    id: "hk".into(),
+                    name: "HK".into(),
+                    link: l2,
+                },
+            ],
+            identity: Identity::generate(),
+            info: json!({}),
+            report: None,
+            clipboard: None,
+            session: None,
+        };
+        let served = tokio::spawn(serve(pipe, setup));
+        let mut next = async || match from_service.recv().await.unwrap() {
+            WsMessage::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            m => panic!("{m:?}"),
+        };
+        assert_eq!(
+            next().await,
+            json!({ "type": "server", "state": { "state": "connecting" } })
+        );
+        let servers_msg = next().await;
+        assert_eq!(servers_msg["type"], json!("servers"));
+        assert_eq!(servers_msg["states"].as_array().unwrap().len(), 2);
+        assert_eq!(servers_msg["states"][0]["id"], json!("lan"));
+        assert_eq!(servers_msg["states"][1]["id"], json!("hk"));
+
+        // 指定了未启用的服务器时报错，而不是悄悄走别的服务器
+        to_service
+            .send(WsMessage::Text(
+                r#"{"id":1,"cmd":"connect","code":"123456","ch":1,"server":"unknown:4433"}"#.into(),
+            ))
+            .unwrap();
+        let err_reply = loop {
+            let m = next().await;
+            if m["type"] == "reply" && m["id"] == 1 {
+                break m;
+            }
+        };
+        assert_eq!(err_reply["err"]["kind"], json!("failed"));
+
+        // 指定了 id = "hk" 或 server = "127.0.0.1:10" 时命中对应服务（当前连不上返回 notConnected）
+        to_service
+            .send(WsMessage::Text(
+                r#"{"id":2,"cmd":"connect","code":"123456","ch":2,"server":"127.0.0.1:10"}"#.into(),
+            ))
+            .unwrap();
+        let connect_reply = loop {
+            let m = next().await;
+            if m["type"] == "reply" && m["id"] == 2 {
+                break m;
+            }
+        };
+        assert_eq!(connect_reply["err"]["kind"], json!("notConnected"));
+
         to_service.send(WsMessage::Close).unwrap();
         served.await.unwrap().unwrap();
     }

@@ -186,6 +186,22 @@ fn needs_attention(st: &AppStatus) -> bool {
 fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
     menu.append(&label(app, headline(st))?)?;
+    if host_known(st) && st.host.servers.len() > 1 {
+        for srv in &st.host.servers {
+            let text = match (&srv.state, srv.code) {
+                (ServerState::Connected, Some(code)) => {
+                    format!("{} · {}", srv.name, airhand_proto::format_code(code))
+                }
+                (ServerState::Connecting, _) | (ServerState::Connected, None) => {
+                    format!("{} · {}", srv.name, tr!("连接中…", "Connecting…"))
+                }
+                (ServerState::Disconnected { .. }, _) => {
+                    format!("{} · {}", srv.name, tr!("未连接", "Offline"))
+                }
+            };
+            menu.append(&label(app, text)?)?;
+        }
+    }
     let controllers = if host_known(st) {
         st.host.controllers.len()
     } else {

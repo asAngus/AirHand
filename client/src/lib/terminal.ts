@@ -117,6 +117,7 @@ export class TerminalSession {
   readonly kind = "terminal" as const;
   readonly id = `t${nextId++}`;
   readonly code: string;
+  server: string | null = null;
   state: SessionState = "connecting";
   closedReason: Problem | null = null;
   sid: number | null = null;
@@ -169,9 +170,15 @@ export class TerminalSession {
   private ackTimer: number | undefined;
   private openTimer: number | undefined;
 
-  constructor(code: string, saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey">, pairing?: string | null) {
+  constructor(
+    code: string,
+    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "server">,
+    pairing?: string | null,
+    server?: string | null,
+  ) {
     this.code = code;
     this.codeNum = Number(code.replace(/\D/g, ""));
+    this.server = server ?? saved?.server ?? null;
     if (saved) {
       this.resume = saved.resume;
       this.hostName = saved.name;
@@ -235,6 +242,7 @@ export class TerminalSession {
           resume: this.resume,
           hostKey: this.hostKey,
           pairing: this.pairing,
+          server: this.server,
           // 终端会话用不上画质和声音，Rust 那边按默认的
           settings: { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: "h264" },
           audio: false,
@@ -260,6 +268,7 @@ export class TerminalSession {
     this.pairing = null;
     this.connectedOnce = true;
     this.sid = info.sid;
+    if (info.server) this.server = info.server;
     this.hostName = info.hostName;
     this.hostOs = info.hostOs;
     this.retries = 0;
@@ -338,8 +347,9 @@ export class TerminalSession {
   }
 
   /** 服务器通知：控制码为 `code` 的被控端重新上线了 */
-  hostOnline(code: number) {
+  hostOnline(code: number, server?: string) {
     if (code !== this.codeNum || this.disposed) return;
+    if (server && this.server && server !== this.server) return;
     this.onlineAt = performance.now();
     if (this.state === "waiting") this.retryNow();
   }

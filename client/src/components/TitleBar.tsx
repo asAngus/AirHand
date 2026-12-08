@@ -259,13 +259,33 @@ function ControlledIndicator() {
   );
 }
 
-/** 控制端和服务器的连接：连着时只是一个小绿点，连不上时写出来。点一下打开设置里的服务器 */
+/** 控制端和服务器的连接：单服时连着只一个小绿点，多服时显示在线数；点一下打开设置里的服务器 */
 function ServerIndicator() {
   const t = useT();
   const status = useStore(serverStatus);
   const server = useStore((s) => s.server);
+  const servers = useStore((s) => s.servers);
   const app = useStore((s) => s.app);
   const label = t(`server.${server.state}`);
+  if (servers.length > 1) {
+    const ok = servers.filter((s) => s.state.state === "connected").length;
+    const total = servers.length;
+    const multiTone = ok === total ? "connected" : ok > 0 ? "connecting" : status;
+    const summary = servers
+      .map((s) => `${s.name}: ${t(`server.${s.state.state}`)} (${s.server})`)
+      .join("\n");
+    return (
+      <button
+        className={`pill-btn server ${multiTone} ${multiTone === "connecting" ? "trying" : ""}`}
+        title={summary}
+        onMouseDown={keepFocus}
+        onClick={() => store.openSettings("server")}
+      >
+        <span className="dot" />
+        <span className="pill-text">{t("server.multiCount", { ok, total })}</span>
+      </button>
+    );
+  }
   return (
     <button
       className={`pill-btn server ${status} ${server.state === "connecting" ? "trying" : ""}`}

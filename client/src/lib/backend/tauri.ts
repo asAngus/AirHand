@@ -13,7 +13,9 @@ import type {
   PopoutFrames,
   SavedDevice,
   ServerConfig,
+  ServerProfile,
   ServerSettings,
+  ServersConfig,
   UpdateStatus,
   Updates,
   WindowFrame,
@@ -71,6 +73,9 @@ const updates: Updates = {
 const serverSettings: ServerSettings = {
   get: () => invoke<ServerConfig>("server_config"),
   set: (server, fingerprint) => invoke<ServerConfig>("set_server_config", { server, fingerprint }),
+  getAll: () => invoke<ServersConfig>("servers_config"),
+  setAll: (profiles: ServerProfile[]) => invoke<ServersConfig>("set_servers_config", { profiles }),
+  forgetTrust: (server: string) => invoke<ServersConfig>("forget_server_trust", { server }),
 };
 
 /** 本机的被控端（见 src-tauri/src/status.rs 的 HostView、lib.rs 的 Action）：状态由 Rust 维护，托盘菜单里的操作也会发 host-changed */

@@ -27,6 +27,7 @@
 //!   （`[[paired]]`）、控制台的身份密钥（`[controller]`，Windows 上每个账户一把），也都在这个文件里，
 //!   密钥和配对码加密保存（见 [`secret`]）。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
@@ -182,6 +183,10 @@ pub struct Settings {
     pub vaapi_device: Option<String>,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
+    /// 多个中转服务器配置（`[[servers]]`）；为空时按单个 `server` / `server_fp` 运行
+    pub servers: Vec<ServerProfile>,
+    /// 按服务端地址保存的取回控制码凭据（`[codes."<server>"]`）
+    saved_codes: HashMap<String, (i64, String)>,
 }
 
 impl Default for Settings {
@@ -205,6 +210,22 @@ impl Default for Settings {
             #[cfg(target_os = "linux")]
             vaapi_device: None,
             saved_code: None,
+            servers: Vec::new(),
+            saved_codes: HashMap::new(),
+        }
+    }
+}
+
+fn decode_code(code: i64, secret: &str) -> Option<Reclaim> {
+    match (u32::try_from(code), secret::open(secret)) {
+        (Ok(code), Ok(secret)) => Some(Reclaim { code, secret }),
+        (_, Err(e)) => {
+            warn!("can't use the saved control code ({e:#}), getting a new one");
+            None
+        }
+        _ => {
+            warn!("invalid saved control code {code}, getting a new one");
+            None
         }
     }
 }
@@ -214,17 +235,32 @@ impl Settings {
     /// 解不开（例如配置文件是从别的电脑拷来的）时返回 `None`：让服务器重新分配一个
     pub fn code(&self) -> Option<Reclaim> {
         let (code, secret) = self.saved_code.as_ref()?;
-        match (u32::try_from(*code), secret::open(secret)) {
-            (Ok(code), Ok(secret)) => Some(Reclaim { code, secret }),
-            (_, Err(e)) => {
-                warn!("can't use the saved control code ({e:#}), getting a new one");
-                None
-            }
-            _ => {
-                warn!("invalid saved control code {code}, getting a new one");
-                None
-            }
+        decode_code(*code, secret)
+    }
+
+    /// 某台指定中转服务器的控制码凭据；主服务器没有单独条目时回退到 `[code]`
+    pub fn code_for(&self, server: &str) -> Option<Reclaim> {
+        if let Some((code, secret)) = self.saved_codes.get(server) {
+            return decode_code(*code, secret);
         }
+        if server == self.server || self.servers.first().is_some_and(|s| s.server == server) {
+            return self.code();
+        }
+        None
+    }
+
+    /// 生效的服务端列表（未配置 `[[servers]]` 时按单服务器构造默认条目）
+    pub fn resolved_servers(&self) -> Vec<ServerProfile> {
+        if !self.servers.is_empty() {
+            return self.servers.clone();
+        }
+        vec![ServerProfile {
+            id: "default".to_string(),
+            name: self.server.clone(),
+            server: self.server.clone(),
+            fingerprint: self.server_fp.clone(),
+            enabled: true,
+        }]
     }
 }
 
@@ -373,14 +409,240 @@ fn parse(text: &str) -> Result<Settings> {
             s.saved_code = Some((code, secret.to_string()));
         }
     }
+    if let Some(t) = doc.get("codes").and_then(|v| v.as_table_like()) {
+        for (srv, item) in t.iter() {
+            if let Some(sub) = item.as_table_like()
+                && let (Some(code), Some(secret)) = (
+                    sub.get("code").and_then(|v| v.as_integer()),
+                    sub.get("secret").and_then(|v| v.as_str()),
+                )
+            {
+                s.saved_codes.insert(srv.to_string(), (code, secret.to_string()));
+            }
+        }
+    }
+    if let Some(arr) = doc.get("servers").and_then(Item::as_array_of_tables) {
+        let parsed: Vec<ServerProfile> = arr
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| profile_from_table(t, i))
+            .collect();
+        if let Ok(clean) = normalize_profiles_lenient(parsed) {
+            s.servers = clean;
+        }
+    }
     Ok(s)
+}
+
+const MAX_SERVERS: usize = 16;
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// 一个中转服务器配置项（控制台的"设置 → 服务器"可管理多个）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub server: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn clean_id(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect()
+}
+
+fn profile_from_table(t: &toml_edit::Table, idx: usize) -> Option<ServerProfile> {
+    let server = t.get("server")?.as_str()?.trim().to_string();
+    let fp = t
+        .get("fingerprint")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let choice = ServerChoice::new(&server, fp).ok()?;
+    let id = t
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(clean_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("srv-{}", idx + 1));
+    let name = t
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect())
+        .unwrap_or_else(|| choice.server.clone());
+    let enabled = t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    Some(ServerProfile {
+        id,
+        name,
+        server: choice.server,
+        fingerprint: choice.fingerprint,
+        enabled,
+    })
+}
+
+fn normalize_profiles(list: Vec<ServerProfile>) -> Result<Vec<ServerProfile>> {
+    anyhow::ensure!(!list.is_empty(), "at least one server is required");
+    anyhow::ensure!(list.len() <= MAX_SERVERS, "too many servers (max {MAX_SERVERS})");
+    let mut out = Vec::with_capacity(list.len());
+    let mut seen_servers = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    for (idx, p) in list.into_iter().enumerate() {
+        let choice = ServerChoice::new(&p.server, &p.fingerprint)?;
+        anyhow::ensure!(
+            seen_servers.insert(choice.server.clone()),
+            "duplicate server address: {}",
+            choice.server
+        );
+        let mut id = clean_id(&p.id);
+        if id.is_empty() || !seen_ids.insert(id.clone()) {
+            let mut n = idx + 1;
+            loop {
+                let candidate = format!("srv-{n}");
+                if seen_ids.insert(candidate.clone()) {
+                    id = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        let name: String = {
+            let trimmed = p.name.trim();
+            if trimmed.is_empty() {
+                choice.server.clone()
+            } else {
+                trimmed.chars().take(64).collect()
+            }
+        };
+        out.push(ServerProfile {
+            id,
+            name,
+            server: choice.server,
+            fingerprint: choice.fingerprint,
+            enabled: p.enabled,
+        });
+    }
+    anyhow::ensure!(
+        out.iter().any(|p| p.enabled),
+        "at least one server must be enabled"
+    );
+    Ok(out)
+}
+
+fn normalize_profiles_lenient(list: Vec<ServerProfile>) -> Result<Vec<ServerProfile>> {
+    let mut seen_servers = HashSet::new();
+    let deduped: Vec<ServerProfile> = list
+        .into_iter()
+        .filter(|p| seen_servers.insert(p.server.clone()))
+        .take(MAX_SERVERS)
+        .collect();
+    normalize_profiles(deduped)
+}
+
+/// 进程内一个启用的服务端连接描述
+#[derive(Clone)]
+pub struct ServerLink {
+    pub id: String,
+    pub name: String,
+    pub link: Arc<LinkConfig>,
 }
 
 /// 现在用的中转服务器设置：启动时按配置文件，之后在控制台里改了就换掉（[`set_server`]、[`apply_server`]）
 static LINK: LazyLock<watch::Sender<Arc<LinkConfig>>> = LazyLock::new(|| {
-    let s = settings();
-    watch::Sender::new(new_link(&s.server, &s.server_fp))
+    let first = LINKS
+        .borrow()
+        .first()
+        .map(|s| s.link.clone())
+        .unwrap_or_else(|| {
+            let s = settings();
+            new_link(&s.server, &s.server_fp)
+        });
+    watch::Sender::new(first)
 });
+
+static LINKS: LazyLock<watch::Sender<Vec<ServerLink>>> = LazyLock::new(|| {
+    let s = settings();
+    watch::Sender::new(links_from_profiles(&s.resolved_servers()))
+});
+
+fn links_from_profiles(profiles: &[ServerProfile]) -> Vec<ServerLink> {
+    let enabled: Vec<ServerLink> = profiles
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| ServerLink {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            link: new_link(&p.server, &p.fingerprint),
+        })
+        .collect();
+    if enabled.is_empty() {
+        let s = settings();
+        return vec![ServerLink {
+            id: "default".into(),
+            name: s.server.clone(),
+            link: new_link(&s.server, &s.server_fp),
+        }];
+    }
+    enabled
+}
+
+/// 当前启用的所有中转服务器连接
+pub fn links() -> Vec<ServerLink> {
+    LINKS.borrow().clone()
+}
+
+/// 启用的服务器列表变化时通知
+pub fn watch_links() -> watch::Receiver<Vec<ServerLink>> {
+    LINKS.subscribe()
+}
+
+/// 重新建立当前启用服务器的连接配置（例如清除已记住证书后触发重连）
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn refresh_links() {
+    let profiles = read_text()
+        .as_deref()
+        .and_then(|t| parse(t).ok())
+        .map(|s| s.resolved_servers())
+        .unwrap_or_else(|| settings().resolved_servers());
+    let next = links_from_profiles(&profiles);
+    LINKS.send_modify(|cur| *cur = next.clone());
+    if let Some(first) = next.first() {
+        LINK.send_modify(|cur| *cur = first.link.clone());
+    }
+}
+
+/// 清除某台服务器首次连接时记住的证书指纹，并触发重新连接（用于服务端重装后重新信任）
+pub fn forget_trust(server: &str) -> Result<()> {
+    let server = server.trim();
+    check_server(server)?;
+    edit(|doc| {
+        remove_trust_multi(doc, server);
+        if doc
+            .get("server_trust")
+            .and_then(|t| t.get("server"))
+            .and_then(Item::as_str)
+            .map(str::trim)
+            == Some(server)
+        {
+            doc.remove("server_trust");
+        }
+        Ok(())
+    })?;
+    refresh_links();
+    Ok(())
+}
 
 fn new_link(server: &str, fp: &str) -> Arc<LinkConfig> {
     let (name, os) = crate::sysinfo::host_identity();
@@ -407,6 +669,7 @@ pub fn link() -> Arc<LinkConfig> {
 }
 
 /// 服务器设置换了的时候收到通知：被控端、控制台据此断开，用新的设置重新连接
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn watch_link() -> watch::Receiver<Arc<LinkConfig>> {
     LINK.subscribe()
 }
@@ -485,6 +748,74 @@ pub struct ServerConfig {
     pub default_fingerprint: String,
 }
 
+/// 控制台的多服务器设置页面显示的单个条目
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProfileView {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub fingerprint: String,
+    pub enabled: bool,
+    pub remembered: Option<String>,
+}
+
+/// 控制台的多服务器配置
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServersConfig {
+    pub profiles: Vec<ServerProfileView>,
+    pub default_server: String,
+    pub default_fingerprint: String,
+}
+
+/// 当前所有中转服务器配置（含禁用的与首次连接记下的指纹；要读磁盘，不在主线程调用）
+pub fn servers_config() -> ServersConfig {
+    let store = FileTrust::default();
+    let profiles: Vec<ServerProfile> = read_text()
+        .as_deref()
+        .and_then(|t| parse(t).ok())
+        .map(|s| s.resolved_servers())
+        .unwrap_or_else(|| {
+            links()
+                .into_iter()
+                .map(|sl| {
+                    let choice = ServerChoice::of(&sl.link);
+                    ServerProfile {
+                        id: sl.id,
+                        name: sl.name,
+                        server: choice.server,
+                        fingerprint: choice.fingerprint,
+                        enabled: true,
+                    }
+                })
+                .collect()
+        });
+    let views = profiles
+        .into_iter()
+        .map(|p| {
+            let remembered = if p.fingerprint.is_empty() {
+                store.load(&p.server).map(|fp| format_fingerprint(&fp))
+            } else {
+                None
+            };
+            ServerProfileView {
+                id: p.id,
+                name: p.name,
+                server: p.server,
+                fingerprint: p.fingerprint,
+                enabled: p.enabled,
+                remembered,
+            }
+        })
+        .collect();
+    ServersConfig {
+        profiles: views,
+        default_server: DEFAULT_SERVER.trim().to_string(),
+        default_fingerprint: default_fingerprint(),
+    }
+}
+
 /// 现在的服务器设置（要读配置文件里记住的证书：不在主线程、异步任务里调用）
 pub fn server_config() -> ServerConfig {
     let link = link();
@@ -511,10 +842,52 @@ fn default_fingerprint() -> String {
         .unwrap_or_default()
 }
 
+/// 保存多服务端配置并立即生效（被控端和控制台随之重新连接）
+pub fn set_servers(profiles: Vec<ServerProfile>) -> Result<()> {
+    let clean = normalize_profiles(profiles)?;
+    edit(|doc| {
+        put_servers(doc, &clean);
+        Ok(())
+    })?;
+    apply_servers(&clean);
+    Ok(())
+}
+
+/// 只换本进程用的多服务端列表（Windows 托盘从服务收到状态时用）
+pub fn apply_servers(profiles: &[ServerProfile]) -> bool {
+    let Ok(clean) = normalize_profiles_lenient(profiles.to_vec()) else {
+        return false;
+    };
+    let next = links_from_profiles(&clean);
+    let changed = LINKS.send_if_modified(|cur| {
+        let same = cur.len() == next.len()
+            && cur.iter().zip(&next).all(|(a, b)| {
+                a.id == b.id && a.name == b.name && ServerChoice::of(&a.link) == ServerChoice::of(&b.link)
+            });
+        if same {
+            return false;
+        }
+        *cur = next.clone();
+        true
+    });
+    if let Some(first) = next.first() {
+        let choice = ServerChoice::of(&first.link);
+        LINK.send_if_modified(|link| {
+            if ServerChoice::of(link) == choice {
+                return false;
+            }
+            *link = first.link.clone();
+            true
+        });
+    }
+    changed
+}
+
 /// 换中转服务器的设置（控制台里改的）：先写进配置文件，写进去了再换（写不进去就不换，不然重新启动之后又变回去），
 /// 本进程里的被控端和控制台随之用新的设置重新连接（见 [`watch_link`]）。要写文件：不在主线程、异步任务里调用
 pub fn set_server(c: &ServerChoice) -> Result<()> {
     edit(|doc| {
+        doc.remove("servers");
         put_server(doc, c);
         Ok(())
     })?;
@@ -525,7 +898,8 @@ pub fn set_server(c: &ServerChoice) -> Result<()> {
 /// 只换本进程用的，不写配置文件（Windows 安装版的托盘：配置文件由服务里的被控端写，它换好了托盘跟着换，
 /// 见 `winsvc::ipc`）。和现在的一样时什么也不做，返回有没有换
 pub fn apply_server(c: &ServerChoice) -> bool {
-    LINK.send_if_modified(|link| {
+    let next_link = new_link(&c.server, &c.fingerprint);
+    let changed_single = LINK.send_if_modified(|link| {
         if ServerChoice::of(link) == *c {
             return false;
         }
@@ -534,9 +908,69 @@ pub fn apply_server(c: &ServerChoice) -> bool {
             pinned = !c.fingerprint.is_empty(),
             "relay server settings changed"
         );
-        *link = new_link(&c.server, &c.fingerprint);
+        *link = next_link.clone();
         true
-    })
+    });
+    let changed_multi = LINKS.send_if_modified(|cur| {
+        let same = cur.len() == 1
+            && cur[0].id == "default"
+            && cur[0].name == c.server
+            && ServerChoice::of(&cur[0].link) == *c;
+        if same {
+            return false;
+        }
+        *cur = vec![ServerLink {
+            id: "default".into(),
+            name: c.server.clone(),
+            link: next_link.clone(),
+        }];
+        true
+    });
+    changed_single || changed_multi
+}
+
+fn put_servers(doc: &mut DocumentMut, profiles: &[ServerProfile]) {
+    let primary = profiles.iter().find(|p| p.enabled).unwrap_or(&profiles[0]);
+    put_server(
+        doc,
+        &ServerChoice {
+            server: primary.server.clone(),
+            fingerprint: primary.fingerprint.clone(),
+        },
+    );
+    let is_plain_single = profiles.len() == 1
+        && profiles[0].enabled
+        && profiles[0].id == "default"
+        && profiles[0].name == profiles[0].server;
+    doc.remove("servers");
+    if is_plain_single {
+        return;
+    }
+    let mut arr = toml_edit::ArrayOfTables::new();
+    for p in profiles {
+        let mut t = toml_edit::Table::new();
+        t["id"] = toml_edit::value(&p.id);
+        t["name"] = toml_edit::value(&p.name);
+        t["server"] = toml_edit::value(&p.server);
+        if !p.fingerprint.is_empty() {
+            t["fingerprint"] = toml_edit::value(&p.fingerprint);
+        }
+        t["enabled"] = toml_edit::value(p.enabled);
+        arr.push(t);
+    }
+    if let Some(first) = arr.get_mut(0) {
+        first
+            .decor_mut()
+            .set_prefix(format!("\n{}", servers_comment()));
+    }
+    doc.insert("servers", Item::ArrayOfTables(arr));
+}
+
+fn servers_comment() -> String {
+    tr!(
+        "# 配置的多个中转服务器（在设置 → 服务器里管理；可以同时启用多个，例如私有内网 + 公网中转）\n",
+        "# Configured relay servers (managed in Settings → Server; multiple can be enabled simultaneously, e.g. private LAN + public relay)\n"
+    )
 }
 
 /// 写入 `server` 和 `server_fp`。和编译进程序的一样时去掉这一项：之后跟着程序里的走
@@ -590,7 +1024,7 @@ impl TrustStore for FileTrust {
     fn load(&self, server: &str) -> Option<[u8; 32]> {
         let fp = read_text()
             .as_deref()
-            .and_then(|t| saved_trust(t, server))
+            .and_then(|t| saved_trust_multi(t, server).or_else(|| saved_trust(t, server)))
             .or_else(|| self.0.load(server))?;
         self.0.save(server, fp);
         Some(fp)
@@ -599,12 +1033,57 @@ impl TrustStore for FileTrust {
     fn save(&self, server: &str, fp: [u8; 32]) {
         self.0.save(server, fp);
         if let Err(e) = edit(|doc| {
-            put_trust(doc, server, &fp);
+            put_trust_multi(doc, server, &fp);
+            if link().server == server || doc.get("servers").is_none() {
+                put_trust(doc, server, &fp);
+            }
             Ok(())
         }) {
             // Windows 的控制台进程：配置文件在安装目录里，由服务里的被控端记下
             info!("can't save the server certificate fingerprint ({e:#}), keeping it in memory");
         }
+    }
+}
+
+fn saved_trust_multi(text: &str, server: &str) -> Option<[u8; 32]> {
+    let doc: DocumentMut = text.parse().ok()?;
+    let arr = doc.get("server_trusts")?.as_array_of_tables()?;
+    for t in arr.iter() {
+        if t.get("server")?.as_str()?.trim() == server {
+            return parse_fingerprint(t.get("fp")?.as_str()?).ok()?;
+        }
+    }
+    None
+}
+
+fn put_trust_multi(doc: &mut DocumentMut, server: &str, fp: &[u8; 32]) {
+    let formatted = format_fingerprint(fp);
+    if !doc.get("server_trusts").is_some_and(Item::is_array_of_tables) {
+        doc.insert("server_trusts", Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+    }
+    let arr = doc["server_trusts"].as_array_of_tables_mut().unwrap();
+    for t in arr.iter_mut() {
+        if t.get("server").and_then(Item::as_str).map(str::trim) == Some(server) {
+            t["fp"] = toml_edit::value(formatted);
+            return;
+        }
+    }
+    let mut t = toml_edit::Table::new();
+    t["server"] = toml_edit::value(server);
+    t["fp"] = toml_edit::value(formatted);
+    arr.push(t);
+}
+
+fn remove_trust_multi(doc: &mut DocumentMut, server: &str) {
+    let Some(arr) = doc
+        .get_mut("server_trusts")
+        .and_then(Item::as_array_of_tables_mut)
+    else {
+        return;
+    };
+    arr.retain(|t| t.get("server").and_then(Item::as_str).map(str::trim) != Some(server));
+    if arr.is_empty() {
+        doc.remove("server_trusts");
     }
 }
 
@@ -883,6 +1362,12 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
             to.insert(k, v.clone());
         }
     }
+    if let Some(item) = old.get("codes").filter(|i| i.is_table_like()) {
+        doc["codes"] = item.clone();
+    }
+    if let Some(item) = old.get("servers").filter(|i| i.is_array_of_tables()) {
+        doc["servers"] = item.clone();
+    }
     // 记下的服务器指纹：不重新记（重新记的话，那一次连接就防不了中间人）
     if let Some((server, fp)) = old.get("server_trust").and_then(|t| {
         let server = t.get("server")?.as_str()?.to_string();
@@ -890,6 +1375,9 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
         Some((server, fp))
     }) {
         put_trust(&mut doc, &server, &fp);
+    }
+    if let Some(item) = old.get("server_trusts").filter(|i| i.is_array_of_tables()) {
+        doc["server_trusts"] = item.clone();
     }
     // 端到端加密的身份、配对码、配对过的控制端：丢了的话控制端会认为本机"身份变了"，配对过的也要重新配对
     for key in ["host", "controller"] {
@@ -1055,23 +1543,55 @@ pub fn freeze() {
 /// 保存服务器分配的控制码；`None` 表示放弃了原来的控制码（下次启动时重新分配）
 pub fn save_code(code: Option<Reclaim>) -> Result<()> {
     edit(|doc| {
-        let table = doc
-            .entry("code")
+        save_code_table(
+            doc.entry("code")
+                .or_insert(toml_edit::table())
+                .as_table_mut()
+                .ok_or_else(|| anyhow::anyhow!("`code` in config.toml must be a table"))?,
+            code,
+        )
+    })
+}
+
+/// 按服务器保存控制码（同时主服务器同步写到 `[code]`）
+pub fn save_code_for(server: &str, code: Option<Reclaim>) -> Result<()> {
+    let is_primary = link().server == server;
+    edit(|doc| {
+        let root = doc
+            .entry("codes")
             .or_insert(toml_edit::table())
             .as_table_mut()
-            .ok_or_else(|| anyhow::anyhow!("`code` in config.toml must be a table"))?;
-        match code {
-            Some(r) => {
-                table["code"] = toml_edit::value(i64::from(r.code));
-                table["secret"] = toml_edit::value(secret::seal(&r.secret)?);
-            }
-            None => {
-                table.remove("code");
-                table.remove("secret");
-            }
+            .ok_or_else(|| anyhow::anyhow!("`codes` in config.toml must be a table"))?;
+        let sub = root
+            .entry(server)
+            .or_insert(toml_edit::table())
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("`codes.{server}` in config.toml must be a table"))?;
+        save_code_table(sub, code)?;
+        if is_primary {
+            let primary = doc
+                .entry("code")
+                .or_insert(toml_edit::table())
+                .as_table_mut()
+                .ok_or_else(|| anyhow::anyhow!("`code` in config.toml must be a table"))?;
+            save_code_table(primary, code)?;
         }
         Ok(())
     })
+}
+
+fn save_code_table(table: &mut toml_edit::Table, code: Option<Reclaim>) -> Result<()> {
+    match code {
+        Some(r) => {
+            table["code"] = toml_edit::value(i64::from(r.code));
+            table["secret"] = toml_edit::value(secret::seal(&r.secret)?);
+        }
+        None => {
+            table.remove("code");
+            table.remove("secret");
+        }
+    }
+    Ok(())
 }
 
 /// 保存开机自动启动的设置（macOS：登录时自动启动的记录）
@@ -2062,6 +2582,7 @@ mod tests {
             last_used: 1_762_597_230_000,
             quality: None,
             mouse: None,
+            server: None,
             swap_ctrl_command: false,
             host_key: None,
         }
@@ -2585,5 +3106,86 @@ mod tests {
         let parsed = parse(&regen).unwrap();
         assert_eq!(parsed.hw_encoder, HwEncoderPref::Vaapi);
         assert_eq!(parsed.vaapi_device.as_deref(), Some("/dev/dri/renderD128"));
+    }
+
+    #[test]
+    fn multi_server_profiles_and_codes_roundtrip() {
+        let mut doc: DocumentMut = template().parse().unwrap();
+        let profiles = normalize_profiles(vec![
+            ServerProfile {
+                id: "lan".into(),
+                name: "私有内网".into(),
+                server: " 192.168.20.90:4433 ".into(),
+                fingerprint: "6E:8E".repeat(16),
+                enabled: true,
+            },
+            ServerProfile {
+                id: "hk".into(),
+                name: "香港节点".into(),
+                server: "154.21.201.196:4433".into(),
+                fingerprint: String::new(),
+                enabled: true,
+            },
+        ])
+        .unwrap();
+        put_servers(&mut doc, &profiles);
+        put_trust_multi(&mut doc, "154.21.201.196:4433", &[0x55; 32]);
+
+        let text = doc.to_string();
+        let parsed = parse(&text).unwrap();
+        assert_eq!(parsed.servers.len(), 2);
+        assert_eq!(parsed.servers[0].name, "私有内网");
+        assert_eq!(parsed.servers[0].server, "192.168.20.90:4433");
+        assert_eq!(parsed.servers[1].name, "香港节点");
+        assert_eq!(
+            saved_trust_multi(&text, "154.21.201.196:4433"),
+            Some([0x55; 32])
+        );
+
+        // 文件重建后保留 [[servers]] 和 [[server_trusts]]
+        let regen = regenerate(Some(&text)).unwrap().to_string();
+        let parsed_regen = parse(&regen).unwrap();
+        assert_eq!(parsed_regen.servers, parsed.servers);
+        assert_eq!(
+            saved_trust_multi(&regen, "154.21.201.196:4433"),
+            Some([0x55; 32])
+        );
+        let mut regen_doc: DocumentMut = regen.parse().unwrap();
+        remove_trust_multi(&mut regen_doc, "154.21.201.196:4433");
+        assert_eq!(
+            saved_trust_multi(&regen_doc.to_string(), "154.21.201.196:4433"),
+            None
+        );
+
+        // 校验失败的情况：全禁用、重复地址
+        assert!(
+            normalize_profiles(vec![ServerProfile {
+                id: "only".into(),
+                name: "Only".into(),
+                server: "192.168.20.90:4433".into(),
+                fingerprint: String::new(),
+                enabled: false,
+            }])
+            .is_err()
+        );
+        assert!(
+            normalize_profiles(vec![
+                ServerProfile {
+                    id: "a".into(),
+                    name: "A".into(),
+                    server: "192.168.20.90:4433".into(),
+                    fingerprint: String::new(),
+                    enabled: true,
+                },
+                ServerProfile {
+                    id: "b".into(),
+                    name: "B".into(),
+                    server: "192.168.20.90:4433".into(),
+                    fingerprint: String::new(),
+                    enabled: true,
+                },
+            ])
+            .is_err()
+        );
     }
 }

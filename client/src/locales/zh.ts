@@ -59,6 +59,18 @@ export default {
   "server.useDefaultHint": "填上编译进程序的服务器地址和指纹",
   "server.save": "保存",
   "server.webHint": "网页控制台的服务器由部署时的设置决定（AIRHAND_SERVER），不能在这里修改",
+  "server.name": "名称",
+  "server.namePlaceholder": "例如 私有内网、香港中转",
+  "server.add": "添加服务器",
+  "server.delete": "删除",
+  "server.enabled": "启用",
+  "server.disabled": "已停用",
+  "server.needOneEnabled": "至少保留一台已启用的服务器",
+  "server.duplicate": "列表中已有相同地址的服务器",
+  "server.multiCount": "{ok}/{total} 在线",
+  "server.multiApplyHint": "保存后本机将同时连接到所有已启用的服务器（新增、停用或修改都会重新建立连接）",
+  "server.resetTrust": "重新信任证书",
+  "server.clearRemembered": "清除已记住的证书",
 
   // 本机（主页左边的卡片）：别人用控制码来控制这台电脑
   "host.title": "本机",
@@ -223,6 +235,9 @@ export default {
   "connect.pairing": "配对码",
   "connect.pairingHint": "对方显示的 6 位配对码（电脑在 Airhand 主页上，手机在 Airhand 的“共享本机”页）。配对之后对方记住本机，下次不用再输",
   "connect.customQuality": "自定义画质",
+  "connect.server": "中转服务器",
+  "connect.serverHint": "同时启用多台服务器时，可选择此次连接使用的节点",
+  "connect.manageServers": "配置服务器",
   "connect.terminal": "终端",
   "connect.terminalTip": "不传画面，只在对方电脑上开一个命令行终端（适合运行 claude、codex、pi 这类程序）",
 

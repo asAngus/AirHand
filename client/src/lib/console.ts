@@ -16,6 +16,7 @@ import type {
   FileEntry,
   FileError,
   Problem,
+  ServerEndpointState,
   ServerState,
   SessionEvent,
   SessionInfo,
@@ -69,8 +70,9 @@ export interface MediaView {
 type Incoming =
   | { type: "reply"; id: number; ok?: unknown; err?: Problem }
   | { type: "server"; state: ServerState }
+  | { type: "servers"; states: ServerEndpointState[] }
   | { type: "event"; ch: number; event: SessionEvent }
-  | { type: "hostOnline"; code: number }
+  | { type: "hostOnline"; code: number; server?: string }
   /** 被控端要这里复制的文件（见 files.ts）：列出目录 */
   | { type: "fileList"; req: number; path: string[] }
   /** 读一块（二进制地答 `3 | req | 错误 | 数据`） */
@@ -120,7 +122,9 @@ export class ConsoleLink {
   private views = new Map<number, ViewOutput>();
   private status: ServerState = { state: "connecting" };
   private statusListeners = new Set<(s: ServerState) => void>();
-  private onlineListeners = new Set<(code: number) => void>();
+  private servers: ServerEndpointState[] = [];
+  private serversListeners = new Set<(s: ServerEndpointState[]) => void>();
+  private onlineListeners = new Set<(code: number, server?: string) => void>();
   /** 到控制端服务的往返时间（毫秒，平滑后） */
   private rtt: number | null = null;
   /** 这里复制的文件（最新的在后面，见 files.ts） */
@@ -173,6 +177,9 @@ export class ConsoleLink {
     this.chans.clear();
     for (const c of chans) if (c.sid !== null) c.onEvent({ type: "closed", reason: LOST, retry: true });
     this.setStatus({ state: "disconnected", reason: LOST });
+    if (this.servers.length > 0) {
+      this.setServers(this.servers.map((s) => ({ ...s, state: { state: "disconnected", reason: LOST } })));
+    }
     this.reopen();
   }
 
@@ -214,6 +221,11 @@ export class ConsoleLink {
   private setStatus(s: ServerState) {
     this.status = s;
     for (const l of this.statusListeners) l(s);
+  }
+
+  private setServers(states: ServerEndpointState[]) {
+    this.servers = states;
+    for (const l of this.serversListeners) l(states);
   }
 
   private async ping() {
@@ -293,11 +305,14 @@ export class ConsoleLink {
       case "server":
         this.setStatus(msg.state);
         return;
+      case "servers":
+        this.setServers(msg.states);
+        return;
       case "event":
         this.onEvent(msg.ch, msg.event);
         return;
       case "hostOnline":
-        for (const l of this.onlineListeners) l(msg.code);
+        for (const l of this.onlineListeners) l(msg.code, msg.server);
         return;
       case "fileList":
         void this.answerList(msg.req, msg.path);
@@ -381,7 +396,16 @@ export class ConsoleLink {
     return () => void this.statusListeners.delete(cb);
   }
 
-  onHostOnline(cb: (code: number) => void): () => void {
+  async serversStatus(): Promise<ServerEndpointState[]> {
+    return this.servers;
+  }
+
+  onServersStatus(cb: (s: ServerEndpointState[]) => void): () => void {
+    this.serversListeners.add(cb);
+    return () => void this.serversListeners.delete(cb);
+  }
+
+  onHostOnline(cb: (code: number, server?: string) => void): () => void {
     this.onlineListeners.add(cb);
     return () => void this.onlineListeners.delete(cb);
   }

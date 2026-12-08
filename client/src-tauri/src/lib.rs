@@ -853,21 +853,22 @@ async fn forget_server_trust(
 ) -> Result<config::ServersConfig, Problem> {
     #[cfg(windows)]
     if state.service_mode {
-        let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
-        let sv = state.services.lock().unwrap();
-        match &sv.host {
-            Some(Hosting::Service(link)) if connected => {
-                link.send(winsvc::ipc::ToAgent::ForgetTrust {
-                    server: server.clone(),
-                });
-            }
-            _ => {
-                return Err(Problem::failed(
-                    "the Airhand service isn't reachable from this session",
-                ));
+        {
+            let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
+            let sv = state.services.lock().unwrap();
+            match &sv.host {
+                Some(Hosting::Service(link)) if connected => {
+                    link.send(winsvc::ipc::ToAgent::ForgetTrust {
+                        server: server.clone(),
+                    });
+                }
+                _ => {
+                    return Err(Problem::failed(
+                        "the Airhand service isn't reachable from this session",
+                    ));
+                }
             }
         }
-        drop(sv);
         tokio::time::sleep(Duration::from_millis(150)).await;
         config::refresh_links();
         return servers_config().await;

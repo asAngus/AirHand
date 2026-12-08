@@ -204,6 +204,7 @@ export class RemoteSession implements GamepadTarget {
   /** 按设备记住的偏好，只在对方报告 mac 平台时用于输入 */
   swapCtrlCommand = false;
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
+  onPrivacyChange: ((s: RemoteSession) => void) | null = null;
 
   /** 变化计数，供 React useSyncExternalStore 使用 */
   version = 0;
@@ -308,14 +309,16 @@ export class RemoteSession implements GamepadTarget {
   constructor(
     code: string,
     settings: QualitySettings,
-    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "server">,
+    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "server" | "privacy">,
     pairing?: string | null,
     server?: string | null,
+    privacy?: boolean,
   ) {
     this.code = code;
     this.codeNum = Number(code.replace(/\D/g, ""));
     this.settings = settings;
     this.server = server ?? saved?.server ?? null;
+    this.privacyWanted = privacy ?? saved?.privacy ?? false;
     if (saved) {
       this.resume = saved.resume;
       this.hostName = saved.name;
@@ -1361,6 +1364,7 @@ export class RemoteSession implements GamepadTarget {
       this.privacyState = on ? "starting" : "off";
       this.privacyDetail = null;
     }
+    this.onPrivacyChange?.(this);
     this.emit();
   }
 

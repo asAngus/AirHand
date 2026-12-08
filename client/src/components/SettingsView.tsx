@@ -6,11 +6,12 @@
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、配置文件、快捷键、卸载（macOS）、退出 Airhand。
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import {
   api,
   toProblem,
   type HostState,
+  type PrivacyStyle,
   type ServerProfile,
   type ServerProfileView,
   type ServersConfig,
@@ -403,6 +404,10 @@ function HostPage({ host }: { host: HostState }) {
       )}
 
       {running && (
+        <PrivacyHostSection host={host} />
+      )}
+
+      {running && (
         <Group title={t("settings.security")}>
           <Row title={t("host.code")} desc={t("security.codeHint")}>
             {host.code && <span className="row-value mono">{`${host.code.slice(0, 3)} ${host.code.slice(3)}`}</span>}
@@ -435,6 +440,152 @@ function HostPage({ host }: { host: HostState }) {
         </Group>
       )}
     </>
+  );
+}
+
+async function fileToPrivacyPngB64(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const maxEdge = 2560;
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("2D canvas unavailable");
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const dataUrl = canvas.toDataURL("image/png");
+    const comma = dataUrl.indexOf(",");
+    return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+  } finally {
+    bitmap.close();
+  }
+}
+
+function PrivacyHostSection({ host }: { host: HostState }) {
+  const t = useT();
+  const style: PrivacyStyle = host.privacyStyle ?? "wallpaper";
+  const rev = host.privacyRev ?? 1;
+  const custom = !!host.privacyCustomImage;
+  const auto = !!host.autoPrivacy;
+  const [preview, setPreview] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!api.host?.privacyPreview || style !== "wallpaper") return;
+    let alive = true;
+    void api.host
+      .privacyPreview()
+      .then((src) => {
+        if (alive) setPreview(src);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [style, rev, custom]);
+
+  const onFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !api.host?.setPrivacyImage) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const b64 = await fileToPrivacyPngB64(file);
+      await api.host.setPrivacyImage(b64);
+    } catch (ex) {
+      setErr(problemText(toProblem(ex)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetImage = async () => {
+    if (!api.host?.setPrivacyImage) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await api.host.setPrivacyImage(null);
+    } catch (ex) {
+      setErr(problemText(toProblem(ex)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Group title={t("privacySettings.group")} foot={t("privacySettings.foot")}>
+      <ToggleRow
+        title={t("privacySettings.autoTitle")}
+        desc={t("privacySettings.autoHint")}
+        checked={auto}
+        onChange={(on) => hostAction({ cmd: "setAutoPrivacy", on })}
+      />
+      <Row title={t("privacySettings.styleTitle")} desc={t("privacySettings.styleHint")}>
+        <div className="segmented" role="group" aria-label={t("privacySettings.styleTitle")}>
+          <button
+            className={style === "wallpaper" ? "active" : ""}
+            aria-pressed={style === "wallpaper"}
+            onClick={() => hostAction({ cmd: "setPrivacyStyle", style: "wallpaper" })}
+          >
+            {t("privacySettings.wallpaper")}
+          </button>
+          <button
+            className={style === "black" ? "active" : ""}
+            aria-pressed={style === "black"}
+            onClick={() => hostAction({ cmd: "setPrivacyStyle", style: "black" })}
+          >
+            {t("privacySettings.black")}
+          </button>
+        </div>
+      </Row>
+      {style === "wallpaper" && api.host?.setPrivacyImage && (
+        <Row
+          title={t("privacySettings.imageTitle")}
+          desc={
+            <>
+              <span>{t(custom ? "privacySettings.imageHintCustom" : "privacySettings.imageHintDefault")}</span>
+              {err && <span className="row-status warn">{err}</span>}
+            </>
+          }
+        >
+          <div className="privacy-preview-box">
+            {preview ? (
+              <img className="privacy-preview-img" src={preview} alt={t("privacySettings.imageTitle")} />
+            ) : (
+              <div className="privacy-preview-img placeholder" />
+            )}
+            <div className="privacy-preview-actions">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/bmp,image/*"
+                hidden
+                onChange={onFile}
+              />
+              <button
+                className="ghost-btn small"
+                disabled={busy}
+                onClick={() => fileRef.current?.click()}
+              >
+                {busy && <span className="spinner tiny" />}
+                {t("privacySettings.chooseImage")}
+              </button>
+              {custom && (
+                <button className="ghost-btn small" disabled={busy} onClick={resetImage}>
+                  {t("privacySettings.resetImage")}
+                </button>
+              )}
+            </div>
+          </div>
+        </Row>
+      )}
+    </Group>
   );
 }
 

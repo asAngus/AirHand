@@ -10,7 +10,8 @@ use tracing::{info, warn};
 
 use super::block::Blocker;
 use super::plan::{Plan, Step, Wants};
-use super::{HUB, Mode, device, fail, topology};
+use super::win_curtain::{self, WinCurtain};
+use super::{HUB, Mode, device, fail, topology, uses_isolation};
 use crate::host::desktop;
 
 /// 有事的时候多久看一次（启用之后等它出来、改完设置之后看结果）
@@ -41,10 +42,34 @@ fn bump() {
     HUB.displays.send_modify(|g| *g = g.wrapping_add(1));
 }
 
+fn sync_cover(
+    wants_privacy: bool,
+    show_cover: bool,
+    blocker: &mut Option<Blocker>,
+    curtain: &mut Option<WinCurtain>,
+) {
+    if wants_privacy && blocker.is_none() {
+        *blocker = Some(Blocker::start());
+    } else if !wants_privacy {
+        *blocker = None;
+    }
+    if !(wants_privacy && show_cover) {
+        *curtain = None;
+        return;
+    }
+    if curtain.is_none() {
+        match WinCurtain::start() {
+            Ok(c) => *curtain = Some(c),
+            Err(e) => fail(e),
+        }
+    }
+}
+
 fn run() {
     info!("virtual display manager started");
     let mut plan = Plan::new(device::was_isolated());
     let mut blocker: Option<Blocker> = None;
+    let mut curtain: Option<WinCurtain> = None;
     let mut enabled_at: Option<Instant> = None;
     let mut failures = 0u32;
     // 连着几次查不到显示设置了
@@ -65,11 +90,51 @@ fn run() {
         };
         // 要退出了：什么都不要了，恢复原样
         let wants = if stopping { Wants::default() } else { wants };
-        if wants.privacy && blocker.is_none() {
-            blocker = Some(Blocker::start());
-        } else if !wants.privacy {
-            blocker = None;
+        let wants_isolation = wants.privacy && uses_isolation();
+
+        // 没装 MttVDD（或不支持补屏）时只靠 WinCurtain 遮罩提供多屏隐私屏
+        if !device::usable() {
+            if !win_curtain::usable() && !stopping {
+                break;
+            }
+            if !wants.privacy {
+                blocker = None;
+                curtain = None;
+            } else {
+                sync_cover(true, true, &mut blocker, &mut curtain);
+            }
+            {
+                let mut w = HUB.wants.lock().unwrap();
+                let on = curtain.is_some() && w.privacy(now);
+                if w.on != on {
+                    w.on = on;
+                    if on {
+                        info!("privacy mode is on");
+                    }
+                }
+                super::publish(&w);
+                if stopping {
+                    break;
+                }
+            }
+            let period = if wants.privacy || wants.sessions {
+                WATCH
+            } else {
+                IDLE
+            };
+            wait(period);
+            continue;
         }
+
+        if wants_isolation {
+            curtain = None;
+        }
+        sync_cover(
+            wants.privacy,
+            !wants_isolation && !plan.isolated,
+            &mut blocker,
+            &mut curtain,
+        );
         desktop::follow();
         let facts = device::enabled().and_then(topology::facts);
         let facts = match facts {
@@ -83,7 +148,7 @@ fn run() {
                     warn!("can't look at the displays: {e:#}");
                 }
                 // 设备没了（例如刚在卸载时删掉了）：不再管了，下一个会话加入时重新看能不能用
-                if stopping || !device::usable() {
+                if stopping || (!device::usable() && !win_curtain::usable()) {
                     break;
                 }
                 // 插拔显示器的那一下常常查不到（实测拔掉 HDMI 时 `ERROR_GEN_FAILURE`），马上就好：很快再看，
@@ -102,7 +167,11 @@ fn run() {
         {
             mode = m;
         }
-        let step = plan.step(wants, &facts, now);
+        let plan_wants = Wants {
+            privacy: wants_isolation,
+            sessions: wants.sessions,
+        };
+        let step = plan.step(plan_wants, &facts, now);
         let mut busy = true;
         match step {
             Step::Idle => {
@@ -214,10 +283,20 @@ fn run() {
                 bump();
             }
         }
-        // 只留着虚拟显示器、本机的显示器都撤下了，才算开着
+        // 只留着虚拟显示器或全屏遮罩窗口盖好，才算开着
+        sync_cover(
+            wants.privacy,
+            !wants_isolation && !plan.isolated,
+            &mut blocker,
+            &mut curtain,
+        );
         {
             let mut w = HUB.wants.lock().unwrap();
-            let on = plan.isolated && step == Step::Idle && w.privacy(now);
+            let on = if wants_isolation {
+                plan.isolated && step == Step::Idle && w.privacy(now)
+            } else {
+                curtain.is_some() && !plan.isolated && w.privacy(now)
+            };
             if w.on != on {
                 w.on = on;
                 if on {
@@ -238,6 +317,7 @@ fn run() {
         };
         wait(period);
     }
+    drop(curtain);
     drop(blocker);
     let mut w = HUB.wants.lock().unwrap();
     w.running = false;

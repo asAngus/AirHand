@@ -163,6 +163,30 @@ impl Hosting {
         }
     }
 
+    /// 切换隐私屏显示风格（屏保壁纸或纯黑）
+    fn set_privacy_style(&self, hub: &StatusHub, style: config::PrivacyStyle) {
+        match self {
+            Hosting::InProcess(_) => {
+                let hub = hub.clone();
+                std::thread::spawn(move || host::set_privacy_style(&hub, style));
+            }
+            #[cfg(windows)]
+            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetPrivacyStyle { style }),
+        }
+    }
+
+    /// 切换被远程控制时自动开启隐私屏
+    fn set_auto_privacy(&self, hub: &StatusHub, on: bool) {
+        match self {
+            Hosting::InProcess(_) => {
+                let hub = hub.clone();
+                std::thread::spawn(move || host::set_auto_privacy(&hub, on));
+            }
+            #[cfg(windows)]
+            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetAutoPrivacy { on }),
+        }
+    }
+
     fn pairing(&self, cmd: PairingCmd) {
         match self {
             Hosting::InProcess(h) => {
@@ -481,6 +505,14 @@ enum Action {
     SetPauseAwdl {
         on: bool,
     },
+    /// 切换隐私屏显示风格（屏保壁纸或纯黑）
+    SetPrivacyStyle {
+        style: config::PrivacyStyle,
+    },
+    /// 切换被远程控制时自动开启隐私屏
+    SetAutoPrivacy {
+        on: bool,
+    },
     /// macOS：重新安装暂停隔空投送的组件
     RepairAwdl,
     /// macOS：打开系统设置里对应的隐私页面
@@ -562,6 +594,16 @@ fn do_action(app: &AppHandle, action: Action) {
             #[cfg(target_os = "macos")]
             if awdl::enabled() != on {
                 awdl::toggle(app);
+            }
+        }
+        Action::SetPrivacyStyle { style } => {
+            if let Some(h) = &state.services.lock().unwrap().host {
+                h.set_privacy_style(&state.hub, style);
+            }
+        }
+        Action::SetAutoPrivacy { on } => {
+            if let Some(h) = &state.services.lock().unwrap().host {
+                h.set_auto_privacy(&state.hub, on);
             }
         }
         Action::RepairAwdl => {
@@ -948,6 +990,83 @@ fn set_fullscreen(window: tauri::WebviewWindow, on: bool) -> Result<(), Problem>
     fullscreen::set(&window, on).map_err(Problem::failed)
 }
 
+/// 隐私屏当前的屏保图片（data:image/png;base64,...）
+#[tauri::command]
+async fn privacy_image_preview() -> Result<String, Problem> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    let bytes = tauri::async_runtime::spawn_blocking(config::privacy_image_bytes)
+        .await
+        .map_err(Problem::failed)?;
+    Ok(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
+}
+
+/// 保存或重置自定义隐私屏 PNG 图片（`None` 恢复内置默认）
+#[tauri::command]
+async fn set_privacy_image(
+    state: tauri::State<'_, AppState>,
+    png_b64: Option<String>,
+) -> Result<(), Problem> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    let cleaned_b64 = match png_b64 {
+        Some(raw) => {
+            let trimmed = raw
+                .trim()
+                .strip_prefix("data:image/png;base64,")
+                .unwrap_or(raw.trim())
+                .to_string();
+            let decoded = STANDARD
+                .decode(&trimmed)
+                .map_err(|e| Problem::failed(format!("invalid base64 image: {e}")))?;
+            if clipboard::decode_png(&decoded).is_none() {
+                return Err(Problem::failed("invalid or too large PNG image"));
+            }
+            Some((trimmed, decoded))
+        }
+        None => None,
+    };
+
+    #[cfg(windows)]
+    if state.service_mode {
+        let before_rev = state.hub.borrow().host.privacy_rev;
+        let mut rx = state.hub.subscribe();
+        {
+            let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
+            let sv = state.services.lock().unwrap();
+            match &sv.host {
+                Some(Hosting::Service(link)) if connected => {
+                    link.send(winsvc::ipc::ToAgent::SavePrivacyImage {
+                        png_b64: cleaned_b64.as_ref().map(|(s, _)| s.clone()),
+                    });
+                }
+                _ => {
+                    return Err(Problem::failed(
+                        "the Airhand service isn't reachable from this session",
+                    ));
+                }
+            }
+        }
+        let waited = rx.wait_for(|st| st.host.privacy_rev != before_rev);
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), waited).await,
+            Ok(Ok(_))
+        ) {
+            return Err(Problem::failed(
+                "the Airhand service didn't save the privacy wallpaper",
+            ));
+        }
+        return Ok(());
+    }
+
+    let hub = state.hub.clone();
+    let bytes = cleaned_b64.map(|(_, b)| b);
+    tauri::async_runtime::spawn_blocking(move || host::set_privacy_image(&hub, bytes.as_deref()))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
 /// 控制台窗口是不是全屏（包括 macOS 上自己铺满屏幕的全屏，见 [`fullscreen`]）
 #[tauri::command]
 fn window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, Problem> {
@@ -1166,6 +1285,8 @@ pub fn run() {
             servers_config,
             set_servers_config,
             forget_server_trust,
+            privacy_image_preview,
+            set_privacy_image,
             update_status,
             update_check,
             update_install,

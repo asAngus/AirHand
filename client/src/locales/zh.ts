@@ -147,6 +147,19 @@ export default {
   "pauseAwdl.outdated": "暂停隔空投送的组件需要更新",
   "pauseAwdl.failed": "没能暂停隔空投送",
   "pauseAwdl.repair": "重新安装",
+  "privacySettings.group": "隐私屏（防窥模式）",
+  "privacySettings.foot": "单屏、双屏或多屏开启防窥时，所有物理显示器都会同步显示上面的全屏屏保（或纯黑），远程控制端则照常看到并操作真实桌面；Windows 10/11 无需额外驱动即可支持",
+  "privacySettings.autoTitle": "被远程控制时自动开启隐私屏",
+  "privacySettings.autoHint": "有控制端连入后自动在所有物理显示器上盖上屏保（或黑屏），断开或锁屏后自动恢复",
+  "privacySettings.styleTitle": "隐私屏显示内容",
+  "privacySettings.styleHint": "默认在所有物理显示器上全屏显示屏保图片，也可切回纯黑黑屏",
+  "privacySettings.wallpaper": "屏保图片",
+  "privacySettings.black": "纯黑黑屏",
+  "privacySettings.imageTitle": "屏保壁纸预览",
+  "privacySettings.imageHintCustom": "正在使用自定义屏保图片（多显示器同时自适应铺满）",
+  "privacySettings.imageHintDefault": "正在使用内置默认屏保图片，可更换为任意本地图片",
+  "privacySettings.chooseImage": "选择图片",
+  "privacySettings.resetImage": "恢复默认",
   "settings.security": "安全",
   "security.codeHint": "更换后旧控制码立即失效，正在控制本机的连接会断开，所有配对作废",
   "security.pairingHint": "第一次连接本机的设备要输入它，配对之后不再需要",
@@ -240,6 +253,8 @@ export default {
   "connect.manageServers": "配置服务器",
   "connect.terminal": "终端",
   "connect.terminalTip": "不传画面，只在对方电脑上开一个命令行终端（适合运行 claude、codex、pi 这类程序）",
+  "connect.privacy": "连接后自动开启隐私屏",
+  "connect.privacyTip": "连上后对方电脑的所有物理显示器都会全屏显示屏保（或黑屏），只有你看得见桌面，并在我的设备里记住此开关",
 
   // 我的设备（主页下面）
   "devices.title": "我的设备",
@@ -464,17 +479,17 @@ export default {
   "mic.local.noDevice": "本机没有可用的麦克风",
   "mic.local.failed": "无法打开本机麦克风",
 
-  // 防窥模式：对方的显示器黑屏、键盘鼠标不起作用，只有控制端看得到、操作得了
+  // 防窥模式：对方的显示器显示屏保或黑屏、键盘鼠标不起作用，只有控制端看得到、操作得了
   "privacy.toggle": "防窥模式",
-  "privacy.off": "打开后，对方电脑的显示器全部黑屏、键盘鼠标不起作用，只有你看得到、操作得了（画面换成一块虚拟显示器）。断开连接后自动恢复",
-  "privacy.starting": "正在打开：对方电脑正在换成虚拟显示器，要几秒钟",
-  "privacy.on": "已打开：对方电脑的显示器全部黑屏、键盘鼠标不起作用。断开连接 30 秒后自动恢复（期间重连会接着保持）",
+  "privacy.off": "打开后，对方电脑的所有显示器都会全屏显示屏保（或黑屏）、键盘鼠标不起作用，只有你看得到、操作得了。断开连接后自动恢复",
+  "privacy.starting": "正在打开：对方电脑正在启用防窥屏保护…",
+  "privacy.on": "已打开：对方电脑的所有显示器均已启用防窥遮罩（显示屏保或黑屏）、键盘鼠标不起作用。断开连接后自动恢复",
   "privacy.failed": "没能打开（{detail}），对方的屏幕已经恢复。可以再试一次",
-  "privacy.unavailable": "对方电脑用不了：需要为所有用户安装 Airhand，并在安装时装上虚拟显示器驱动",
+  "privacy.unavailable": "对方电脑用不了：Windows 需要 Windows 10 2004 及以上版本（或安装虚拟显示器驱动）",
   "privacy.notAllowed": "对方电脑的设置不允许防窥模式（config.toml 里的 privacy_mode）",
   "privacy.note": "对方电脑前的人可以断开它的网络或者重启它来结束防窥模式",
-  // 对方是 Mac：显示器调黑、盖上黑窗口，不换虚拟显示器（见 client/src-tauri/src/host/virtual_display/curtain.rs）
-  "privacy.offMac": "打开后，对方 Mac 的显示器全部黑屏、键盘鼠标和触控板不起作用，只有你看得到、操作得了。断开连接后自动恢复",
+  // 对方是 Mac：所有显示器调出屏保或黑屏、盖上防采集窗口，挡住本地输入
+  "privacy.offMac": "打开后，对方 Mac 的所有显示器都会全屏显示屏保（或黑屏）、键盘鼠标和触控板不起作用，只有你看得到、操作得了。断开连接后自动恢复",
   "privacy.startingMac": "正在打开",
   "privacy.unavailableMac": "对方 Mac 用不了：要先在那台 Mac 的“系统设置 → 隐私与安全性 → 辅助功能”里允许 Airhand（挡住它的键盘鼠标要用到）",
 

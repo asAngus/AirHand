@@ -40,6 +40,8 @@ export interface Draft {
   server: string | null;
   /** 配对码（对方要求配对时才显示这一栏，见 ConnectView） */
   pairing: string;
+  /** 连接上后自动开启对方隐私屏 */
+  privacy: boolean;
   /** 最近一次连的是终端（要配对码时按回车接着开终端） */
   terminal: boolean;
   busy: boolean;
@@ -161,6 +163,7 @@ export const emptyDraft = (): Draft => ({
   preset: DEFAULT_PRESET,
   server: null,
   pairing: "",
+  privacy: false,
   terminal: false,
   busy: false,
   error: null,

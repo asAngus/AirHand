@@ -73,6 +73,18 @@ pub struct HostStatus {
     /// 被控端、服务里的被控端是旧版本），托盘里不显示这一项
     #[serde(default)]
     pub remote_terminal: Option<bool>,
+    /// 隐私屏显示内容（屏保图片或纯黑黑屏）
+    #[serde(default)]
+    pub privacy_style: crate::config::PrivacyStyle,
+    /// 是否使用了自定义隐私屏屏保图片
+    #[serde(default)]
+    pub privacy_custom_image: bool,
+    /// 被远程控制时自动开启隐私屏
+    #[serde(default)]
+    pub auto_privacy: bool,
+    /// 隐私屏设置/图片版本号（变更时递增，用于同步预览与 Windows 服务通知）
+    #[serde(default)]
+    pub privacy_rev: u64,
 }
 
 impl Default for HostStatus {
@@ -88,6 +100,10 @@ impl Default for HostStatus {
             lock_on_end: None,
             prevent_sleep: None,
             remote_terminal: None,
+            privacy_style: crate::config::PrivacyStyle::default(),
+            privacy_custom_image: false,
+            auto_privacy: false,
+            privacy_rev: 1,
         }
     }
 }
@@ -160,6 +176,10 @@ pub struct HostView {
     pub lock_on_end: Option<bool>,
     pub remote_terminal: Option<bool>,
     pub prevent_sleep: Option<bool>,
+    pub privacy_style: crate::config::PrivacyStyle,
+    pub privacy_custom_image: bool,
+    pub auto_privacy: bool,
+    pub privacy_rev: u64,
     /// macOS：远程控制时暂停隔空投送
     pub pause_awdl: Option<AwdlView>,
     /// macOS：还没授予的权限（都授予了、不是 macOS 时为 `None`）
@@ -266,6 +286,10 @@ impl HostView {
             lock_on_end: h.lock_on_end,
             remote_terminal: h.remote_terminal,
             prevent_sleep: h.prevent_sleep,
+            privacy_style: h.privacy_style,
+            privacy_custom_image: h.privacy_custom_image,
+            auto_privacy: h.auto_privacy,
+            privacy_rev: h.privacy_rev,
             pause_awdl: awdl(),
             permissions: permissions(hosting),
             windows_to_go: windows_to_go(),

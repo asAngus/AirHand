@@ -212,6 +212,8 @@ export interface HostServerView {
   code: string | null;
 }
 
+export type PrivacyStyle = "wallpaper" | "black";
+
 /**
  * 主窗口里"本机"显示的（桌面版，与 Rust 的 status::HostView 对应）：本机的控制码、配对码、谁在控制本机，
  * 还有设置里本机的选项。某一项是 null 表示这里没有这一项（那个系统没有、还不知道），不显示
@@ -248,6 +250,14 @@ export interface HostState {
   userInstall: boolean;
   /** macOS：可以在设置里卸载 */
   canUninstall: boolean;
+  /** 隐私屏显示内容（屏保图片或纯黑黑屏） */
+  privacyStyle?: PrivacyStyle;
+  /** 是否使用了自定义隐私屏屏保图片 */
+  privacyCustomImage?: boolean;
+  /** 被远程控制时自动开启隐私屏 */
+  autoPrivacy?: boolean;
+  /** 隐私屏设置/图片版本号 */
+  privacyRev?: number;
 }
 
 /** 主窗口里对本机和 Airhand 本身的操作（与 Rust 的 Action 对应，以 cmd 区分） */
@@ -262,6 +272,8 @@ export type HostAction =
   | { cmd: "setAutostart"; on: boolean }
   | { cmd: "startService" }
   | { cmd: "setPauseAwdl"; on: boolean }
+  | { cmd: "setPrivacyStyle"; style: PrivacyStyle }
+  | { cmd: "setAutoPrivacy"; on: boolean }
   | { cmd: "repairAwdl" }
   | { cmd: "openPermission"; pane: "screen" | "input" }
   | { cmd: "uninstall" }
@@ -273,6 +285,10 @@ export interface LocalHost {
   /** 变了（包括在托盘菜单里操作的）。返回取消订阅的函数 */
   onChanged(cb: (s: HostState) => void): () => void;
   run(action: HostAction): Promise<void>;
+  /** 读取当前隐私屏屏保图片（data:image/png;base64,...） */
+  privacyPreview?(): Promise<string>;
+  /** 设置或清除自定义隐私屏图片（null 恢复内置默认） */
+  setPrivacyImage?(pngB64: string | null): Promise<void>;
 }
 
 /** 桌面版：在控制台里改中转服务器的设置（网页版的服务器由部署时的环境变量决定，不能在页面里改） */
@@ -359,6 +375,8 @@ export interface SavedDevice {
   server?: string | null;
   /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
   swapCtrlCommand?: boolean;
+  /** 连这台设备时默认开启隐私屏，默认关闭 */
+  privacy?: boolean;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
 }

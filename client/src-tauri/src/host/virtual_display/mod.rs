@@ -50,6 +50,8 @@ mod manager;
 mod plan;
 #[cfg(windows)]
 mod topology;
+#[cfg(windows)]
+mod win_curtain;
 
 use std::collections::HashSet;
 use std::sync::{Condvar, LazyLock, Mutex};
@@ -144,12 +146,20 @@ impl Wanted {
         !self.sessions.is_empty() || self.idle_since.is_some_and(|t| now < t + SESSION_LINGER)
     }
 
-    /// 这台被控端现在能开防窥（不管设置允不允许）：Windows 要能用虚拟显示器，macOS 要有"辅助功能"权限
+    /// 这台被控端现在能开防窥（不管设置允不允许）：Windows 优先使用防采集屏保遮罩（Win10 2004+），或虚拟显示器；
+    /// macOS 要有"辅助功能"权限
     fn privacy_possible(&self) -> bool {
-        if cfg!(windows) {
-            self.usable
-        } else {
-            cfg!(target_os = "macos") && self.curtain
+        #[cfg(windows)]
+        {
+            self.usable || win_curtain::usable()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.curtain
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            false
         }
     }
 
@@ -223,6 +233,8 @@ pub struct Lease {
 pub fn join(session_id: u64) -> Lease {
     #[cfg(windows)]
     let usable = device::usable();
+    #[cfg(windows)]
+    let curtain = win_curtain::usable();
     #[cfg(target_os = "macos")]
     let usable = mac::usable();
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -238,7 +250,7 @@ pub fn join(session_id: u64) -> Lease {
         w.curtain = privacy;
     }
     #[cfg(windows)]
-    if usable && !w.running {
+    if (usable || curtain) && !w.running {
         w.running = true;
         w.stopping = false;
         manager::spawn();
@@ -414,6 +426,26 @@ pub fn shutdown() {
         .wake
         .wait_timeout_while(w, Duration::from_secs(5), |w| w.running)
         .unwrap();
+}
+
+/// Windows 是否走硬件隔离纯黑模式（撤下物理显示器只留 MttVDD）：开场时据此决定是否唤醒物理屏
+pub fn uses_isolation() -> bool {
+    #[cfg(windows)]
+    {
+        device::usable()
+            && (crate::config::privacy_style() == crate::config::PrivacyStyle::Black
+                || !win_curtain::usable())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 隐私屏显示模式或图片变更后唤醒管理线程
+pub fn poke_privacy() {
+    let mut w = HUB.wants.lock().unwrap();
+    w.poke();
 }
 
 /// 测试用：现在有哪些会话、各自打开了防窥没有

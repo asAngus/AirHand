@@ -1,8 +1,7 @@
-// Privacy mode on macOS (see curtain.rs): black windows over the local displays, on top of everything (only the
-// pointer can be above them). They ignore the mouse, never become key and stay on every Space. Airhand's own screen
-// capture leaves them out (SCContentFilter excludingWindows, see host/sck.rs), so the controller sees what is
-// under them. They back up the black gamma tables: on some Macs (M5 Pro / Max, MacBook Neo on macOS 26) the
-// system accepts a gamma table and then doesn't show it, and AirPlay / Sidecar / DisplayLink displays have none.
+// Privacy mode on macOS (see curtain.rs): full-screen screensaver image or black windows over the local
+// displays, on top of everything (only the pointer can be above them). They ignore the mouse, never become key
+// and stay on every Space. Airhand's own screen capture leaves them out (SCContentFilter excludingWindows,
+// see host/sck.rs), so the controller sees what is under them.
 //
 // AppKit windows belong to the main thread: callers on other threads ask for a set of displays (ah_cover) and get a
 // ticket; the main queue carries the requests out in order (ah_cover_done says how far it got). The window numbers
@@ -16,8 +15,9 @@
 
 #define MAX_COVERS 32
 
-// Main thread only: display ID -> its cover
+// Main thread only: display ID -> its cover, and shared screensaver image (nil = solid black)
 static NSMutableDictionary<NSNumber *, NSWindow *> *covers;
+static NSImage *coverImage;
 
 static os_unfair_lock shownLock = OS_UNFAIR_LOCK_INIT;
 static uint32_t shown[MAX_COVERS];  // window numbers, sorted (under shownLock)
@@ -26,6 +26,32 @@ static size_t shownCount;
 static _Atomic uint64_t requested;
 static _Atomic uint64_t done;
 static _Atomic uint64_t generation;
+
+@interface AHCoverView : NSView
+@end
+
+@implementation AHCoverView
+- (BOOL)isOpaque {
+    return NO;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect bounds = self.bounds;
+    [[NSColor colorWithWhite:0 alpha:1.0] setFill];
+    NSRectFill(dirtyRect);
+    if (!coverImage) return;
+    NSSize img = coverImage.size;
+    if (img.width <= 0 || img.height <= 0 || bounds.size.width <= 0 || bounds.size.height <= 0) return;
+    CGFloat scale = MAX(bounds.size.width / img.width, bounds.size.height / img.height);
+    CGFloat dw = img.width * scale;
+    CGFloat dh = img.height * scale;
+    NSRect dst = NSMakeRect((bounds.size.width - dw) * 0.5, (bounds.size.height - dh) * 0.5, dw, dh);
+    [coverImage drawInRect:dst
+                  fromRect:NSZeroRect
+                 operation:NSCompositingOperationCopy
+                  fraction:1.0];
+}
+@end
 
 static NSScreen *screenOf(CGDirectDisplayID display) {
     for (NSScreen *s in NSScreen.screens) {
@@ -43,10 +69,13 @@ static NSWindow *makeCover(NSRect frame) {
     w.releasedWhenClosed = NO;
     // Not quite opaque: a fully opaque window makes every window under it "occluded" (NSWindowOcclusionState), and
     // apps stop drawing occluded windows (browsers throttle them), so the controller would see a frozen picture.
-    // At alpha 0.999 the windows under it stay visible and the screen still reads as rgb(0, 0, 0) (measured on
-    // macOS 27: a red window under it, captured with and without the cover).
+    // Setting alphaValue = 0.999 keeps windows underneath un-occluded while showing the full-screen cover cleanly.
     w.opaque = NO;
-    w.backgroundColor = [NSColor colorWithWhite:0 alpha:0.999];
+    w.alphaValue = 0.999;
+    w.backgroundColor = [NSColor blackColor];
+    AHCoverView *view = [[AHCoverView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    w.contentView = view;
     w.hasShadow = NO;
     w.level = CGWindowLevelForKey(kCGMaximumWindowLevelKey);
     // Clicks (the controller's too) go to whatever is under it
@@ -77,6 +106,7 @@ static void apply(NSArray<NSNumber *> *wanted, uint64_t ticket) {
         NSWindow *w = covers[display];
         if (!w) w = makeCover(screen.frame);
         if (!NSEqualRects(w.frame, screen.frame)) [w setFrame:screen.frame display:YES];
+        [w.contentView setNeedsDisplay:YES];
         // Another window may have gone up to the same level since
         [w orderFrontRegardless];
         keep[display] = w;
@@ -101,6 +131,19 @@ static void apply(NSArray<NSNumber *> *wanted, uint64_t ticket) {
     os_unfair_lock_unlock(&shownLock);
     if (changed) atomic_fetch_add(&generation, 1);
     atomic_store(&done, ticket);
+}
+
+// Update the screensaver image shown by all cover windows (len == 0 clears back to solid black).
+void ah_cover_image(const uint8_t *bytes, size_t len) {
+    NSData *data = (bytes && len > 0) ? [NSData dataWithBytes:bytes length:len] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            coverImage = data ? [[NSImage alloc] initWithData:data] : nil;
+            for (NSWindow *w in covers.allValues) {
+                [w.contentView setNeedsDisplay:YES];
+            }
+        }
+    });
 }
 
 // Cover these displays (count 0: take every cover away). Returns the ticket of this request.

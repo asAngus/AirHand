@@ -112,7 +112,7 @@ fn encode_png(img: &arboard::ImageData<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_png(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;

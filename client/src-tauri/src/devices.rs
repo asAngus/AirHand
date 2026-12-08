@@ -75,6 +75,9 @@ pub struct Device {
     /// 设备所在的中转服务器地址（`host:port`）；`None` 表示未记录（旧版本兼容）
     #[serde(default)]
     pub server: Option<String>,
+    /// 连接该设备时默认开启隐私屏（屏保/防窥）
+    #[serde(default)]
+    pub privacy: bool,
     #[serde(default)]
     pub swap_ctrl_command: bool,
 }
@@ -182,6 +185,7 @@ fn from_table(t: &Table) -> Option<Device> {
                 .and_then(mouse_mode)
                 .map(Into::into),
             server: (!server.is_empty()).then_some(server),
+            privacy: t.get("privacy").and_then(Item::as_bool) == Some(true),
             swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
             host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
         })
@@ -278,6 +282,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     }
     if d.swap_ctrl_command {
         t["swap_ctrl_command"] = toml_edit::value(true);
+    }
+    if d.privacy {
+        t["privacy"] = toml_edit::value(true);
     }
     if let Some(s) = d.server.as_deref().map(clip).filter(|s| !s.is_empty()) {
         t["server"] = toml_edit::value(s);
@@ -377,6 +384,7 @@ mod tests {
             }),
             mouse: Some("game".into()),
             server: None,
+            privacy: false,
             swap_ctrl_command: true,
             host_key: Some("ab".repeat(32)),
         }
@@ -420,6 +428,15 @@ mod tests {
         assert!(!bare_table.contains_key("swap_ctrl_command"));
         assert_eq!(from_table(&bare_table), Some(bare));
         assert!(t.to_string().contains("mouse = \"game\""));
+        assert!(!t.to_string().contains("privacy"));
+
+        let priv_dev = Device {
+            privacy: true,
+            ..d.clone()
+        };
+        let priv_table = to_table(&priv_dev).unwrap();
+        assert!(priv_table.to_string().contains("privacy = true"));
+        assert_eq!(from_table(&priv_table), Some(priv_dev));
         // 自动（默认）和不认识的鼠标模式不写进文件，读回来是自动
         for m in ["auto", "warp"] {
             let other = Device {

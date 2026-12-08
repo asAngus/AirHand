@@ -137,6 +137,32 @@ impl HwEncoderPref {
     }
 }
 
+/// 防窥模式开着时本机显示器上显示什么：默认显示一张全屏屏保图片（多显示器同时显示）；也可以切换为纯黑黑屏
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PrivacyStyle {
+    #[default]
+    Wallpaper,
+    Black,
+}
+
+impl PrivacyStyle {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wallpaper" => Some(Self::Wallpaper),
+            "black" => Some(Self::Black),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Wallpaper => "wallpaper",
+            Self::Black => "black",
+        }
+    }
+}
+
 /// 进程启动时读到的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -154,6 +180,10 @@ pub struct Settings {
     /// 见 `host::virtual_display`）。
     /// 模板里没有它：要禁止时手动写上 `privacy_mode = false`
     pub privacy_mode: bool,
+    /// 防窥模式下本机物理显示器显示什么：`wallpaper`（屏保图片，默认）或 `black`（纯黑）
+    pub privacy_style: PrivacyStyle,
+    /// 被远程控制时自动开启防窥屏（本机物理显示器显示屏保），默认关闭
+    pub auto_privacy: bool,
     /// 远程控制结束后锁屏（`lock_on_end`，被控端，见 `host::ending`）。模板里没有它：在托盘菜单里切换时写入
     /// （[`save_lock_on_end`]，马上生效，不用重新启动）
     pub lock_on_end: bool,
@@ -198,6 +228,8 @@ impl Default for Settings {
             language: None,
             theme: crate::theme::Theme::System,
             privacy_mode: true,
+            privacy_style: PrivacyStyle::Wallpaper,
+            auto_privacy: false,
             lock_on_end: true,
             remote_terminal: true,
             terminal_shell: None,
@@ -349,6 +381,14 @@ fn parse(text: &str) -> Result<Settings> {
     }
     if let Some(v) = doc.get("privacy_mode").and_then(|v| v.as_bool()) {
         s.privacy_mode = v;
+    }
+    if let Some(v) = doc.get("privacy_style").and_then(|v| v.as_str())
+        && let Some(style) = PrivacyStyle::parse(v)
+    {
+        s.privacy_style = style;
+    }
+    if let Some(v) = doc.get("auto_privacy").and_then(|v| v.as_bool()) {
+        s.auto_privacy = v;
     }
     if let Some(v) = doc.get("lock_on_end").and_then(|v| v.as_bool()) {
         s.lock_on_end = v;
@@ -1310,6 +1350,16 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(on) = old.get("lock_on_end").and_then(Item::as_bool) {
         put_lock_on_end(&mut doc, on);
     }
+    if let Some(st) = old
+        .get("privacy_style")
+        .and_then(Item::as_str)
+        .and_then(PrivacyStyle::parse)
+    {
+        put_privacy_style(&mut doc, st);
+    }
+    if let Some(on) = old.get("auto_privacy").and_then(Item::as_bool) {
+        put_auto_privacy(&mut doc, on);
+    }
     if let Some(on) = old.get("remote_terminal").and_then(Item::as_bool) {
         put_remote_terminal(&mut doc, on);
     }
@@ -1665,6 +1715,133 @@ pub fn save_lock_on_end(on: bool) -> Result<()> {
         put_lock_on_end(doc, on);
         Ok(())
     })
+}
+
+static BUILTIN_PRIVACY_PNG: &[u8] = include_bytes!("../assets/privacy-screensaver.png");
+static PRIVACY_REV: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(1));
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_PRIVACY_IMAGE: usize = 16 << 20;
+
+pub fn privacy_rev() -> u64 {
+    *PRIVACY_REV.borrow()
+}
+
+pub fn bump_privacy_rev() {
+    PRIVACY_REV.send_modify(|v| *v = v.wrapping_add(1));
+}
+
+/// 当前防窥屏显示模式（读磁盘最新值，不用重启）
+pub fn privacy_style() -> PrivacyStyle {
+    read_text()
+        .as_deref()
+        .and_then(|t| parse(t).ok())
+        .map(|s| s.privacy_style)
+        .unwrap_or_else(|| settings().privacy_style)
+}
+
+/// 被远程控制时是否自动开启防窥屏（读磁盘最新值）
+pub fn auto_privacy() -> bool {
+    read_text()
+        .as_deref()
+        .and_then(|t| parse(t).ok())
+        .map(|s| s.auto_privacy)
+        .unwrap_or_else(|| settings().auto_privacy)
+}
+
+pub fn save_privacy_style(style: PrivacyStyle) -> Result<()> {
+    edit(|doc| {
+        put_privacy_style(doc, style);
+        Ok(())
+    })?;
+    bump_privacy_rev();
+    Ok(())
+}
+
+fn put_privacy_style(doc: &mut DocumentMut, style: PrivacyStyle) {
+    put_setting(
+        doc,
+        "privacy_style",
+        toml_edit::value(style.code()),
+        privacy_style_note,
+    );
+}
+
+fn privacy_style_note() -> String {
+    tr!(
+        "# 防窥模式开着时本机显示器上显示的内容：\"wallpaper\"（全屏屏保图片，默认）或 \"black\"（纯黑黑屏）\n",
+        "# What local monitors show during privacy mode: \"wallpaper\" (full-screen screensaver image, default) or \"black\" (blank black screen)\n"
+    )
+}
+
+pub fn save_auto_privacy(on: bool) -> Result<()> {
+    edit(|doc| {
+        put_auto_privacy(doc, on);
+        Ok(())
+    })?;
+    bump_privacy_rev();
+    Ok(())
+}
+
+fn put_auto_privacy(doc: &mut DocumentMut, on: bool) {
+    put_setting(doc, "auto_privacy", toml_edit::value(on), auto_privacy_note);
+}
+
+fn auto_privacy_note() -> String {
+    tr!(
+        "# 被远程控制时自动开启防窥屏（本机物理显示器显示屏保，控制端照常操作），在主窗口的设置 → 本机里切换时记下\n",
+        "# Automatically turn on privacy screen when remotely controlled (local monitors show the screensaver while the controller works normally)\n"
+    )
+}
+
+fn privacy_wallpaper_path() -> Option<PathBuf> {
+    Some(path()?.parent()?.join("privacy-wallpaper.png"))
+}
+
+pub fn has_custom_privacy_image() -> bool {
+    privacy_wallpaper_path().is_some_and(|p| p.is_file())
+}
+
+pub fn privacy_image_bytes() -> Vec<u8> {
+    if let Some(p) = privacy_wallpaper_path()
+        && let Ok(bytes) = std::fs::read(p)
+        && bytes.len() <= MAX_PRIVACY_IMAGE
+        && bytes.starts_with(PNG_MAGIC)
+    {
+        return bytes;
+    }
+    BUILTIN_PRIVACY_PNG.to_vec()
+}
+
+pub fn save_privacy_image(png: Option<&[u8]>) -> Result<()> {
+    let Some(dst) = privacy_wallpaper_path() else {
+        bail!("no config directory available");
+    };
+    match png {
+        Some(bytes) => {
+            anyhow::ensure!(
+                !bytes.is_empty() && bytes.len() <= MAX_PRIVACY_IMAGE && bytes.starts_with(PNG_MAGIC),
+                "invalid PNG image"
+            );
+            if let Some(dir) = dst.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = dst.with_extension("png.tmp");
+            std::fs::write(&tmp, bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            std::fs::rename(&tmp, &dst)?;
+        }
+        None => {
+            if dst.exists() {
+                std::fs::remove_file(&dst)?;
+            }
+        }
+    }
+    bump_privacy_rev();
+    Ok(())
 }
 
 /// 写入 `lock_on_end`（模板里没有：默认锁屏。加上时带一段说明）
@@ -2583,6 +2760,7 @@ mod tests {
             quality: None,
             mouse: None,
             server: None,
+            privacy: false,
             swap_ctrl_command: false,
             host_key: None,
         }
@@ -3187,5 +3365,51 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn privacy_settings_roundtrip() {
+        assert_eq!(parse("").unwrap().privacy_style, PrivacyStyle::Wallpaper);
+        assert!(!parse("").unwrap().auto_privacy);
+        assert_eq!(
+            parse("privacy_style = \"black\"\nauto_privacy = true")
+                .unwrap()
+                .privacy_style,
+            PrivacyStyle::Black
+        );
+        assert!(
+            parse("privacy_style = \"black\"\nauto_privacy = true")
+                .unwrap()
+                .auto_privacy
+        );
+
+        let mut doc: DocumentMut = template().parse().unwrap();
+        put_privacy_style(&mut doc, PrivacyStyle::Black);
+        put_auto_privacy(&mut doc, true);
+        let text = doc.to_string();
+        let regen = regenerate(Some(&text)).unwrap().to_string();
+        let parsed = parse(&regen).unwrap();
+        assert_eq!(parsed.privacy_style, PrivacyStyle::Black);
+        assert!(parsed.auto_privacy);
+
+        // 自定义壁纸写入与重置（仅操作 TEST_PATH 旁边的图片文件，不干扰其它并发测试的 config 缓存）
+        let root = std::env::temp_dir().join(format!(
+            "airhand-privacy-test-{:016x}",
+            rand::random::<u64>()
+        ));
+        let dir = root.join("airhand");
+        let file = dir.join(FILE_NAME);
+        TEST_PATH.with(|p| *p.borrow_mut() = Some(file));
+        assert!(!has_custom_privacy_image());
+        assert!(privacy_image_bytes().starts_with(PNG_MAGIC));
+
+        save_privacy_image(Some(BUILTIN_PRIVACY_PNG)).unwrap();
+        assert!(has_custom_privacy_image());
+        assert_eq!(privacy_image_bytes(), BUILTIN_PRIVACY_PNG);
+        save_privacy_image(None).unwrap();
+        assert!(!has_custom_privacy_image());
+
+        TEST_PATH.with(|p| *p.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -83,6 +83,8 @@ const host: LocalHost = {
   state: () => invoke<HostState>("host_state"),
   onChanged: (cb) => unlistenLater(listen<HostState>("host-changed", (e) => cb(e.payload))),
   run: (action) => invoke<void>("app_action", { action }),
+  privacyPreview: () => invoke<string>("privacy_image_preview"),
+  setPrivacyImage: (pngB64) => invoke<void>("set_privacy_image", { pngB64 }),
 };
 
 class DesktopConsole extends ConsoleLink implements Backend {

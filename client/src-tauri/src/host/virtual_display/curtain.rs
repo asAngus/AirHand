@@ -113,6 +113,7 @@ const fn mask(kinds: &[u32]) -> u64 {
 
 unsafe extern "C" {
     fn ah_cover(displays: *const u32, count: usize) -> u64;
+    fn ah_cover_image(bytes: *const u8, len: usize);
     fn ah_cover_done() -> u64;
     fn ah_cover_generation() -> u64;
     fn ah_cover_windows(windows: *mut u32, capacity: usize) -> usize;
@@ -243,22 +244,45 @@ fn block_input(stop: &AtomicBool, started: mpsc::Sender<Result<()>>) {
     info!("privacy mode: the local keyboard and mouse work again");
 }
 
-/// 调黑、盖黑窗口的线程：每 [`TICK`] 看一次，直到 `stop`；之后恢复 gamma 表、撤掉黑窗口
+/// 盖屏保 / 调黑、盖窗口的线程：每 [`TICK`] 看一次，直到 `stop`；之后恢复 gamma 表、撤掉遮罩窗口
 fn blank_screens(stop: &AtomicBool, ready: &AtomicBool) {
-    // 上次盖上的显示器和它们的位置大小：变了就马上重新调黑、重新盖
+    // 上次盖上的显示器和它们的位置大小：变了就马上重新处理
     let mut layout: Vec<(CGDirectDisplayID, CGRect)> = Vec::new();
     let mut first: Option<u64> = None;
     let mut covered_at: Option<Instant> = None;
     let mut gamma = Gamma::default();
+    let mut last_rev = 0u64;
+    let mut last_style: Option<crate::config::PrivacyStyle> = None;
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
+        let rev = crate::config::privacy_rev();
+        let style = crate::config::privacy_style();
+        if last_style != Some(style) || last_rev != rev {
+            match style {
+                crate::config::PrivacyStyle::Wallpaper => {
+                    let png = crate::config::privacy_image_bytes();
+                    unsafe { ah_cover_image(png.as_ptr(), png.len()) };
+                    if last_style == Some(crate::config::PrivacyStyle::Black) {
+                        CGDisplayRestoreColorSyncSettings();
+                        gamma = Gamma::default();
+                    }
+                }
+                crate::config::PrivacyStyle::Black => {
+                    unsafe { ah_cover_image(std::ptr::null(), 0) };
+                }
+            }
+            last_style = Some(style);
+            last_rev = rev;
+        }
         let ids = targets(&macos::online_display_ids(), super::mac::current());
         let now_layout: Vec<_> = ids.iter().map(|&id| (id, CGDisplayBounds(id))).collect();
         let changed = now_layout != layout;
-        gamma.blacken(&ids, changed, now);
+        if style == crate::config::PrivacyStyle::Black {
+            gamma.blacken(&ids, changed, now);
+        }
         if changed || covered_at.is_none_or(|t| now.duration_since(t) >= COVER_REFRESH) {
             if changed {
-                info!(displays = ?ids, "privacy mode: blanking and covering the local displays");
+                info!(displays = ?ids, ?style, "privacy mode: covering the local displays");
             }
             let ticket = cover(&ids);
             first.get_or_insert(ticket);
@@ -273,6 +297,7 @@ fn blank_screens(stop: &AtomicBool, ready: &AtomicBool) {
     }
     CGDisplayRestoreColorSyncSettings();
     cover(&[]);
+    unsafe { ah_cover_image(std::ptr::null(), 0) };
     info!("privacy mode: the local displays are back");
 }
 

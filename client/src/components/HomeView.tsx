@@ -35,6 +35,8 @@ import {
   IconPencil,
   IconRefresh,
   IconSearch,
+  IconShield,
+  IconShieldOff,
   IconTerminal,
   IconWarn,
 } from "./Icons";
@@ -386,7 +388,7 @@ function ConnectCard() {
   const devices = useStore((s) => s.devices);
   const inputs = useRef<(HTMLInputElement | null)[]>([]);
 
-  const { digits, preset, pairing, busy, error } = draft;
+  const { digits, preset, pairing, privacy, busy, error } = draft;
 
   // 打开主页时（Ctrl+T、标签栏的 + 也是）光标放在第一个空格里；连接失败后放在最后一格，方便改
   useEffect(() => {
@@ -446,6 +448,7 @@ function ConnectCard() {
     void openSession(code, presetSettings(preset, codec), {
       pairing: pairingReady ? pairing : null,
       server: selectedServer,
+      privacy,
     });
   };
 
@@ -624,6 +627,20 @@ function ConnectCard() {
         </div>
       </div>
 
+      <div className="connect-options">
+        <button
+          type="button"
+          className={`privacy-opt-btn ${privacy ? "active" : ""}`}
+          aria-pressed={privacy}
+          disabled={busy}
+          title={t("connect.privacyTip")}
+          onClick={() => store.patchDraft({ privacy: !privacy })}
+        >
+          {privacy ? <IconShield size={15} /> : <IconShieldOff size={15} />}
+          <span>{t("connect.privacy")}</span>
+        </button>
+      </div>
+
       {error && (
         <div className="alert bad" role="alert">
           <IconWarn size={16} />
@@ -707,10 +724,11 @@ function MyDevices() {
       .find((s) => s.code === d.code && (!d.server || !s.server || s.server === d.server));
   const shown = devices.filter((d) => matchDevice(d, query));
   const globalDisabled = busy || !online;
-  /** 用上次的画质连（没记下画质的用主页上选的） */
+  /** 用上次的画质和隐私屏偏好连（没记下画质的用主页上选的） */
   const openDevice = (d: SavedDevice) =>
     void openSession(d.code, d.quality ?? presetSettings(preset, bestCodec(decoders)), {
       server: d.server ?? null,
+      privacy: d.privacy ?? false,
     });
 
   return (
@@ -855,6 +873,11 @@ function DeviceItem({
           {session && <span className={`dot ${session.state}`} />}
           <span className="device-code">{fmtCode(d.code)}</span>
           {serverLabel && <span className="badge subtle">{serverLabel}</span>}
+          {d.privacy && (
+            <span className="badge subtle privacy-badge" title={t("privacy.toggle")}>
+              <IconShield size={11} />
+            </span>
+          )}
           {status && <span className="ellipsis">· {status}</span>}
           {!session && d.quality && <span className="ellipsis">· {p ? presetName(p) : t("connect.customQuality")}</span>}
         </span>

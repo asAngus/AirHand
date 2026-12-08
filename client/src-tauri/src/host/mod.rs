@@ -128,6 +128,7 @@ pub(crate) fn set_lock_on_end(hub: &StatusHub, on: bool) {
 
 /// 菜单栏图标的菜单里切换"不自动睡眠"（macOS，见 [`power`]）：写进 config.toml，马上生效，菜单里跟着变。
 /// 写不进去就不改（理由同 [`set_lock_on_end`]）。要写文件：不在主线程、异步任务里调用
+/// 切换"不自动睡眠"后写进配置并同步状态
 pub(crate) fn set_prevent_sleep(hub: &StatusHub, on: bool) {
     match config::save_prevent_sleep(on) {
         Ok(()) => {
@@ -138,6 +139,49 @@ pub(crate) fn set_prevent_sleep(hub: &StatusHub, on: bool) {
     }
     let on = power::prevent_sleep();
     hub.send_modify(|s| s.host.prevent_sleep = Some(on));
+}
+
+pub(crate) fn refresh_privacy_status(hub: &StatusHub) {
+    let style = config::privacy_style();
+    let custom = config::has_custom_privacy_image();
+    let auto_privacy = config::auto_privacy();
+    let rev = config::privacy_rev();
+    hub.send_if_modified(|s| {
+        let changed = s.host.privacy_style != style
+            || s.host.privacy_custom_image != custom
+            || s.host.auto_privacy != auto_privacy
+            || s.host.privacy_rev != rev;
+        s.host.privacy_style = style;
+        s.host.privacy_custom_image = custom;
+        s.host.auto_privacy = auto_privacy;
+        s.host.privacy_rev = rev;
+        changed
+    });
+}
+
+/// 切换隐私屏显示内容（屏保图片或纯黑黑屏）
+pub(crate) fn set_privacy_style(hub: &StatusHub, style: config::PrivacyStyle) {
+    if let Err(e) = config::save_privacy_style(style) {
+        warn!("can't change privacy style: {e:#}");
+    }
+    virtual_display::poke_privacy();
+    refresh_privacy_status(hub);
+}
+
+/// 切换被远程控制时自动开启隐私屏
+pub(crate) fn set_auto_privacy(hub: &StatusHub, on: bool) {
+    if let Err(e) = config::save_auto_privacy(on) {
+        warn!("can't change auto privacy: {e:#}");
+    }
+    refresh_privacy_status(hub);
+}
+
+/// 保存或清除自定义隐私屏图片
+pub(crate) fn set_privacy_image(hub: &StatusHub, png: Option<&[u8]>) -> anyhow::Result<()> {
+    config::save_privacy_image(png)?;
+    virtual_display::poke_privacy();
+    refresh_privacy_status(hub);
+    Ok(())
 }
 
 /// 采集失败是不是因为缺少系统权限（这种情况由会话用 `Notice::MissingPermissions` 单独说明）。
@@ -207,6 +251,7 @@ impl HostService {
             s.host.remote_terminal = remote_terminal;
             changed
         });
+        refresh_privacy_status(&hub);
         let gate = DesktopGate::load(hub.clone());
         let (cmd, rx) = mpsc::unbounded_channel();
         let (targeted_new_code, targeted_rx) = mpsc::unbounded_channel();

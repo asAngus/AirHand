@@ -577,7 +577,7 @@ impl Platform for Desktop {
         // macOS 的防窥采集的还是本机的显示器（调黑了，见 virtual_display），睡着的采集不了，照样叫
         self._awake = Some(power::keep_awake());
         self.privacy_at_start = start.privacy;
-        let dark = start.privacy && cfg!(windows);
+        let dark = (start.privacy || crate::config::auto_privacy()) && virtual_display::uses_isolation();
         if !dark {
             power::wake_display();
         }
@@ -670,7 +670,7 @@ impl Platform for Desktop {
         self.presence.confirmed(self.session_id);
         // 这个控制端的手柄（断线重连的：还插着的那几个）从现在起归这个会话
         self.gamepads.confirmed();
-        if self.privacy_at_start {
+        if self.privacy_at_start || crate::config::auto_privacy() {
             self.screens.set_privacy(true);
         }
         #[cfg(target_os = "macos")]

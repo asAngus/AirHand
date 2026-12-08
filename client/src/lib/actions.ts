@@ -18,6 +18,7 @@ let pending: Session | null = null;
 export interface OpenOptions {
   pairing?: string | null;
   server?: string | null;
+  privacy?: boolean;
 }
 
 function findSavedDevice(devicesList: SavedDevice[], code: string, server?: string | null): SavedDevice | undefined {
@@ -54,8 +55,9 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   }
   if (st.draft.busy) return;
   if (st.view !== "home") store.setView("home");
-  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: false, server });
-  const s = new RemoteSession(code, settings, saved, opts.pairing, server);
+  const initialPrivacy = opts.privacy ?? saved?.privacy ?? false;
+  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: false, server, privacy: initialPrivacy });
+  const s = new RemoteSession(code, settings, saved, opts.pairing, server, initialPrivacy);
   pending = s;
   try {
     await s.open();
@@ -70,6 +72,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     s.onConnected = rememberSession;
     s.onSettingsChange = rememberQuality;
     s.onInputSettingsChange = rememberInputSettings;
+    s.onPrivacyChange = rememberPrivacy;
   } catch (e) {
     s.dispose();
     if (pending === s) store.patchDraft({ busy: false, error: toProblem(e) });
@@ -208,6 +211,7 @@ export function rememberSession(s: RemoteSession) {
     mouse: s.mouseMode,
     server: s.server,
     swapCtrlCommand: s.swapCtrlCommand,
+    privacy: s.privacyWanted,
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
@@ -235,6 +239,13 @@ function rememberQuality(s: RemoteSession) {
 function rememberInputSettings(s: RemoteSession) {
   setDevices(
     devices.patchDevice(store.get().devices, s.code, { mouse: s.mouseMode, swapCtrlCommand: s.swapCtrlCommand }, s.server),
+  );
+}
+
+/** 隐私屏默认开关按设备记住（仅更新用户主动切换且已记住的设备） */
+function rememberPrivacy(s: RemoteSession) {
+  setDevices(
+    devices.patchDevice(store.get().devices, s.code, { privacy: s.privacyWanted }, s.server),
   );
 }
 

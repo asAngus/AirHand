@@ -134,6 +134,18 @@ pub enum ToAgent {
     ForgetTrust {
         server: String,
     },
+    /// 切换隐私屏显示模式（屏保壁纸或纯黑黑屏）
+    SetPrivacyStyle {
+        style: crate::config::PrivacyStyle,
+    },
+    /// 切换被远程控制时自动开启隐私屏
+    SetAutoPrivacy {
+        on: bool,
+    },
+    /// 保存自定义隐私屏 PNG 图片（None 为恢复默认）
+    SavePrivacyImage {
+        png_b64: Option<String>,
+    },
 }
 
 async fn send_line<W: AsyncWrite + Unpin>(w: &mut W, msg: &impl Serialize) -> Result<()> {
@@ -401,6 +413,35 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => warn!("can't forget server trust: {e:#}"),
                 Err(e) => warn!("can't forget server trust: {e}"),
+            }
+        }
+        ToAgent::SetPrivacyStyle { style } => {
+            let hub = hub.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::host::set_privacy_style(&hub, style))
+                .await;
+        }
+        ToAgent::SetAutoPrivacy { on } => {
+            let hub = hub.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || crate::host::set_auto_privacy(&hub, on)).await;
+        }
+        ToAgent::SavePrivacyImage { png_b64 } => {
+            use base64::Engine;
+            use base64::engine::general_purpose::STANDARD;
+            let bytes = png_b64.and_then(|s| match STANDARD.decode(s.trim()) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    warn!("invalid base64 privacy image from tray: {e}");
+                    None
+                }
+            });
+            let hub = hub.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                crate::host::set_privacy_image(&hub, bytes.as_deref())
+            })
+            .await;
+            if let Ok(Err(e)) = r {
+                warn!("can't save privacy image: {e:#}");
             }
         }
         ToAgent::SetAutostart { on } => {

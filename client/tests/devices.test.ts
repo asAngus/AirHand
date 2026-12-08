@@ -127,3 +127,14 @@ test("多服务端下相同控制码不互相覆盖，可按服务端重命名�
   assert.equal(list.length, 1);
   assert.equal(list[0].server, "192.168.20.90:4433");
 });
+
+test("隐私屏偏好按设备记住并在重连时保留", () => {
+  let list = remember([], seen("482913"), 1);
+  assert.equal(list[0].privacy, false);
+  list = remember(list, { ...seen("482913"), privacy: true }, 2);
+  assert.equal(list[0].privacy, true);
+  list = remember(list, seen("482913"), 3);
+  assert.equal(list[0].privacy, true);
+  list = patchDevice(list, "482913", { privacy: false });
+  assert.equal(list[0].privacy, false);
+});

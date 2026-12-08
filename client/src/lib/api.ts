@@ -16,6 +16,7 @@ import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
+import type { ThemePref } from "./theme";
 
 export type Codec = "h264" | "h265" | "av1";
 
@@ -99,6 +100,8 @@ export type Problem =
   | { kind: "pairingUnavailable" }
   /** 与对方的会话版本不兼容：peer 比 ours 大要更新本机，否则对方更新 */
   | { kind: "peerIncompatible"; peer: number; ours: number }
+  /** 要开远程终端，对方不提供（手机，或者对方关掉了"允许远程终端"）：不自动重连 */
+  | { kind: "terminalUnavailable" }
   // 会话
   | { kind: "hostEnded" }
   | { kind: "hostUnresponsive" }
@@ -156,6 +159,80 @@ export interface ServerConfig {
   /** 编译进程序的地址和指纹（恢复默认用） */
   defaultServer: string;
   defaultFingerprint: string;
+}
+
+/** 正在控制本机的一个控制端（Rust 的 status::ControllerView） */
+export interface HostController {
+  id: number;
+  /** 对方自己报的设备名，空的是不知道 */
+  name: string;
+  /** 服务器看到的 IP */
+  ip: string;
+  /** 安全码（端到端握手之后才有）：对方显示的是同一个 */
+  safety: string | null;
+  /** 开的是远程终端（不看画面） */
+  terminal: boolean;
+}
+
+/**
+ * 主窗口里"本机"显示的（桌面版，与 Rust 的 status::HostView 对应）：本机的控制码、配对码、谁在控制本机，
+ * 还有设置里本机的选项。某一项是 null 表示这里没有这一项（那个系统没有、还不知道），不显示
+ */
+export interface HostState {
+  /** 本机有被控端（调试构建只当控制端时没有） */
+  available: boolean;
+  /** Windows 安装版：系统服务里的被控端没在运行 / 正在启动 / 在屏幕前的另一个用户那里运行（这时下面的状态没有意义） */
+  runtime: "running" | "stopped" | "starting" | "elsewhere";
+  server: ServerState;
+  /** 控制码（6 位数字，连上服务器时才有） */
+  code: string | null;
+  pairing: string | null;
+  /** 有人多次输错配对码，配对暂停了：换一个配对码才恢复 */
+  pairingLocked: boolean;
+  /** 配对过的控制端有几个 */
+  paired: number;
+  controllers: HostController[];
+  /** 开机 / 登录时自动启动。note（macOS）：notInstalled = 先拖进"应用程序"文件夹，needsApproval = 要在系统设置里允许 */
+  autostart: { on: boolean; enabled: boolean; note: "notInstalled" | "needsApproval" | null } | null;
+  lockOnEnd: boolean | null;
+  remoteTerminal: boolean | null;
+  /** macOS：不自动睡眠 */
+  preventSleep: boolean | null;
+  /** macOS：远程控制时暂停隔空投送。problem：打开着却没做成（组件不见了 / 要更新 / 没能暂停） */
+  pauseAwdl: { on: boolean; busy: boolean; paused: boolean; problem: "missing" | "outdated" | "failed" | null } | null;
+  /** macOS：还没授予的权限（都授予了时为 null） */
+  permissions: { screen: boolean; input: boolean } | null;
+  /** Windows：被标记成了 Windows To Go，用不了硬件编码 */
+  windowsToGo: boolean;
+  /** Windows：仅为当前用户安装（不能控制锁屏和 UAC） */
+  userInstall: boolean;
+  /** macOS：可以在设置里卸载 */
+  canUninstall: boolean;
+}
+
+/** 主窗口里对本机和 Airhand 本身的操作（与 Rust 的 Action 对应，以 cmd 区分） */
+export type HostAction =
+  | { cmd: "kickAll" }
+  | { cmd: "newCode" }
+  | { cmd: "newPairing" }
+  | { cmd: "forgetPaired" }
+  | { cmd: "setLockOnEnd"; on: boolean }
+  | { cmd: "setRemoteTerminal"; on: boolean }
+  | { cmd: "setPreventSleep"; on: boolean }
+  | { cmd: "setAutostart"; on: boolean }
+  | { cmd: "startService" }
+  | { cmd: "setPauseAwdl"; on: boolean }
+  | { cmd: "repairAwdl" }
+  | { cmd: "openPermission"; pane: "screen" | "input" }
+  | { cmd: "uninstall" }
+  | { cmd: "quit" };
+
+/** 桌面版：本机的被控端（见 src-tauri/src/status.rs 的 HostView） */
+export interface LocalHost {
+  state(): Promise<HostState>;
+  /** 变了（包括在托盘菜单里操作的）。返回取消订阅的函数 */
+  onChanged(cb: (s: HostState) => void): () => void;
+  run(action: HostAction): Promise<void>;
 }
 
 /** 桌面版：在控制台里改中转服务器的设置（网页版的服务器由部署时的环境变量决定，不能在页面里改） */
@@ -278,7 +355,21 @@ export interface ConnectOptions {
   view?: StreamView[];
   /** 开始时要不要防窥模式：重连时带上现在的开关，对方的屏幕不会在重连的间隙里露出来；不带是不要 */
   privacy?: boolean;
+  /** 终端会话（见 terminal.ts）：对方不传画面和声音，只开终端；不带是桌面会话 */
+  terminal?: boolean;
 }
+
+/** 终端的大小（字符数，airhand_proto::terminal::TermSize） */
+export interface TermSize {
+  cols: number;
+  rows: number;
+}
+
+/**
+ * 终端开不了的原因（airhand_proto::terminal::TermError）：unavailable = 对方开不了终端，noUser = 对方电脑没有人登录，
+ * tooMany = 开的终端太多了，expired = 要接回的终端已经不在了，spawnFailed = 启动 shell 失败
+ */
+export type TermError = "unavailable" | "noUser" | "tooMany" | "expired" | "spawnFailed";
 
 /**
  * 剪贴板里的文件的一项（airhand_proto::files::FileEntry）：公告里 path 只有一段（名称），列表里是相对被列的目录的几段。
@@ -311,9 +402,20 @@ export type Platform = "windows" | "mac" | "linux" | "android" | "ios";
 
 /**
  * 被控端能不能接本机的麦克风（airhand_proto::session::MicState）：unsupported = 那个平台还不支持；
- * noDevice = 打开转发时可安装驱动，steamMissing = 需要先安装 Steam，preparing = 正在准备设备，setupFailed = 驱动未就绪。
+ * noDriver = Windows 缺驱动 usbip-win2，preparing = 正在准备设备。
+ * 用 Steam Streaming Microphone 的旧版本 Windows 被控端还会发：noDevice = 打开转发时可安装驱动，
+ * steamMissing = 需要先安装 Steam，setupFailed = 驱动未就绪。
  */
-export type MicState = "unsupported" | "noDevice" | "ready" | "busy" | "failed" | "steamMissing" | "preparing" | "setupFailed";
+export type MicState =
+  | "unsupported"
+  | "noDevice"
+  | "ready"
+  | "busy"
+  | "failed"
+  | "steamMissing"
+  | "preparing"
+  | "setupFailed"
+  | "noDriver";
 
 /**
  * 被控端的防窥模式（airhand_proto::session::PrivacyState）：unavailable = 对方没装虚拟显示器驱动（或不是为所有用户安装的），
@@ -397,6 +499,17 @@ export type SessionEvent =
   | { type: "clipboardImage"; clip: number; size: number }
   /** 剪贴板里的文件传不了（被控端那边的、这边的）：哪个文件、为什么 */
   | { type: "fileError"; name: string; error: FileError }
+  /**
+   * 终端开好了 / 接回来了（resumed）：token 是断线重连之后接回它用的，offset 是接下来的输出从第几个字节开始
+   * （接回来的比要的晚：中间丢了一段）
+   */
+  | { type: "terminalOpened"; term: number; token: string; offset: number; resumed: boolean }
+  /** 终端的输出（解好的文字）。bytes：这些文字是几个字节，显示了就加到收到的位置上（确认、接回终端用） */
+  | { type: "terminalOutput"; term: number; data: string; bytes: number }
+  /** 终端里的程序退出了（输出都已经来了） */
+  | { type: "terminalExited"; term: number; code: number | null }
+  /** 终端开不了、接不回来 */
+  | { type: "terminalFailed"; term: number; error: TermError; detail: string | null }
   | { type: "closed"; reason: Problem; retry: boolean };
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -459,7 +572,16 @@ export type Command =
   | { cmd: "clipboardCleared"; sid: number }
   /** 收到了第 seq 帧画面（累积确认；控制台的 Worker 收到画面时自己发，走二进制，见 ack.ts） */
   | { cmd: "ack"; sid: number; seq: number; stream?: number }
-  | { cmd: "disconnect"; sid: number };
+  | { cmd: "disconnect"; sid: number }
+  /** 开一个终端（终端会话里，term 由这边分配：不叫 id，控制台的命令里 id 是请求的编号）；带着 resume 是接回断线前的那个（token 和收到了哪里） */
+  | { cmd: "terminalOpen"; sid: number; term: number; size: TermSize; resume?: { token: string; offset: number } }
+  /** 终端的输入（键盘、粘贴） */
+  | { cmd: "terminalInput"; sid: number; term: number; data: string }
+  | { cmd: "terminalResize"; sid: number; term: number; size: TermSize }
+  /** 显示了到 offset 为止的输出（累积） */
+  | { cmd: "terminalAck"; sid: number; term: number; offset: number }
+  /** 关掉终端（结束里面的程序） */
+  | { cmd: "terminalClose"; sid: number; term: number };
 
 /** 桌面版的弹出窗口（Tauri 窗口，按 label 找到它，见 src-tauri/src/popout.rs） */
 export interface PopoutFrames {
@@ -482,12 +604,12 @@ export interface Backend {
   view(canvas: HTMLCanvasElement, out: ViewOutput): MediaView;
   /**
    * 连接。`opts`：重连凭证、记下的对方公钥、配对码、开始时的画质和声音（见 ConnectOptions）；
-   * `view`：画面和声音交给它；`onEvent`：会话事件；`clipboard`：开始时是否同步剪贴板
+   * `view`：画面和声音交给它（终端会话没有）；`onEvent`：会话事件；`clipboard`：开始时是否同步剪贴板
    */
   connect(
     code: string,
     opts: ConnectOptions,
-    view: MediaView,
+    view: MediaView | null,
     onEvent: (ev: SessionEvent) => void,
     clipboard: boolean,
   ): Promise<SessionInfo>;
@@ -503,6 +625,8 @@ export interface Backend {
   writeClipboardImage?(png: Uint8Array): Promise<boolean>;
   /** 切换界面语言（桌面版同时作用于托盘菜单） */
   setLanguage(lang: Lang): Promise<void>;
+  /** 记下选的外观（桌面版：config.toml，窗口本身也跟着换；网页版：localStorage）。界面由 theme.ts 切换 */
+  setTheme(theme: ThemePref): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
   onLangChanged(cb: (lang: Lang) => void): () => void;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */
@@ -556,6 +680,8 @@ export interface Backend {
   readonly updates?: Updates;
   /** 改中转服务器的设置（只有桌面版） */
   readonly serverSettings?: ServerSettings;
+  /** 本机的被控端（只有桌面版；网页版的控制端不能被控制） */
+  readonly host?: LocalHost;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */

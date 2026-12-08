@@ -1,44 +1,68 @@
-// 全局状态：标签（会话 / 新建连接 / 多屏总览）、我的设备、服务器状态等。
+// 全局状态：标签（主页 / 多屏总览 / 会话）、设置页、我的设备、本机（被控端）、服务器状态等。
 // "我的设备"保存在 config.toml 里（见 actions.ts 的 saveDevices）；画面增强、本地光标、滚屏方式是这台电脑自己显示的偏好，
 // 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
-import type { AppInfo, Codec, Problem, QualitySettings, SavedDevice, ServerState, UpdateStatus } from "./api";
+import type { AppInfo, Codec, HostState, Problem, QualitySettings, SavedDevice, ServerState, UpdateStatus } from "./api";
 import { fmtCode } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
 import { DEFAULT_PRESET, type PresetId } from "./presets";
 import type { RemoteSession } from "./session";
+import type { TerminalSession } from "./terminal";
 
-/** "new" = 新建连接标签，"grid" = 多屏总览，其余为会话 id */
-export type View = "new" | "grid" | string;
+/** 一个标签里的连接：桌面（画面）或者终端（见 terminal.ts） */
+export type Session = RemoteSession | TerminalSession;
 
-/** 新建连接标签里正在输入的内容（切到别的标签再回来时还在） */
+/** 桌面会话（多屏总览、弹出窗口、画面的设置只管它们） */
+export const isDesktop = (s: Session): s is RemoteSession => s.kind === "desktop";
+
+/** "home" = 主页（本机 + 连接 + 我的设备），"grid" = 多屏总览，"settings" = 设置，其余为会话 id */
+export type View = "home" | "grid" | "settings" | string;
+
+/** 设置页的各部分 */
+export type SettingsSection = "general" | "host" | "server" | "updates" | "about";
+
+/** 主页上"连接"里正在输入的内容（切到别的标签再回来时还在） */
 export interface Draft {
   digits: string[];
   preset: PresetId;
   /** 配对码（对方要求配对时才显示这一栏，见 ConnectView） */
   pairing: string;
+  /** 最近一次连的是终端（要配对码时按回车接着开终端） */
+  terminal: boolean;
   busy: boolean;
   /** 保存类型而不是文字：切换语言后错误提示也跟着变 */
   error: Problem | null;
 }
 
-/** 本次关闭的会话（Ctrl+Shift+T 重新打开最近关闭的一个） */
+/** 本次关闭的会话（Ctrl+Shift+T 重新打开最近关闭的一个）。终端没有画质（settings 为 null） */
 export interface Recent {
   code: string;
   name: string;
-  settings: QualitySettings;
+  settings: QualitySettings | null;
 }
 
-/** 等用户确认的操作：关闭控制台会断开所有会话 */
-export type Confirm = null | { kind: "close"; sessions: number };
+/**
+ * 等用户确认的操作：关闭窗口会断开所有会话；更换控制码、忘掉配对过的设备、退出 Airhand 都收不回来
+ */
+export type Confirm =
+  | null
+  | { kind: "close"; sessions: number }
+  | { kind: "newCode" }
+  | { kind: "forgetPaired"; n: number }
+  | { kind: "quit" };
 
 interface State {
-  /** 顺序就是标签的顺序 */
-  sessions: RemoteSession[];
+  /** 顺序就是标签的顺序（桌面和终端都在里面） */
+  sessions: Session[];
   view: View;
-  /** 新建连接标签（总在会话标签后面）；没有会话时一定有 */
-  draft: Draft | null;
+  /** 从哪里打开的设置（关掉设置时回去） */
+  settingsFrom: View;
+  settingsSection: SettingsSection;
+  /** 主页上的连接 */
+  draft: Draft;
+  /** 每次要求把键盘放到主页的控制码输入框时加一（Ctrl+T、点 +） */
+  homeFocus: number;
   recent: Recent[];
   /** 我的设备：连接过的电脑，最近连过的在前面 */
   devices: SavedDevice[];
@@ -57,6 +81,8 @@ interface State {
    */
   switchingServer: boolean;
   app: AppInfo | null;
+  /** 本机的被控端（桌面版）；网页版、还没读到时为 null */
+  host: HostState | null;
   /** 自动更新（桌面版）；网页版、还没读到时为 null */
   update: UpdateStatus | null;
   decoders: Codec[];
@@ -119,14 +145,18 @@ export const emptyDraft = (): Draft => ({
   digits: Array(6).fill(""),
   preset: DEFAULT_PRESET,
   pairing: "",
+  terminal: false,
   busy: false,
   error: null,
 });
 
 let state: State = {
   sessions: [],
-  view: "new",
+  view: "home",
+  settingsFrom: "home",
+  settingsSection: "general",
   draft: emptyDraft(),
+  homeFocus: 0,
   recent: [],
   devices: [],
   devicesSaved: false,
@@ -135,6 +165,7 @@ let state: State = {
   serverProblem: null,
   switchingServer: false,
   app: null,
+  host: null,
   update: null,
   decoders: ["h264"],
   immersive: false,
@@ -163,8 +194,11 @@ function syncVisibility() {
   }
 }
 
-/** 多屏总览标签：两台以上才有意义；正在看的时候不消失 */
-export const showGrid = (st: State) => st.sessions.length >= 2 || (st.view === "grid" && st.sessions.length > 0);
+/** 多屏总览标签：两台以上（桌面会话，终端不在总览里）才有意义；正在看的时候不消失 */
+export const showGrid = (st: State) => {
+  const n = st.sessions.filter(isDesktop).length;
+  return n >= 2 || (st.view === "grid" && n > 0);
+};
 
 /**
  * 给用户看的服务器状态：连不上之后在重试的，连上之前都算离线（不在「离线」和「连接中」之间来回跳）；
@@ -174,10 +208,14 @@ export type ServerStatus = "connected" | "connecting" | "offline";
 export const serverStatus = (st: State): ServerStatus =>
   st.server.state === "connected" ? "connected" : st.serverProblem ? "offline" : "connecting";
 
-/** 标签栏从左到右的顺序 */
+/** 标签栏从左到右的顺序（设置不是标签） */
 export function tabOrder(st: State = state): View[] {
-  return [...(showGrid(st) ? ["grid"] : []), ...st.sessions.map((s) => s.id), ...(st.draft ? ["new"] : [])];
+  return ["home", ...(showGrid(st) ? ["grid"] : []), ...st.sessions.map((s) => s.id)];
 }
+
+/** 有几个控制端正在控制本机（标题栏、主页上提示） */
+export const controlledBy = (st: State) =>
+  st.host?.available && st.host.runtime === "running" ? st.host.controllers.length : 0;
 
 export const store = {
   get: () => state,
@@ -214,11 +252,13 @@ export const store = {
     for (const s of state.sessions) s.hostOnline(code);
   },
   setApp: (app: AppInfo) => set({ app }),
+  setHost: (host: HostState) => set({ host }),
   setUpdate: (update: UpdateStatus) => set({ update }),
   setDecoders: (decoders: Codec[]) => set({ decoders }),
   setView: (view: View) => {
-    if (view === "new" && !state.draft) return store.newTab();
-    set({ view, immersive: view === "new" || view === "grid" ? false : state.immersive });
+    if (view === "settings") return store.openSettings();
+    const isSession = state.sessions.some((s) => s.id === view);
+    set({ view: isSession || view === "grid" ? view : "home", immersive: isSession ? state.immersive : false });
   },
   setImmersive: (immersive: boolean) => set({ immersive }),
   /** 画面增强：记下来，所有会话马上按它重画 */
@@ -226,14 +266,14 @@ export const store = {
     if (enhance === state.enhance) return;
     saveLocal(ENHANCE_KEY, enhance);
     set({ enhance });
-    for (const s of state.sessions) s.refreshLayout();
+    for (const s of state.sessions.filter(isDesktop)) s.refreshLayout();
   },
   /** 画面里有光标时显不显示本机的光标：记下来，所有会话马上换指针 */
   setLocalCursor: (localCursor: boolean) => {
     if (localCursor === state.localCursor) return;
     saveLocal(LOCAL_CURSOR_KEY, localCursor ? "1" : "0");
     set({ localCursor });
-    for (const s of state.sessions) s.refreshCursor();
+    for (const s of state.sessions.filter(isDesktop)) s.refreshCursor();
   },
   /** 滚屏方式：记下来，下一次移动指针时生效 */
   setScrollStyle: (scrollStyle: ScrollStyle) => {
@@ -244,25 +284,34 @@ export const store = {
 
   // ── 标签 ──
 
-  /** 打开新建连接标签（已经有了就切过去） */
-  newTab: () => set({ draft: state.draft ?? emptyDraft(), view: "new", immersive: false }),
-  patchDraft: (patch: Partial<Draft>) => {
-    if (state.draft) set({ draft: { ...state.draft, ...patch } });
+  /** 回到主页，键盘放到控制码的输入框里（Ctrl+T、标签栏的 +） */
+  goHome: () => set({ view: "home", immersive: false, homeFocus: state.homeFocus + 1 }),
+  patchDraft: (patch: Partial<Draft>) => set({ draft: { ...state.draft, ...patch } }),
+  /** 打开设置（`section`：直接到那一部分）。再打开一次是关掉 */
+  openSettings: (section?: SettingsSection) => {
+    if (state.view === "settings" && !section) return store.closeSettings();
+    set({
+      view: "settings",
+      settingsFrom: state.view === "settings" ? state.settingsFrom : state.view,
+      settingsSection: section ?? state.settingsSection,
+      immersive: false,
+    });
   },
-  /** 关闭新建连接标签。没有会话时它是唯一的标签，不能关 */
-  closeDraft: () => {
-    if (!state.draft || state.sessions.length === 0) return;
-    // 它在最右边：关掉后显示左边那个
-    const view = state.view === "new" ? state.sessions[state.sessions.length - 1].id : state.view;
-    set({ draft: null, view });
+  setSettingsSection: (settingsSection: SettingsSection) => set({ settingsSection }),
+  /** 关掉设置：回到打开它之前的地方（那个会话已经关了的话回主页） */
+  closeSettings: () => {
+    if (state.view !== "settings") return;
+    const back = state.settingsFrom;
+    const ok = back === "grid" ? showGrid(state) : state.sessions.some((s) => s.id === back);
+    set({ view: ok ? back : "home" });
   },
-  /** 连上了：新建连接标签变成这个会话的标签 */
-  add: (s: RemoteSession) =>
+  /** 连上了：切到这个会话的标签，主页上的连接清空（画质的选择留着） */
+  add: (s: Session) =>
     set({
       sessions: [...state.sessions, s],
       view: s.id,
-      draft: null,
-      recent: state.recent.filter((r) => r.code !== s.code),
+      draft: { ...emptyDraft(), preset: state.draft.preset },
+      recent: state.recent.filter((r) => r.code !== s.code || (r.settings === null) !== (s.kind === "terminal")),
     }),
   /** 关闭会话标签（断开连接）。和浏览器一样，关掉当前标签后显示右边的，没有就显示左边的 */
   remove: (id: string) => {
@@ -271,18 +320,16 @@ export const store = {
     const s = state.sessions[idx];
     s.dispose();
     const sessions = state.sessions.filter((x) => x.id !== id);
+    const settings = isDesktop(s) ? s.settings : null;
     const recent = [
-      { code: s.code, name: s.hostName, settings: s.settings },
-      ...state.recent.filter((r) => r.code !== s.code),
+      { code: s.code, name: s.hostName, settings },
+      ...state.recent.filter((r) => r.code !== s.code || (r.settings === null) !== (settings === null)),
     ].slice(0, MAX_RECENT);
-    let { view, draft } = state;
-    if (sessions.length === 0) {
-      draft = draft ?? emptyDraft();
-      view = "new";
-    } else if (view === id) {
-      view = sessions[idx]?.id ?? (draft ? "new" : sessions[idx - 1].id);
+    let { view } = state;
+    if (view === id || (view === "grid" && !sessions.some(isDesktop))) {
+      view = sessions[idx]?.id ?? sessions[idx - 1]?.id ?? "home";
     }
-    set({ sessions, view, draft, recent, immersive: view === state.view ? state.immersive : false });
+    set({ sessions, view, recent, immersive: view === state.view ? state.immersive : false });
   },
   /** 拖动标签：把会话移到第 `to` 个（只在会话之间排序） */
   move: (id: string, to: number) => {
@@ -315,13 +362,13 @@ export function useStore<T>(select: (s: State) => T): T {
 }
 
 /** 会话显示的名字：在我的设备里起过名字就用它，否则用对方的设备名，都没有就是控制码 */
-export function useSessionTitle(s: RemoteSession): string {
+export function useSessionTitle(s: Session): string {
   const alias = useStore((st) => st.devices.find((d) => d.code === s.code)?.alias ?? null);
   return alias || s.hostName || fmtCode(s.code);
 }
 
 /** 订阅单个会话的变化 */
-export function useSession(s: RemoteSession | undefined): number {
+export function useSession(s: Session | undefined): number {
   const sub = useCallback(
     (fn: () => void) => {
       if (!s) return () => {};

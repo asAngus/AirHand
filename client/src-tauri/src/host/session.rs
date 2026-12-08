@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_link::host::{
-    Acks, Flows, Incoming, MicSink, Outbox, Platform, Request, Senders, Start, resolve_view, serve,
+    Acks, Either, Flows, Incoming, MicSink, Outbox, Platform, Request, Senders, Start,
+    resolve_view, serve,
 };
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
@@ -40,7 +41,7 @@ use super::ending;
 use super::gamepad::{self, Gamepads};
 use super::gate::DesktopGate;
 use super::input::InjectorThread;
-use super::mic::{self, MicInput, MicLease};
+use super::mic::{self, MicInput, MicLease, MicSession};
 use super::pipeline::{self, Pipeline};
 use super::power::{self, Awake};
 use super::virtual_display::{self, Lease, Privacy};
@@ -53,16 +54,18 @@ const VIDEO_QUEUE: usize = 2;
 
 /// 告诉控制端的平台（控制端据此选快捷键、提示的说法）
 #[cfg(windows)]
-const PLATFORM: airhand_proto::session::Platform = airhand_proto::session::Platform::Windows;
+pub(super) const PLATFORM: airhand_proto::session::Platform =
+    airhand_proto::session::Platform::Windows;
 #[cfg(target_os = "macos")]
-const PLATFORM: airhand_proto::session::Platform = airhand_proto::session::Platform::Mac;
+pub(super) const PLATFORM: airhand_proto::session::Platform = airhand_proto::session::Platform::Mac;
 #[cfg(not(any(windows, target_os = "macos")))]
-const PLATFORM: airhand_proto::session::Platform = airhand_proto::session::Platform::Linux;
+pub(super) const PLATFORM: airhand_proto::session::Platform =
+    airhand_proto::session::Platform::Linux;
 /// 检查系统权限是否有变化的间隔
 const PERMISSION_CHECK: Duration = Duration::from_secs(2);
 /// 检查显示器有没有变化（插拔、旋转、改分辨率 / 缩放 / 排列）的间隔
 const DISPLAY_CHECK: Duration = Duration::from_secs(2);
-/// 没有虚拟麦克风（或者打不开）时隔多久再找一次，例如对方刚装好 Steam
+/// 没有虚拟麦克风（或者打不开）时隔多久再找一次，例如对方刚装好 usbip-win2
 const MIC_CHECK: Duration = Duration::from_secs(5);
 /// macOS：会话开始时列不出显示器（睡着了）的话，叫醒它之后最多等这么久
 const WAKE_WAIT: Duration = Duration::from_secs(3);
@@ -180,24 +183,34 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
     let presence = ending::Slot::default();
     let slot = presence.clone();
     // 端到端握手：没配对过、又没有配对码的控制端，在这里就被拒绝了（见 gate）。
-    // 握手通过就开始采集（不等控制端的确认，省一个往返），确认了才在托盘里显示它（见 Platform::confirmed）
+    // 握手通过就开始采集（不等控制端的确认，省一个往返），确认了才在托盘里显示它（见 Platform::confirmed）。
+    // 终端会话（见 super::terminal）不采集、不编码：另一个平台部分
     let result = serve(
         inc,
         &*gate,
         VIDEO_QUEUE,
         audio::QUEUE,
         |admitted, senders| {
+            let identity = (gate.clone(), ip, admitted.clone());
+            if admitted.terminal {
+                return Either::Right(super::terminal::TerminalSession::new(
+                    session_id,
+                    senders.out,
+                    identity,
+                ));
+            }
             let mut desktop = Desktop::new(session_id, senders, slot, admitted.key);
-            desktop.identity = Some((gate.clone(), ip, admitted.clone()));
-            desktop
+            desktop.identity = Some(identity);
+            Either::Left(desktop)
         },
     )
     .await;
     // 控制端断开了、本机断开了它（`Ok`）：远程控制马上算结束；失联、连接出错：等它重连（见 ending）。
     // 任务在这之前被中止了的（与服务器的连接断了）也算出错
     presence.end(result.is_ok());
-    // 手柄也一样：正常结束的马上拔掉，断掉的等它重连（见 gamepad）
+    // 手柄也一样：正常结束的马上拔掉，断掉的等它重连（见 gamepad）；Windows 的虚拟麦克风也是（见 mic）
     gamepad::ended(session_id, result.is_ok());
+    mic::ended(session_id, result.is_ok());
     result
 }
 
@@ -281,6 +294,8 @@ struct Mic {
     owner: watch::Receiver<Option<u64>>,
     /// 没有设备、打不开时定时再看看
     tick: Interval,
+    /// 丢掉时（会话结束）这个会话不再占着虚拟麦克风：都不占着了就收起来（见 [`MicSession`]）
+    _session: MicSession,
 }
 
 impl Mic {
@@ -289,19 +304,9 @@ impl Mic {
         mic::supported() && self.lease.is_none()
     }
 
-    /// 现在用不了是因为设备（没有、打不开）：定时再找
+    /// 现在用不了是因为设备（缺驱动、打不开）：定时再找
     fn missing(&self) -> bool {
-        self.waiting()
-            && matches!(
-                self.sent,
-                Some((
-                    MicState::NoDevice
-                        | MicState::Failed
-                        | MicState::SteamMissing
-                        | MicState::SetupFailed,
-                    _
-                ))
-            )
+        self.waiting() && matches!(self.sent, Some((MicState::NoDriver | MicState::Failed, _)))
     }
 }
 
@@ -365,6 +370,7 @@ impl Desktop {
                 sent: None,
                 owner: mic::owner_changed(),
                 tick: ticker(MIC_CHECK),
+                _session: MicSession::new(session_id),
             },
             privacy_changes: screens.privacy_changes(),
             display_changes: screens.display_changes(),
@@ -426,8 +432,7 @@ impl Desktop {
 
     /// 控制端要开着麦克风：轮到这个会话了就打开，不然告诉它为什么开不了
     fn open_mic(&mut self) -> Result<()> {
-        let initial = self.mic.sent.clone().unwrap_or((MicState::Preparing, None));
-        let status = match mic::open(self.session_id, &self.mic.input, initial) {
+        let status = match mic::open(self.session_id, &self.mic.input) {
             Ok(lease) => {
                 let s = lease.status();
                 self.mic.lease = Some(lease);
@@ -736,6 +741,8 @@ impl Platform for Desktop {
                 self.presence.confirmed(self.session_id);
                 self.screens.set_privacy(on);
             }
+            // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
+            Request::Terminal(_) => {}
             Request::Mic(enabled) => {
                 self.mic.wanted = enabled;
                 if enabled && self.mic.lease.is_none() {

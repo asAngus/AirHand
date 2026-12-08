@@ -95,7 +95,7 @@
 //! 就像用着一个本地麦克风。能不能用由被控端的平台和设备决定：
 //!
 //! * 被控端在 [`HostMsg::Hello`] 之后发 [`HostMsg::Mic`]，说明它现在能不能接（[`MicState`]：平台不支持、
-//!   没有虚拟麦克风、需要安装 Steam、准备设备、能接、被别的控制端占着、出错了），之后有变化再发；
+//!   缺驱动、准备设备、能接、被别的控制端占着、出错了……），之后有变化再发；
 //! * 控制端在能接时发 [`ControllerMsg::Mic`] 打开，之后的声音和被控端的声音一样走声音数据报（方向相反，
 //!   同样带着之前几包的副本，见 [`crate::media`] 的"声音数据报"）；关掉时也发 [`ControllerMsg::Mic`]。
 //!   被控端只在打开着的时候接（同一时刻只给一个控制端，后来的是 [`MicState::Busy`]）；
@@ -162,6 +162,11 @@
 //!   哪一个都能关；打开它的控制端都断开了，过一会儿（给它重连的时间）自动关闭；
 //! * 重连时控制端在握手的介绍里说要不要开着（[`crate::handshake::ControllerIntro::privacy`]）：被控端一开始就
 //!   保持防窥，本机屏幕不会在重连的间隙露出来。
+//!
+//! # 远程终端
+//!
+//! 终端会话不传画面，只在被控端开终端：消息包在 [`HostMsg::Terminal`] / [`ControllerMsg::Terminal`] 里，
+//! 走控制通道，见 [`crate::terminal`]。
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -172,6 +177,7 @@ use serde::{Deserialize, Serialize};
 use crate::SessionLane;
 use crate::cbor::open_enum;
 use crate::files::FileMsg;
+use crate::terminal::{TermEvent, TermRequest};
 
 /// 被控端 → 控制端。变体的编号是线上的类型，不能改、不能复用。走哪条通道见模块说明
 #[derive(Encode, Decode, Debug, Clone)]
@@ -271,8 +277,11 @@ pub enum HostMsg {
         #[n(2)]
         small: u8,
     },
-    /// 被控端剪贴板图片变化（PNG，内容经文件通道按 `clip` 读取，见 [`crate::files`]）。走大块通道
+    /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(17)]
+    Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermEvent>),
+    /// 被控端剪贴板图片变化（PNG，内容经文件通道按 `clip` 读取，见 [`crate::files`]）。走大块通道
+    #[n(18)]
     ClipboardImage {
         #[n(0)]
         clip: u32,
@@ -344,7 +353,8 @@ open_enum! {
     pub enum MicState {
         /// 这台被控端的平台还不支持
         Unsupported = 0 => "unsupported",
-        /// 支持，但没有可用的虚拟麦克风。Windows 被控端可以在打开转发时从 Steam 安装驱动
+        /// 支持，但没有可用的虚拟麦克风。只有用 Steam Streaming Microphone 的旧版本 Windows 被控端发：
+        /// 它们可以在打开转发时从 Steam 安装驱动
         NoDevice = 1 => "noDevice",
         /// 能接：控制端打开麦克风之后，声音放进虚拟麦克风
         Ready = 2 => "ready",
@@ -352,12 +362,16 @@ open_enum! {
         Busy = 3 => "busy",
         /// 打不开（例如被别的程序独占了），被控端在重试
         Failed = 4 => "failed",
-        /// Windows 上既没有可用的设备，也没找到 Steam
+        /// Windows 上既没有可用的设备，也没找到 Steam（只有旧版本的 Windows 被控端发，见 [`MicState::NoDevice`]）
         SteamMissing = 5 => "steamMissing",
-        /// 正在打开设备、安装驱动或等 Windows 发布声音端点
+        /// 正在创建、打开虚拟麦克风，或者等系统发布它的录音设备
         Preparing = 6 => "preparing",
-        /// Steam 在，但驱动包不可用、安装失败或设备没有出现。detail 给出原因
+        /// Steam 在，但驱动包不可用、安装失败或设备没有出现（只有旧版本的 Windows 被控端发，
+        /// 见 [`MicState::NoDevice`]）。detail 给出原因
         SetupFailed = 7 => "setupFailed",
+        /// 缺驱动：Windows 被控端没有装 usbip-win2（虚拟麦克风是经它插上的 USB 麦克风，和手柄共用）。
+        /// 装好之后不用重启 Airhand，被控端定时再看。detail 给出原因
+        NoDriver = 8 => "noDriver",
     }
 }
 
@@ -397,7 +411,8 @@ impl HostMsg {
             | HostMsg::Mic { .. }
             | HostMsg::Privacy { .. }
             | HostMsg::Gamepad { .. }
-            | HostMsg::Rumble { .. } => SessionLane::Control,
+            | HostMsg::Rumble { .. }
+            | HostMsg::Terminal(_) => SessionLane::Control,
         }
     }
 }
@@ -772,8 +787,11 @@ pub enum ControllerMsg {
         #[n(0)]
         on: bool,
     },
-    /// 控制端剪贴板图片变化（PNG，内容经文件通道按 `clip` 读取，见 [`crate::files`]）。走大块通道
+    /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(14)]
+    Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermRequest>),
+    /// 控制端剪贴板图片变化（PNG，内容经文件通道按 `clip` 读取，见 [`crate::files`]）。走大块通道
+    #[n(15)]
     ClipboardImage {
         #[n(0)]
         clip: u32,
@@ -796,7 +814,8 @@ impl ControllerMsg {
             | Self::Audio { .. }
             | Self::Direct(_)
             | Self::Mic { .. }
-            | Self::Privacy { .. } => SessionLane::Control,
+            | Self::Privacy { .. }
+            | Self::Terminal(_) => SessionLane::Control,
         }
     }
 }

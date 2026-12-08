@@ -7,6 +7,7 @@ import type { AppInfo, Backend, Command, ConnectOptions, Problem, SessionEvent, 
 import { ConsoleLink, type MediaView } from "../console";
 import { blobToPngBytes, readAllBytes } from "../files";
 import { getLang } from "../i18n";
+import { THEME_KEY, type ThemePref } from "../theme";
 
 /** 一个会话的剪贴板同步 */
 interface Clip {
@@ -81,7 +82,7 @@ class WebConsole extends ConsoleLink implements Backend {
   override async connect(
     code: string,
     opts: ConnectOptions,
-    view: MediaView,
+    view: MediaView | null,
     onEvent: (ev: SessionEvent) => void,
     clipboard: boolean,
   ): Promise<SessionInfo> {
@@ -318,6 +319,15 @@ class WebConsole extends ConsoleLink implements Backend {
 
   // 网页版没有托盘和窗口
   async setLanguage() {}
+  /** 外观记在浏览器里（跟随系统时不记） */
+  async setTheme(theme: ThemePref) {
+    try {
+      if (theme === "system") localStorage.removeItem(THEME_KEY);
+      else localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // 浏览器不让用存储：只在这次有效
+    }
+  }
   onLangChanged() {
     return () => {};
   }

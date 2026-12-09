@@ -55,6 +55,9 @@ pub struct HostStatus {
     /// 配对码（6 位数字，见 `airhand_proto::handshake` 的"配对"）。`None`：还不知道（被控端还没启动、托盘还没连上服务里的被控端）
     #[serde(default)]
     pub pairing: Option<String>,
+    /// 临时配对码（一次性，仅保存在内存；用过一次后立即废弃）
+    #[serde(default)]
+    pub temp_pairing: Option<String>,
     /// 有人多次输错配对码，配对暂停了：本机用户换一个配对码才恢复
     #[serde(default)]
     pub pairing_locked: bool,
@@ -95,6 +98,7 @@ impl Default for HostStatus {
             servers: Vec::new(),
             controllers: Vec::new(),
             pairing: None,
+            temp_pairing: None,
             pairing_locked: false,
             paired: 0,
             lock_on_end: None,
@@ -168,6 +172,7 @@ pub struct HostView {
     /// 各中转服务器的被控端状态与控制码
     pub servers: Vec<HostServerView>,
     pub pairing: Option<String>,
+    pub temp_pairing: Option<String>,
     pub pairing_locked: bool,
     pub paired: usize,
     pub controllers: Vec<ControllerView>,
@@ -269,6 +274,7 @@ impl HostView {
             code,
             servers,
             pairing: h.pairing.clone(),
+            temp_pairing: h.temp_pairing.clone(),
             pairing_locked: h.pairing_locked,
             paired: h.paired,
             controllers: h

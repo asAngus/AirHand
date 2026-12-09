@@ -40,6 +40,8 @@ export interface Draft {
   server: string | null;
   /** 配对码（对方要求配对时才显示这一栏，见 ConnectView） */
   pairing: string;
+  /** 是否保存这次配对/设备（默认不勾选：不记在本地、对方也不记住本机） */
+  rememberPairing: boolean;
   /** 连接上后自动开启对方隐私屏 */
   privacy: boolean;
   /** 最近一次连的是终端（要配对码时按回车接着开终端） */
@@ -163,6 +165,7 @@ export const emptyDraft = (): Draft => ({
   preset: DEFAULT_PRESET,
   server: null,
   pairing: "",
+  rememberPairing: false,
   privacy: false,
   terminal: false,
   busy: false,
@@ -362,12 +365,15 @@ export const store = {
     s.dispose();
     const sessions = state.sessions.filter((x) => x.id !== id);
     const settings = isDesktop(s) ? s.settings : null;
-    const recent = [
-      { code: s.code, name: s.hostName, server: s.server, settings },
-      ...state.recent.filter(
-        (r) => r.code !== s.code || (r.server ?? null) !== (s.server ?? null) || (r.settings === null) !== (settings === null),
-      ),
-    ].slice(0, MAX_RECENT);
+    const keepRecent = s.rememberPairing || state.devices.some((d) => d.code === s.code && (d.server ?? null) === (s.server ?? null));
+    const recent = keepRecent
+      ? [
+          { code: s.code, name: s.hostName, server: s.server, settings },
+          ...state.recent.filter(
+            (r) => r.code !== s.code || (r.server ?? null) !== (s.server ?? null) || (r.settings === null) !== (settings === null),
+          ),
+        ].slice(0, MAX_RECENT)
+      : state.recent;
     let { view } = state;
     if (view === id || (view === "grid" && !sessions.some(isDesktop))) {
       view = sessions[idx]?.id ?? sessions[idx - 1]?.id ?? "home";

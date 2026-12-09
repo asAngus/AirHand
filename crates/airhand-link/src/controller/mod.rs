@@ -398,6 +398,9 @@ pub struct ConnectOptions {
     /// 终端会话（见模块说明的"远程终端"）：不要画面和声音，只开终端
     #[serde(default)]
     pub terminal: bool,
+    /// 本次连接是否保留配对授权（不保存时被控端不把本机写入已配对列表，下次无法免密直连）。默认 `false`
+    #[serde(default)]
+    pub remember_pairing: bool,
 }
 
 #[derive(Clone)]
@@ -527,9 +530,17 @@ impl ControllerService {
             opts.privacy,
         );
         intro.terminal = opts.terminal;
+        intro.ephemeral = !opts.remember_pairing;
+        let ephemeral_identity;
+        let me = if opts.remember_pairing || host_key.is_some() {
+            &self.inner.identity
+        } else {
+            ephemeral_identity = Identity::generate();
+            &ephemeral_identity
+        };
         let (initiator, init) = secure::initiate(InitiatorParams {
             code,
-            me: &self.inner.identity,
+            me,
             host_key,
             pairing: pairing.as_deref(),
             intro: &intro,

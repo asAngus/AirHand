@@ -425,6 +425,20 @@ function HostPage({ host }: { host: HostState }) {
               {t("common.change")}
             </button>
           </Row>
+          <Row title={t("host.tempPairing")} desc={t("security.tempPairingHint")}>
+            {host.tempPairing && !host.pairingLocked && (
+              <span className="row-value mono">{`${host.tempPairing.slice(0, 3)} ${host.tempPairing.slice(3)}`}</span>
+            )}
+            <button className="ghost-btn small" onClick={() => hostAction({ cmd: "newTempPairing" })}>
+              <IconRefresh size={14} />
+              {host.tempPairing ? t("common.change") : t("host.generateTempPairing")}
+            </button>
+            {host.tempPairing && (
+              <button className="ghost-btn small" onClick={() => hostAction({ cmd: "clearTempPairing" })}>
+                {t("host.clearTempPairing")}
+              </button>
+            )}
+          </Row>
           <Row
             title={t("security.paired")}
             desc={host.paired > 0 ? t("security.pairedCount", { n: host.paired }) : t("security.pairedNone")}

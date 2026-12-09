@@ -191,7 +191,7 @@ function HostAlerts({ host }: { host: HostState }) {
 function Codes({ host }: { host: HostState }) {
   const t = useT();
   const [copied, copy] = useCopy();
-  const { code, pairing, servers } = host;
+  const { code, pairing, tempPairing, servers } = host;
   const multi = !!servers && servers.length > 1;
   return (
     <div className="codes">
@@ -304,32 +304,80 @@ function Codes({ host }: { host: HostState }) {
           </button>
         </div>
       ) : (
-        pairing && (
-          <div className="pairing-row">
+        <>
+          {pairing && (
+            <div className="pairing-row">
+              <span className="pairing-icon">
+                <IconKey size={15} />
+              </span>
+              <span className="pairing-text">
+                <span className="pairing-label">{t("host.pairing")}</span>
+                <span className="pairing-hint">{t("host.pairingHint")}</span>
+              </span>
+              <button
+                className={`pairing-code ${copied === "pairing" ? "copied" : ""}`}
+                title={t("host.clickToCopy")}
+                onClick={() => copy("pairing", pairing)}
+              >
+                {copied === "pairing" ? t("common.copied") : split(pairing)}
+              </button>
+              <button
+                className="icon-btn"
+                title={t("host.newPairing")}
+                aria-label={t("host.newPairing")}
+                onClick={() => hostAction({ cmd: "newPairing" })}
+              >
+                <IconRefresh size={15} />
+              </button>
+            </div>
+          )}
+          <div className="pairing-row temp-pairing-row">
             <span className="pairing-icon">
               <IconKey size={15} />
             </span>
             <span className="pairing-text">
-              <span className="pairing-label">{t("host.pairing")}</span>
-              <span className="pairing-hint">{t("host.pairingHint")}</span>
+              <span className="pairing-label">{t("host.tempPairing")}</span>
+              <span className="pairing-hint">
+                {tempPairing ? t("host.tempPairingHint") : t("host.tempPairingEmpty")}
+              </span>
             </span>
-            <button
-              className={`pairing-code ${copied === "pairing" ? "copied" : ""}`}
-              title={t("host.clickToCopy")}
-              onClick={() => copy("pairing", pairing)}
-            >
-              {copied === "pairing" ? t("common.copied") : split(pairing)}
-            </button>
-            <button
-              className="icon-btn"
-              title={t("host.newPairing")}
-              aria-label={t("host.newPairing")}
-              onClick={() => hostAction({ cmd: "newPairing" })}
-            >
-              <IconRefresh size={15} />
-            </button>
+            {tempPairing ? (
+              <>
+                <button
+                  className={`pairing-code ${copied === "tempPairing" ? "copied" : ""}`}
+                  title={t("host.clickToCopy")}
+                  onClick={() => copy("tempPairing", tempPairing)}
+                >
+                  {copied === "tempPairing" ? t("common.copied") : split(tempPairing)}
+                </button>
+                <button
+                  className="icon-btn"
+                  title={t("host.newTempPairing")}
+                  aria-label={t("host.newTempPairing")}
+                  onClick={() => hostAction({ cmd: "newTempPairing" })}
+                >
+                  <IconRefresh size={15} />
+                </button>
+                <button
+                  className="icon-btn"
+                  title={t("host.clearTempPairing")}
+                  aria-label={t("host.clearTempPairing")}
+                  onClick={() => hostAction({ cmd: "clearTempPairing" })}
+                >
+                  <IconClose size={15} />
+                </button>
+              </>
+            ) : (
+              <button
+                className="ghost-btn small"
+                onClick={() => hostAction({ cmd: "newTempPairing" })}
+              >
+                <IconRefresh size={14} />
+                {t("host.generateTempPairing")}
+              </button>
+            )}
           </div>
-        )
+        </>
       )}
     </div>
   );
@@ -388,7 +436,7 @@ function ConnectCard() {
   const devices = useStore((s) => s.devices);
   const inputs = useRef<(HTMLInputElement | null)[]>([]);
 
-  const { digits, preset, pairing, privacy, busy, error } = draft;
+  const { digits, preset, pairing, rememberPairing, privacy, busy, error } = draft;
 
   // 打开主页时（Ctrl+T、标签栏的 + 也是）光标放在第一个空格里；连接失败后放在最后一格，方便改
   useEffect(() => {
@@ -449,6 +497,7 @@ function ConnectCard() {
       pairing: pairingReady ? pairing : null,
       server: selectedServer,
       privacy,
+      rememberPairing: known ? true : rememberPairing,
     });
   };
 
@@ -458,6 +507,7 @@ function ConnectCard() {
     void openTerminal(code, {
       pairing: pairingReady ? pairing : null,
       server: selectedServer,
+      rememberPairing: known ? true : rememberPairing,
     });
   };
 
@@ -639,6 +689,17 @@ function ConnectCard() {
           {privacy ? <IconShield size={15} /> : <IconShieldOff size={15} />}
           <span>{t("connect.privacy")}</span>
         </button>
+        {!known && (
+          <label className="connect-check" title={t("connect.rememberPairingTip")}>
+            <input
+              type="checkbox"
+              checked={rememberPairing}
+              disabled={busy}
+              onChange={(e) => store.patchDraft({ rememberPairing: e.target.checked })}
+            />
+            <span>{t("connect.rememberPairing")}</span>
+          </label>
+        )}
       </div>
 
       {error && (

@@ -130,6 +130,7 @@ export class TerminalSession {
   /** 往返时延（输入、输出都走控制通道，直连通着时两条路各发一份，先到的算数） */
   rttMs: number | null = null;
   retries = 0;
+  rememberPairing = false;
   termState: TermState = "opening";
   exitCode: number | null = null;
   termError: { error: TermError; detail: string | null } | null = null;
@@ -175,10 +176,12 @@ export class TerminalSession {
     saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "server">,
     pairing?: string | null,
     server?: string | null,
+    rememberPairing?: boolean,
   ) {
     this.code = code;
     this.codeNum = Number(code.replace(/\D/g, ""));
     this.server = server ?? saved?.server ?? null;
+    this.rememberPairing = rememberPairing ?? !!saved;
     if (saved) {
       this.resume = saved.resume;
       this.hostName = saved.name;
@@ -247,6 +250,7 @@ export class TerminalSession {
           settings: { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: "h264" },
           audio: false,
           terminal: true,
+          rememberPairing: this.rememberPairing,
         },
         null,
         onEvent,
@@ -361,8 +365,9 @@ export class TerminalSession {
   }
 
   /** 带着用户输入的配对码重新连（见 session.ts 的 pairWith） */
-  pairWith(pairing: string) {
+  pairWith(pairing: string, rememberPairing?: boolean) {
     this.pairing = pairing.replace(/\D/g, "");
+    if (rememberPairing !== undefined) this.rememberPairing = rememberPairing;
     this.reconnect();
   }
 

@@ -558,8 +558,10 @@ pub struct InitiatorParams<'a> {
 /// 控制端发出了第一条消息、在等被控端回答的握手（见 [`initiate`]）
 pub struct Initiator {
     hs: snow::HandshakeState,
+    temp_hs: Option<snow::HandshakeState>,
     pattern: Pattern,
     pake: Option<Spake2<Ed25519Group>>,
+    temp_pake: Option<Spake2<Ed25519Group>>,
     /// 介绍（CBOR），`Noise_XX` 时放在第 3 条里
     intro: Vec<u8>,
     version: u16,
@@ -580,10 +582,19 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
             &PakeId::new(PAKE_HOST),
         )
     });
+    let temp_pake = p.pairing.map(|code| {
+        Spake2::<Ed25519Group>::start_a(
+            &Password::new(handshake::pake_password(p.code, code)),
+            &PakeId::new(PAKE_CONTROLLER),
+            &PakeId::new(PAKE_HOST),
+        )
+    });
     let mut init = HandshakeInit {
         pattern,
         pake: pake.as_ref().map(|(_, msg)| msg.clone()),
         noise: Vec::new(),
+        temp_pake: temp_pake.as_ref().map(|(_, msg)| msg.clone()),
+        temp_noise: None,
     };
     let prologue = handshake::prologue(&init);
     let mut builder = snow::Builder::new(noise(pattern)?)
@@ -604,13 +615,28 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
     let n = hs.write_message(first, &mut msg)?;
     msg.truncate(n);
     init.noise = msg;
+    let temp_hs = if pattern == Pattern::Pairing {
+        let mut t_hs = snow::Builder::new(noise(pattern)?)
+            .local_private_key(p.me.private())?
+            .prologue(&prologue)?
+            .build_initiator()?;
+        let mut t_msg = noise_buf();
+        let tn = t_hs.write_message(&[], &mut t_msg)?;
+        t_msg.truncate(tn);
+        init.temp_noise = Some(t_msg);
+        Some(t_hs)
+    } else {
+        None
+    };
     let init = framing::to_vec(&init);
     anyhow::ensure!(init.len() <= MAX_MSG, "the handshake message is too large");
     Ok((
         Initiator {
             hs,
+            temp_hs,
             pattern,
             pake: pake.map(|(s, _)| s),
+            temp_pake: temp_pake.map(|(s, _)| s),
             intro,
             version: p.intro.version,
         },
@@ -628,8 +654,10 @@ impl Initiator {
     {
         let Self {
             mut hs,
+            temp_hs,
             pattern,
             pake,
+            temp_pake,
             intro,
             version,
         } = self;
@@ -664,13 +692,46 @@ impl Initiator {
                 }
             })?;
 
+        let mut active_temp_hs =
+            if let (Some(mut t_hs), Some(t_spake), Some(t_pake), Some(t_noise)) = (
+                temp_hs,
+                temp_pake,
+                reply.temp_pake.as_deref(),
+                reply.temp_noise.as_deref(),
+            ) {
+                let t_psk = t_spake
+                    .finish(t_pake)
+                    .map_err(|_| anyhow!("bad temporary pairing message from the host"))?;
+                t_hs.set_psk(3, &t_psk)?;
+                t_hs.read_message(t_noise, &mut payload)
+                    .map_err(|_| anyhow!("the host's temporary handshake message failed authentication"))?;
+                Some(t_hs)
+            } else {
+                None
+            };
+
         let verdict = if pattern == Pattern::Known {
             reply.verdict
         } else {
             // First：之前不认识它；Pairing：配对码认的是它，换过身份也没关系
             let n = hs.write_message(&intro, &mut payload)?;
             payload.truncate(n);
-            send_step(send, &HandshakeFinish { noise: payload }).await?;
+            let temp_noise = if let Some(t_hs) = active_temp_hs.as_mut() {
+                let mut t_payload = noise_buf();
+                let tn = t_hs.write_message(&intro, &mut t_payload)?;
+                t_payload.truncate(tn);
+                Some(t_payload)
+            } else {
+                None
+            };
+            send_step(
+                send,
+                &HandshakeFinish {
+                    noise: payload,
+                    temp_noise,
+                },
+            )
+            .await?;
             read_step(recv, &mut buf).await?;
             let reply: HandshakeReply = framing::decode_known(&buf)?;
             if let Some(e) = reply.error {
@@ -680,15 +741,38 @@ impl Initiator {
         };
         anyhow::ensure!(hs.is_handshake_finished(), "the handshake didn't finish");
         let (
-            secured,
+            secured1,
             LaneKeys {
                 mut opener,
-                mut sealer,
+                sealer: sealer1,
             },
         ) = KeyMaterial::new(Role::Controller, &mut hs)?.split();
+        let temp_keys = if let Some(mut t_hs) = active_temp_hs {
+            anyhow::ensure!(
+                t_hs.is_handshake_finished(),
+                "the temporary handshake didn't finish"
+            );
+            Some(KeyMaterial::new(Role::Controller, &mut t_hs)?.split())
+        } else {
+            None
+        };
         let mut verdict = verdict.context("the host sent no verdict")?;
-        opener.open(&mut verdict)?;
-        let verdict: HostVerdict = framing::decode_known(&verdict)?;
+        let (verdict_bytes, secured, opener, mut sealer) = {
+            let mut v1 = verdict.clone();
+            match opener.open(&mut v1) {
+                Ok(()) => (v1, secured1, opener, sealer1),
+                Err(first_err) => {
+                    if let Some((secured2, LaneKeys { opener: mut op2, sealer: se2 })) = temp_keys
+                    {
+                        op2.open(&mut verdict)?;
+                        (verdict, secured2, op2, se2)
+                    } else {
+                        return Err(first_err);
+                    }
+                }
+            }
+        };
+        let verdict: HostVerdict = framing::decode_known(&verdict_bytes)?;
         if verdict.version != version {
             return Err(Problem::PeerIncompatible {
                 peer: verdict.version,
@@ -732,8 +816,20 @@ fn handshake_problem(e: HandshakeError, pattern: Pattern) -> Problem {
 /// 丢弃（包括超时、取消、格式错误）算一次未成功尝试。换配对码后旧尝试不能提交。
 pub trait PairingAttempt: Send {
     fn code(&self) -> &str;
-    /// 在本机同一把锁下检查代际并记住控制端，成功才返回 true。
-    fn complete(self: Box<Self>, key: PublicKey, name: &str) -> bool;
+    /// 临时配对码（一次性，可选）
+    fn temp_code(&self) -> Option<&str> {
+        None
+    }
+    /// 在本机同一把锁下检查代际并按需记住控制端，成功才返回 true。
+    /// `used_temp` 为真表示这次用的是临时配对码（一次之后废弃、也不写入已配对）；
+    /// `remember` 为假表示控制端不要求保存此次配对关系（不写入已配对）。
+    fn complete(
+        self: Box<Self>,
+        key: PublicKey,
+        name: &str,
+        used_temp: bool,
+        remember: bool,
+    ) -> bool;
 }
 
 /// 被控端：自己是谁，认得哪些控制端，配对尝试的本机预算（见 [`crate::host::pairing`]，各平台自己保存）。
@@ -818,14 +914,15 @@ where
     let me = p.gate.identity();
     let mut reply = HandshakeReply::default();
     let mut psk = None;
+    let mut temp_psk = None;
     let mut pairing = None;
+    let mut used_temp = false;
     if pattern == Pattern::Pairing {
         let Some(attempt) = p.gate.begin_pairing() else {
             fail(send, HandshakeError::PairingUnavailable).await;
             bail!("a controller tried to pair, but pairing is off");
         };
         let password = handshake::pake_password(p.code, attempt.code());
-        pairing = Some(attempt);
         let (spake, msg_b) = Spake2::<Ed25519Group>::start_b(
             &Password::new(password),
             &PakeId::new(PAKE_CONTROLLER),
@@ -840,6 +937,27 @@ where
             }
         }
         reply.pake = Some(msg_b);
+        if let (Some(temp_code), Some(temp_theirs), Some(_)) = (
+            attempt.temp_code(),
+            init.temp_pake.as_deref(),
+            init.temp_noise.as_deref(),
+        ) {
+            let t_pw = handshake::pake_password(p.code, temp_code);
+            let (t_spake, t_msg_b) = Spake2::<Ed25519Group>::start_b(
+                &Password::new(t_pw),
+                &PakeId::new(PAKE_CONTROLLER),
+                &PakeId::new(PAKE_HOST),
+            );
+            match t_spake.finish(temp_theirs) {
+                Ok(k) => temp_psk = Some(k),
+                Err(_) => {
+                    fail(send, HandshakeError::Malformed).await;
+                    bail!("bad temporary pairing message");
+                }
+            }
+            reply.temp_pake = Some(t_msg_b);
+        }
+        pairing = Some(attempt);
     }
     let prologue = handshake::prologue(&init);
     let mut hs = snow::Builder::new(noise(pattern)?)
@@ -868,6 +986,28 @@ where
     msg.truncate(m);
     reply.noise = Some(msg);
 
+    let mut temp_hs = if let (Some(t_psk), Some(t_init_noise)) =
+        (&temp_psk, init.temp_noise.as_deref())
+    {
+        let mut t_hs = snow::Builder::new(noise(pattern)?)
+            .local_private_key(me.private())?
+            .prologue(&prologue)?
+            .build_responder()?;
+        t_hs.set_psk(3, t_psk)?;
+        let mut t_payload = noise_buf();
+        if t_hs.read_message(t_init_noise, &mut t_payload).is_err() {
+            fail(send, HandshakeError::Malformed).await;
+            bail!("the controller's temporary handshake message failed authentication");
+        }
+        let mut t_msg = noise_buf();
+        let tm = t_hs.write_message(&[], &mut t_msg)?;
+        t_msg.truncate(tm);
+        reply.temp_noise = Some(t_msg);
+        Some(t_hs)
+    } else {
+        None
+    };
+
     let (n, stream) = if pattern == Pattern::Known {
         (n, None)
     } else {
@@ -877,17 +1017,22 @@ where
         let mut buf = Vec::new();
         read_step(&mut r, &mut buf).await?;
         let finish: HandshakeFinish = framing::decode_known(&buf)?;
-        match hs.read_message(&finish.noise, &mut payload) {
-            Ok(n) => (n, Some(r)),
-            Err(_) if pattern == Pattern::Pairing => {
-                drop(pairing.take());
-                fail(send, HandshakeError::PairingFailed).await;
-                bail!("a controller entered a wrong pairing code");
-            }
-            Err(_) => {
-                fail(send, HandshakeError::Malformed).await;
-                bail!("the controller's last handshake message failed authentication");
-            }
+        if let Ok(n) = hs.read_message(&finish.noise, &mut payload) {
+            (n, Some(r))
+        } else if let (Some(mut t_hs), Some(t_finish)) =
+            (temp_hs.take(), finish.temp_noise.as_deref())
+            && let Ok(n) = t_hs.read_message(t_finish, &mut payload)
+        {
+            hs = t_hs;
+            used_temp = true;
+            (n, Some(r))
+        } else if pattern == Pattern::Pairing {
+            drop(pairing.take());
+            fail(send, HandshakeError::PairingFailed).await;
+            bail!("a controller entered a wrong pairing code");
+        } else {
+            fail(send, HandshakeError::Malformed).await;
+            bail!("the controller's last handshake message failed authentication");
         }
     };
     anyhow::ensure!(hs.is_handshake_finished(), "the handshake didn't finish");
@@ -918,14 +1063,21 @@ where
     } else {
         None
     };
-    // 配对：解开了第 3 条，配对码就是对的、这次握手也是新鲜的（第 3 条离不开本端这次的临时密钥）：现在就记住它。
+    // 配对：解开了第 3 条，配对码就是对的、这次握手也是新鲜的（第 3 条离不开本端这次的临时密钥）：现在就按需记住它（临时码或非保存连接不写入已配对）。
     // 配对码可能在这期间换掉了：本机在自己的锁里检查，换掉了就不认（见 airhand_proto::handshake 的"配对"）
     if let (None, Some(attempt)) = (refused, pairing) {
-        if !attempt.complete(secured.peer, &intro.name) {
+        let remember = !intro.ephemeral;
+        if !attempt.complete(secured.peer, &intro.name, used_temp, remember) {
             fail(send, HandshakeError::PairingUnavailable).await;
             bail!("pairing was revoked during the handshake");
         }
-        info!(name = %intro.name, key = %hex(&secured.peer), "a controller paired with this host");
+        info!(
+            name = %intro.name,
+            key = %hex(&secured.peer),
+            used_temp,
+            remember,
+            "a controller paired with this host"
+        );
     }
     // 终端会话：本机不提供就不让进来。配对照样记下了（配对码是对的），连桌面不用再输一次
     let refused =
@@ -981,6 +1133,7 @@ pub fn controller_intro(
         view,
         privacy,
         terminal: false,
+        ephemeral: false,
     }
 }
 
@@ -994,6 +1147,7 @@ mod tests {
     struct TestGate {
         me: Identity,
         code: Mutex<Option<String>>,
+        temp_code: Mutex<Option<String>>,
         failures: AtomicU32,
         known: Mutex<HashSet<PublicKey>>,
         terminal: std::sync::atomic::AtomicBool,
@@ -1004,6 +1158,7 @@ mod tests {
             Self {
                 me: Identity::generate(),
                 code: Mutex::new(code.map(Into::into)),
+                temp_code: Mutex::default(),
                 failures: AtomicU32::new(0),
                 known: Mutex::default(),
                 terminal: Default::default(),
@@ -1019,6 +1174,7 @@ mod tests {
             Some(Box::new(TestAttempt {
                 gate: self,
                 code: self.code.lock().unwrap().clone()?,
+                temp_code: self.temp_code.lock().unwrap().clone(),
                 completed: false,
             }))
         }
@@ -1033,14 +1189,23 @@ mod tests {
     struct TestAttempt<'a> {
         gate: &'a TestGate,
         code: String,
+        temp_code: Option<String>,
         completed: bool,
     }
     impl PairingAttempt for TestAttempt<'_> {
         fn code(&self) -> &str {
             &self.code
         }
-        fn complete(mut self: Box<Self>, key: PublicKey, _: &str) -> bool {
-            self.gate.known.lock().unwrap().insert(key);
+        fn temp_code(&self) -> Option<&str> {
+            self.temp_code.as_deref()
+        }
+        fn complete(mut self: Box<Self>, key: PublicKey, _: &str, used_temp: bool, remember: bool) -> bool {
+            if used_temp && self.gate.temp_code.lock().unwrap().take().is_none() {
+                return false;
+            }
+            if !used_temp && remember {
+                self.gate.known.lock().unwrap().insert(key);
+            }
             self.completed = true;
             true
         }
@@ -1348,6 +1513,8 @@ mod tests {
             pattern: Pattern::Unknown(7),
             pake: None,
             noise: vec![1, 2, 3],
+            temp_pake: None,
+            temp_noise: None,
         });
         let h = respond(&init, &mut hw, async { Ok(hr) }, responder(&gate)).await;
         assert!(h.is_err());
@@ -1397,6 +1564,33 @@ mod tests {
         .await
         .unwrap();
         assert!(c.is_err() && h.is_err());
+    }
+
+    #[tokio::test]
+    async fn temp_code_pairs_once_and_ephemeral_is_not_remembered() {
+        let gate = TestGate::new(Some("123456"));
+        *gate.temp_code.lock().unwrap() = Some("654321".into());
+        let guest = Identity::generate();
+
+        // 1. 临时配对码连接成功，用后即废且不加入 known
+        let (c, h) = run_with(&gate, &guest, None, Some("654321"), test_intro()).await;
+        assert!(c.is_ok() && h.is_ok());
+        assert!(gate.temp_code.lock().unwrap().is_none());
+        assert!(!gate.is_known(guest.public()));
+
+        // 2. 再用同一临时配对码连接失败
+        let (c, h) = run_with(&gate, &guest, None, Some("654321"), test_intro()).await;
+        assert_eq!(problem(c), Problem::PairingFailed);
+        assert!(h.is_err());
+
+        // 3. 永久配对码 + ephemeral = true：本次成功，但也不加入 known
+        let ephemeral_intro = ControllerIntro {
+            ephemeral: true,
+            ..test_intro()
+        };
+        let (c, h) = run_with(&gate, &guest, None, Some("123456"), ephemeral_intro).await;
+        assert!(c.is_ok() && h.is_ok());
+        assert!(!gate.is_known(guest.public()));
     }
 
     /// 两边的密钥（不经过网络）

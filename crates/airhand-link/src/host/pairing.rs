@@ -53,6 +53,8 @@ pub trait PairingStore: Send + Sync + 'static {
     /// 配对状态变了：保存下来，刷新界面。在配对状态的锁里调用，保存的顺序和变化的顺序一致；
     /// 不要在这里回头调用 [`Pairing`]。保存不了只能记日志：这次运行里照样有效
     fn changed(&self, state: &PairingState);
+    /// 临时配对码变化（生成、消费废弃或手动清除）
+    fn temp_changed(&self, _temp_code: Option<&str>) {}
 }
 
 pub struct Pairing {
@@ -62,6 +64,10 @@ pub struct Pairing {
 
 struct Inner {
     saved: PairingState,
+    /// 临时配对码（一次性，仅保存在内存；用过一次后立即废弃）
+    temp_code: Option<String>,
+    /// 临时配对码代际：每次生成、清除或消费后加一
+    temp_generation: u64,
     /// 未成功几次（配对成功、换配对码时清零；不保存：重启之后从零数，但暂停是保存的）
     failures: u32,
     /// 在途的尝试
@@ -118,6 +124,8 @@ impl Pairing {
                     locked: locked && !fresh,
                     paired,
                 },
+                temp_code: None,
+                temp_generation: 0,
                 failures: 0,
                 pending: 0,
                 generation: 0,
@@ -163,7 +171,40 @@ impl Pairing {
         info!("forgot all paired controllers");
     }
 
-    /// 更换控制码：配对码也换一个，配对过的控制端全部忘掉
+    /// 现在的临时配对码（一次有效）
+    pub fn temp_code(&self) -> Option<String> {
+        self.lock().temp_code.clone()
+    }
+
+    /// 生成新的临时配对码（一次有效，用后自动废弃；若配对已暂停也会顺便恢复）
+    pub fn new_temp_code(&self) -> String {
+        let mut st = self.lock();
+        let code = new_code();
+        st.temp_code = Some(code.clone());
+        st.temp_generation += 1;
+        let was_locked = std::mem::take(&mut st.saved.locked);
+        st.failures = 0;
+        st.pending = 0;
+        st.generation += 1;
+        if was_locked {
+            self.store.changed(&st.saved);
+        }
+        self.store.temp_changed(Some(&code));
+        info!("new temporary pairing code");
+        code
+    }
+
+    /// 立即废弃当前的临时配对码
+    pub fn clear_temp_code(&self) {
+        let mut st = self.lock();
+        if st.temp_code.take().is_some() {
+            st.temp_generation += 1;
+            self.store.temp_changed(None);
+            info!("cleared temporary pairing code");
+        }
+    }
+
+    /// 更换控制码：配对码也换一个，临时配对码废弃，配对过的控制端全部忘掉
     pub fn reset(&self) {
         let mut st = self.lock();
         st.saved = PairingState {
@@ -171,10 +212,15 @@ impl Pairing {
             locked: false,
             paired: Vec::new(),
         };
+        let had_temp = st.temp_code.take().is_some();
+        st.temp_generation += 1;
         st.failures = 0;
         st.pending = 0;
         st.generation += 1;
         self.store.changed(&st.saved);
+        if had_temp {
+            self.store.temp_changed(None);
+        }
         info!("new pairing code, forgot all paired controllers");
     }
 
@@ -188,7 +234,9 @@ impl Pairing {
         Some(Box::new(Attempt {
             pairing: self,
             code: st.saved.code.clone(),
+            temp_code: st.temp_code.clone(),
             generation: st.generation,
+            temp_generation: st.temp_generation,
             completed: false,
         }))
     }
@@ -208,7 +256,9 @@ impl Pairing {
 struct Attempt<'a> {
     pairing: &'a Pairing,
     code: String,
+    temp_code: Option<String>,
     generation: u64,
+    temp_generation: u64,
     completed: bool,
 }
 
@@ -217,25 +267,47 @@ impl PairingAttempt for Attempt<'_> {
         &self.code
     }
 
-    fn complete(mut self: Box<Self>, key: PublicKey, name: &str) -> bool {
+    fn temp_code(&self) -> Option<&str> {
+        self.temp_code.as_deref()
+    }
+
+    fn complete(
+        mut self: Box<Self>,
+        key: PublicKey,
+        name: &str,
+        used_temp: bool,
+        remember: bool,
+    ) -> bool {
         let mut st = self.pairing.lock();
         if st.generation != self.generation || st.saved.locked {
             return false;
         }
+        if used_temp {
+            if st.temp_generation != self.temp_generation || st.temp_code.is_none() {
+                return false;
+            }
+            st.temp_code = None;
+            st.temp_generation += 1;
+        }
         st.pending -= 1;
         self.completed = true;
-        let k = hex(&key);
-        let paired = &mut st.saved.paired;
-        paired.retain(|p| p.key != k);
-        paired.push(Paired {
-            key: k,
-            name: name.chars().take(MAX_NAME).collect(),
-            since: now_ms(),
-        });
-        let extra = paired.len().saturating_sub(MAX_PAIRED);
-        paired.drain(..extra);
         st.failures = 0;
-        self.pairing.store.changed(&st.saved);
+        if !used_temp && remember {
+            let k = hex(&key);
+            let paired = &mut st.saved.paired;
+            paired.retain(|p| p.key != k);
+            paired.push(Paired {
+                key: k,
+                name: name.chars().take(MAX_NAME).collect(),
+                since: now_ms(),
+            });
+            let extra = paired.len().saturating_sub(MAX_PAIRED);
+            paired.drain(..extra);
+            self.pairing.store.changed(&st.saved);
+        }
+        if used_temp {
+            self.pairing.store.temp_changed(None);
+        }
         true
     }
 }
@@ -359,20 +431,20 @@ mod tests {
         let stale = p.begin().unwrap();
         p.new_code();
         let k = key();
-        assert!(!stale.complete(k, "stale"));
+        assert!(!stale.complete(k, "stale", false, true));
         assert!(!p.is_known(&k));
-        assert!(p.begin().unwrap().complete(k, "PC"));
+        assert!(p.begin().unwrap().complete(k, "PC", false, true));
         assert!(p.is_known(&k));
         assert_eq!(store.last().paired[0].name, "PC");
         let stale = p.begin().unwrap();
         p.forget();
-        assert!(!stale.complete(k, "stale"));
+        assert!(!stale.complete(k, "stale", false, true));
         assert!(!p.is_known(&k));
-        assert!(p.begin().unwrap().complete(k, "PC"));
+        assert!(p.begin().unwrap().complete(k, "PC", false, true));
         let code = p.state().code;
         let stale = p.begin().unwrap();
         p.reset();
-        assert!(!stale.complete(k, "stale"));
+        assert!(!stale.complete(k, "stale", false, true));
         assert!(!p.is_known(&k));
         assert_ne!(p.state().code, code);
         assert_eq!(p.pending(), 0);
@@ -384,14 +456,34 @@ mod tests {
     fn paired_controllers_are_deduplicated_and_bounded() {
         let p = Pairing::new(None, Saved::default());
         let first = key();
-        assert!(p.begin().unwrap().complete(first, "a"));
-        assert!(p.begin().unwrap().complete(first, "b"));
+        assert!(p.begin().unwrap().complete(first, "a", false, true));
+        assert!(p.begin().unwrap().complete(first, "b", false, true));
         assert_eq!(p.state().paired.len(), 1);
         assert_eq!(p.state().paired[0].name, "b");
         for _ in 0..MAX_PAIRED {
-            assert!(p.begin().unwrap().complete(key(), "x"));
+            assert!(p.begin().unwrap().complete(key(), "x", false, true));
         }
         assert_eq!(p.state().paired.len(), MAX_PAIRED);
         assert!(!p.is_known(&first));
+    }
+
+    #[test]
+    fn temporary_code_is_single_use_and_never_persists_paired() {
+        let p = Pairing::new(None, Saved::default());
+        let t = p.new_temp_code();
+        let a1 = p.begin().unwrap();
+        let a2 = p.begin().unwrap();
+        assert_eq!(a1.temp_code(), Some(t.as_str()));
+        let k1 = key();
+        assert!(a1.complete(k1, "guest", true, true));
+        // 消费一次之后立即废弃，不能再记为已知，并发的第二份也无法再用临时码提交
+        assert!(p.temp_code().is_none());
+        assert!(!p.is_known(&k1));
+        assert!(!a2.complete(k1, "guest2", true, true));
+
+        // 使用永久码但不勾选保存配对（remember = false）：允许此次完成，但不写入 paired
+        let k2 = key();
+        assert!(p.begin().unwrap().complete(k2, "ephemeral", false, false));
+        assert!(!p.is_known(&k2));
     }
 }

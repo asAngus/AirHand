@@ -88,6 +88,10 @@ pub enum ToAgent {
     },
     /// 换一个配对码（暂停了的配对随之恢复）
     NewPairingCode,
+    /// 生成/刷新临时配对码（一次有效，用后自动废弃；暂停了的配对也随之恢复）
+    NewTempPairingCode,
+    /// 手动废弃当前的临时配对码
+    ClearTempPairingCode,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
     /// 控制台的身份（那个用户的 DPAPI 加密过，见 [`crate::config::controller_identity`]）写进 config.toml
@@ -329,6 +333,14 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
         ToAgent::NewPairingCode => {
             let gate = agent.gate.clone();
             let _ = tokio::task::spawn_blocking(move || gate.new_pairing_code()).await;
+        }
+        ToAgent::NewTempPairingCode => {
+            let gate = agent.gate.clone();
+            let _ = tokio::task::spawn_blocking(move || gate.new_temp_pairing_code()).await;
+        }
+        ToAgent::ClearTempPairingCode => {
+            let gate = agent.gate.clone();
+            let _ = tokio::task::spawn_blocking(move || gate.clear_temp_pairing_code()).await;
         }
         ToAgent::ForgetPaired => {
             let gate = agent.gate.clone();

@@ -198,6 +198,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [dropping, setDropping] = useState(false);
   // 对方要求配对码、或者对方的身份变了（要重新配对）时输入的配对码
   const [pairing, setPairing] = useState("");
+  const [remember, setRemember] = useState(false);
   const needsPairing =
     s.state === "closed" &&
     (s.closedReason?.kind === "pairingRequired" ||
@@ -814,23 +815,33 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 <div className="overlay-title">{s.retries > 0 ? t("session.reconnectFailed") : t("session.lost")}</div>
                 <div className="muted">{s.closedReason ? problemText(s.closedReason) : t("session.ended")}</div>
                 {needsPairing && (
-                  <input
-                    className="pairing-input"
-                    value={pairing}
-                    inputMode="numeric"
-                    autoComplete="off"
-                    placeholder="000 000"
-                    aria-label={t("connect.pairing")}
-                    autoFocus
-                    onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing);
-                    }}
-                  />
+                  <>
+                    <input
+                      className="pairing-input"
+                      value={pairing}
+                      inputMode="numeric"
+                      autoComplete="off"
+                      placeholder="000 000"
+                      aria-label={t("connect.pairing")}
+                      autoFocus
+                      onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing, remember);
+                      }}
+                    />
+                    <label className="connect-check" title={t("connect.rememberPairingTip")}>
+                      <input
+                        type="checkbox"
+                        checked={remember}
+                        onChange={(e) => setRemember(e.target.checked)}
+                      />
+                      <span>{t("connect.rememberPairing")}</span>
+                    </label>
+                  </>
                 )}
                 <div className="overlay-actions">
                   {needsPairing ? (
-                    <button className="primary-btn small" disabled={pairing.length !== 6} onClick={() => s.pairWith(pairing)}>
+                    <button className="primary-btn small" disabled={pairing.length !== 6} onClick={() => s.pairWith(pairing, remember)}>
                       <IconRefresh size={16} />
                       {t("session.pairAndReconnect")}
                     </button>

@@ -30,6 +30,7 @@ export function TerminalView({ s }: { s: TerminalSession }) {
   const immersive = useStore((st) => st.immersive);
   const title = useSessionTitle(s);
   const [pairing, setPairing] = useState("");
+  const [remember, setRemember] = useState(false);
   const toolbarRef = useRef<HTMLElement>(null);
   const revealed = useToolbarReveal(immersive, toolbarRef);
   const needsPairing = s.state === "closed" && !!s.closedReason && PAIRING_PROBLEMS.has(s.closedReason.kind);
@@ -155,23 +156,33 @@ export function TerminalView({ s }: { s: TerminalSession }) {
                 <div className="overlay-title">{s.retries > 0 ? t("session.reconnectFailed") : t("session.lost")}</div>
                 <div className="muted">{s.closedReason ? problemText(s.closedReason) : t("session.ended")}</div>
                 {needsPairing && (
-                  <input
-                    className="pairing-input"
-                    value={pairing}
-                    inputMode="numeric"
-                    autoComplete="off"
-                    placeholder="000 000"
-                    aria-label={t("connect.pairing")}
-                    autoFocus
-                    onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing);
-                    }}
-                  />
+                  <>
+                    <input
+                      className="pairing-input"
+                      value={pairing}
+                      inputMode="numeric"
+                      autoComplete="off"
+                      placeholder="000 000"
+                      aria-label={t("connect.pairing")}
+                      autoFocus
+                      onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing, remember);
+                      }}
+                    />
+                    <label className="connect-check" title={t("connect.rememberPairingTip")}>
+                      <input
+                        type="checkbox"
+                        checked={remember}
+                        onChange={(e) => setRemember(e.target.checked)}
+                      />
+                      <span>{t("connect.rememberPairing")}</span>
+                    </label>
+                  </>
                 )}
                 <div className="overlay-actions">
                   {needsPairing ? (
-                    <button className="primary-btn small" disabled={pairing.length !== 6} onClick={() => s.pairWith(pairing)}>
+                    <button className="primary-btn small" disabled={pairing.length !== 6} onClick={() => s.pairWith(pairing, remember)}>
                       <IconRefresh size={16} />
                       {t("session.pairAndReconnect")}
                     </button>

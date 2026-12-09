@@ -19,6 +19,7 @@ export interface OpenOptions {
   pairing?: string | null;
   server?: string | null;
   privacy?: boolean;
+  rememberPairing?: boolean;
 }
 
 function findSavedDevice(devicesList: SavedDevice[], code: string, server?: string | null): SavedDevice | undefined {
@@ -45,10 +46,11 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   const dup = st.sessions
     .filter(isDesktop)
     .find((s) => s.code === code && (!server || !s.server || s.server === server));
+  const rememberPairing = opts.rememberPairing ?? !!saved;
   if (dup) {
     store.setView(dup.id);
     if (dup.state === "closed") {
-      if (opts.pairing) dup.pairWith(opts.pairing);
+      if (opts.pairing) dup.pairWith(opts.pairing, rememberPairing);
       else dup.reconnect();
     }
     return;
@@ -57,7 +59,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   if (st.view !== "home") store.setView("home");
   const initialPrivacy = opts.privacy ?? saved?.privacy ?? false;
   store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: false, server, privacy: initialPrivacy });
-  const s = new RemoteSession(code, settings, saved, opts.pairing, server, initialPrivacy);
+  const s = new RemoteSession(code, settings, saved, opts.pairing, server, initialPrivacy, rememberPairing);
   pending = s;
   try {
     await s.open();
@@ -67,9 +69,13 @@ export async function openSession(code: string, settings: QualitySettings, opts:
       return;
     }
     store.add(s);
-    // 连上了就记进我的设备（在等对方上线的，等连上时再记）；之后每次重连、改画质也更新
-    if (s.sid !== null) rememberSession(s);
-    s.onConnected = rememberSession;
+    const shouldRemember = (sess: RemoteSession) =>
+      sess.rememberPairing || !!findSavedDevice(store.get().devices, sess.code, sess.server);
+    // 只有勾选保存配对（或已在我的设备中）才记入本地，之后每次重连、改画质也更新
+    if (s.sid !== null && shouldRemember(s)) rememberSession(s);
+    s.onConnected = (sess) => {
+      if (shouldRemember(sess)) rememberSession(sess);
+    };
     s.onSettingsChange = rememberQuality;
     s.onInputSettingsChange = rememberInputSettings;
     s.onPrivacyChange = rememberPrivacy;
@@ -96,12 +102,13 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
     saved?.server ??
     st.servers.find((srv) => srv.state.state === "connected")?.server ??
     null;
+  const rememberPairing = opts.rememberPairing ?? !!saved;
   store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: true, server });
   // 终端（xterm.js）用到时才加载：不开终端的不用多下载它
   let s: TerminalSession;
   try {
     const { TerminalSession } = await import("./terminal");
-    s = new TerminalSession(code, saved, opts.pairing, server);
+    s = new TerminalSession(code, saved, opts.pairing, server, rememberPairing);
   } catch (e) {
     store.patchDraft({ busy: false, error: toProblem(e) });
     return;
@@ -114,8 +121,12 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
       return;
     }
     store.add(s);
-    if (s.sid !== null) rememberTerminal(s);
-    s.onConnected = rememberTerminal;
+    const shouldRemember = (sess: TerminalSession) =>
+      sess.rememberPairing || !!findSavedDevice(store.get().devices, sess.code, sess.server);
+    if (s.sid !== null && shouldRemember(s)) rememberTerminal(s);
+    s.onConnected = (sess) => {
+      if (shouldRemember(sess)) rememberTerminal(sess);
+    };
   } catch (e) {
     s.dispose();
     if (pending === s) store.patchDraft({ busy: false, error: toProblem(e) });

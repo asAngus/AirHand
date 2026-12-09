@@ -54,6 +54,8 @@ fn signal_and_handshake_layout() {
             pattern: Pattern::Known,
             pake: None,
             noise: vec![1, 2, 3],
+            temp_pake: None,
+            temp_noise: None,
         },
         "a200000243010203",
     );
@@ -67,6 +69,7 @@ fn signal_and_handshake_layout() {
             view: vec![],
             privacy: false,
             terminal: false,
+            ephemeral: false,
         },
         "8601625043615785181e190fa0190438f500f580",
     );
@@ -81,6 +84,7 @@ fn signal_and_handshake_layout() {
             view: vec![],
             privacy: false,
             terminal: true,
+            ephemeral: false,
         },
         "8801625043615785181e190fa0190438f500f480f4f5",
     );
@@ -95,6 +99,7 @@ fn signal_and_handshake_layout() {
             view: vec![],
             privacy: true,
             terminal: false,
+            ephemeral: false,
         },
         "8701625043615785181e190fa0190438f500f580f5",
     );

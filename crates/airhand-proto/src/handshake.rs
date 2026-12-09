@@ -160,6 +160,12 @@ pub struct HandshakeInit {
     /// Noise 的第 1 条消息
     #[cbor(n(2), with = "minicbor::bytes")]
     pub noise: Vec<u8>,
+    /// 临时配对码并行尝试的 SPAKE2 第 1 条消息
+    #[cbor(n(3), with = "minicbor::bytes")]
+    pub temp_pake: Option<Vec<u8>>,
+    /// 临时配对码并行尝试的 Noise 第 1 条消息
+    #[cbor(n(4), with = "minicbor::bytes")]
+    pub temp_noise: Option<Vec<u8>>,
 }
 
 /// 被控端 → 控制端（握手期间的每一条）
@@ -178,6 +184,12 @@ pub struct HandshakeReply {
     /// 加密的 [`HostVerdict`]：控制通道上被控端 → 控制端的第一个密封单元（计数 0，不带长度前缀）
     #[cbor(n(3), with = "minicbor::bytes")]
     pub verdict: Option<Vec<u8>>,
+    /// 临时配对码并行尝试的 SPAKE2 第 2 条消息
+    #[cbor(n(4), with = "minicbor::bytes")]
+    pub temp_pake: Option<Vec<u8>>,
+    /// 临时配对码并行尝试的 Noise 第 2 条消息
+    #[cbor(n(5), with = "minicbor::bytes")]
+    pub temp_noise: Option<Vec<u8>>,
 }
 
 /// 控制端 → 被控端：Noise 的第 3 条消息（[`Pattern::First`] / [`Pattern::Pairing`]）
@@ -185,6 +197,8 @@ pub struct HandshakeReply {
 pub struct HandshakeFinish {
     #[cbor(n(0), with = "minicbor::bytes")]
     pub noise: Vec<u8>,
+    #[cbor(n(1), with = "minicbor::bytes", skip_if = "Option::is_none")]
+    pub temp_noise: Option<Vec<u8>>,
 }
 
 open_enum! {
@@ -230,6 +244,9 @@ pub struct ControllerIntro {
     /// 被控端不提供终端时拒绝（[`Refusal::TerminalUnavailable`]）。false 时不写进线上的数组
     #[cbor(n(7), skip_if = "crate::session::is_false")]
     pub terminal: bool,
+    /// 本次连接不要求被控端记住本机（临时连接 / 未勾选保存配对）：即使配对码正确，也不写入已配对列表。false 时不写进线上的数组
+    #[cbor(n(8), skip_if = "crate::session::is_false")]
+    pub ephemeral: bool,
 }
 
 /// 被控端的决定（加密，见 [`HandshakeReply::verdict`]）。
@@ -269,6 +286,11 @@ pub fn prologue(init: &HandshakeInit) -> Vec<u8> {
         p.extend_from_slice(&(pake.len() as u32).to_le_bytes());
         p.extend_from_slice(pake);
     }
+    if let Some(temp_pake) = &init.temp_pake {
+        p.push(1);
+        p.extend_from_slice(&(temp_pake.len() as u32).to_le_bytes());
+        p.extend_from_slice(temp_pake);
+    }
     p
 }
 
@@ -296,13 +318,21 @@ mod tests {
             pattern: Pattern::Pairing,
             pake: Some(vec![1, 2, 3]),
             noise: vec![9; 32],
+            temp_pake: Some(vec![4, 5]),
+            temp_noise: Some(vec![7; 32]),
         };
         let p = prologue(&init);
         let other_noise = HandshakeInit {
             noise: vec![8; 32],
+            temp_noise: Some(vec![6; 32]),
             ..init.clone()
         };
         assert_eq!(prologue(&other_noise), p);
+        let other_temp_pake = HandshakeInit {
+            temp_pake: Some(vec![4, 6]),
+            ..init.clone()
+        };
+        assert_ne!(prologue(&other_temp_pake), p);
         let other_pake = HandshakeInit {
             pake: Some(vec![1, 2, 4]),
             ..init.clone()

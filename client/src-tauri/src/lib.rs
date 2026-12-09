@@ -105,8 +105,12 @@ enum Hosting {
 /// 对配对的操作（主窗口）
 #[derive(Debug, Clone, Copy)]
 enum PairingCmd {
-    /// 换一个配对码（暂停了的配对随之恢复）
+    /// 换一个永久配对码（暂停了的配对随之恢复）
     NewCode,
+    /// 生成/刷新临时配对码（一次有效，用后自动废弃；暂停了的配对随之恢复）
+    NewTempCode,
+    /// 立即废弃当前的临时配对码
+    ClearTempCode,
     /// 忘掉所有配对过的控制端
     Forget,
 }
@@ -194,12 +198,16 @@ impl Hosting {
                 // 要写配置文件，不在主线程上做
                 std::thread::spawn(move || match cmd {
                     PairingCmd::NewCode => gate.new_pairing_code(),
+                    PairingCmd::NewTempCode => gate.new_temp_pairing_code(),
+                    PairingCmd::ClearTempCode => gate.clear_temp_pairing_code(),
                     PairingCmd::Forget => gate.forget_paired(),
                 });
             }
             #[cfg(windows)]
             Hosting::Service(link) => link.send(match cmd {
                 PairingCmd::NewCode => winsvc::ipc::ToAgent::NewPairingCode,
+                PairingCmd::NewTempCode => winsvc::ipc::ToAgent::NewTempPairingCode,
+                PairingCmd::ClearTempCode => winsvc::ipc::ToAgent::ClearTempPairingCode,
                 PairingCmd::Forget => winsvc::ipc::ToAgent::ForgetPaired,
             }),
         }
@@ -481,8 +489,12 @@ enum Action {
         #[serde(default)]
         server: Option<String>,
     },
-    /// 换一个配对码（暂停了的配对随之恢复）
+    /// 换一个永久配对码（暂停了的配对随之恢复）
     NewPairing,
+    /// 生成或刷新一次有效的临时配对码（暂停了的配对也随之恢复）
+    NewTempPairing,
+    /// 废弃当前的临时配对码
+    ClearTempPairing,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
     SetLockOnEnd {
@@ -556,9 +568,11 @@ fn do_action(app: &AppHandle, action: Action) {
                 }
             }
         }
-        Action::NewPairing | Action::ForgetPaired => {
+        Action::NewPairing | Action::NewTempPairing | Action::ClearTempPairing | Action::ForgetPaired => {
             let cmd = match action {
                 Action::NewPairing => PairingCmd::NewCode,
+                Action::NewTempPairing => PairingCmd::NewTempCode,
+                Action::ClearTempPairing => PairingCmd::ClearTempCode,
                 _ => PairingCmd::Forget,
             };
             if let Some(h) = &state.services.lock().unwrap().host {

@@ -194,6 +194,8 @@ export class RemoteSession implements GamepadTarget {
   /** 音画同步统计（约每秒更新） */
   syncStats: AvSyncStats = { skewMs: null, videoDelayMs: 0, extraMs: 0 };
   retries = 0;
+  /** 是否保留配对（默认 false：不保存到我的设备、不让被控端记住本机） */
+  rememberPairing = false;
   /** 这个标签里连上过：之后重连凭证作废了（对方断开过所有控制端）就不再自动重连，见 connect */
   private connectedOnce = false;
 
@@ -313,12 +315,14 @@ export class RemoteSession implements GamepadTarget {
     pairing?: string | null,
     server?: string | null,
     privacy?: boolean,
+    rememberPairing?: boolean,
   ) {
     this.code = code;
     this.codeNum = Number(code.replace(/\D/g, ""));
     this.settings = settings;
     this.server = server ?? saved?.server ?? null;
     this.privacyWanted = privacy ?? saved?.privacy ?? false;
+    this.rememberPairing = rememberPairing ?? !!saved;
     if (saved) {
       this.resume = saved.resume;
       this.hostName = saved.name;
@@ -475,6 +479,7 @@ export class RemoteSession implements GamepadTarget {
           audio,
           view,
           privacy: this.privacyWanted,
+          rememberPairing: this.rememberPairing,
         },
         this.view,
         onEvent,
@@ -625,8 +630,9 @@ export class RemoteSession implements GamepadTarget {
    * （hostKeyChanged，用户确认是对方重装了）。配对码认的就是对方，连上之后记下对方现在的公钥；
    * 身份变了不能不验证就换成新的：hostKeyChanged 服务器也伪造得出来（见 airhand_proto::handshake 的"身份"）
    */
-  pairWith(pairing: string) {
+  pairWith(pairing: string, rememberPairing?: boolean) {
     this.pairing = pairing.replace(/\D/g, "");
+    if (rememberPairing !== undefined) this.rememberPairing = rememberPairing;
     this.reconnect();
   }
 

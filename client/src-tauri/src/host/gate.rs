@@ -31,6 +31,10 @@ impl PairingStore for ConfigStore {
         }
         publish(&self.0, state);
     }
+
+    fn temp_changed(&self, temp_code: Option<&str>) {
+        publish_temp(&self.0, temp_code);
+    }
 }
 
 fn publish(hub: &StatusHub, state: &PairingState) {
@@ -42,6 +46,15 @@ fn publish(hub: &StatusHub, state: &PairingState) {
         s.host.pairing = pairing;
         s.host.pairing_locked = locked;
         s.host.paired = paired;
+        changed
+    });
+}
+
+fn publish_temp(hub: &StatusHub, temp_code: Option<&str>) {
+    let temp = temp_code.map(str::to_string);
+    hub.send_if_modified(|s| {
+        let changed = s.host.temp_pairing != temp;
+        s.host.temp_pairing = temp;
         changed
     });
 }
@@ -74,9 +87,19 @@ impl DesktopGate {
         })
     }
 
-    /// 本机用户换一个配对码（托盘菜单）：暂停的配对也随之恢复。配对过的控制端不受影响
+    /// 本机用户换一个永久配对码（托盘菜单）：暂停的配对也随之恢复。配对过的控制端不受影响
     pub fn new_pairing_code(&self) {
         self.pairing.new_code();
+    }
+
+    /// 生成或刷新一次性临时配对码（用后自动废弃；若配对已暂停也会顺便恢复）
+    pub fn new_temp_pairing_code(&self) {
+        self.pairing.new_temp_code();
+    }
+
+    /// 立即废弃当前的临时配对码
+    pub fn clear_temp_pairing_code(&self) {
+        self.pairing.clear_temp_code();
     }
 
     /// 忘掉所有配对过的控制端（托盘菜单）：它们下次要重新输入配对码
@@ -196,9 +219,13 @@ mod tests {
         let hub = crate::status::new_hub();
         let gate = DesktopGate::load(hub.clone());
         let key = *Identity::generate().public();
-        assert!(gate.begin_pairing().unwrap().complete(key, "PC"));
+        assert!(gate.begin_pairing().unwrap().complete(key, "PC", false, true));
         assert!(gate.is_known(&key));
         assert_eq!(hub.borrow().host.paired, 1);
+        gate.new_temp_pairing_code();
+        assert!(hub.borrow().host.temp_pairing.is_some());
+        gate.clear_temp_pairing_code();
+        assert!(hub.borrow().host.temp_pairing.is_none());
         gate.reset();
         assert!(!gate.is_known(&key));
         assert_eq!(hub.borrow().host.paired, 0);

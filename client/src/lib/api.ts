@@ -229,6 +229,8 @@ export interface HostState {
   /** 所有已启用中转服务器上的被控端状态与控制码 */
   servers?: HostServerView[];
   pairing: string | null;
+  /** 临时配对码（一次性，用后即废） */
+  tempPairing?: string | null;
   /** 有人多次输错配对码，配对暂停了：换一个配对码才恢复 */
   pairingLocked: boolean;
   /** 配对过的控制端有几个 */
@@ -265,6 +267,8 @@ export type HostAction =
   | { cmd: "kickAll" }
   | { cmd: "newCode"; server?: string }
   | { cmd: "newPairing" }
+  | { cmd: "newTempPairing" }
+  | { cmd: "clearTempPairing" }
   | { cmd: "forgetPaired" }
   | { cmd: "setLockOnEnd"; on: boolean }
   | { cmd: "setRemoteTerminal"; on: boolean }
@@ -424,6 +428,8 @@ export interface ConnectOptions {
   privacy?: boolean;
   /** 终端会话（见 terminal.ts）：对方不传画面和声音，只开终端；不带是桌面会话 */
   terminal?: boolean;
+  /** 是否保留配对授权（勾选后才会保存到我的设备并让被控端记住本机；默认不保存） */
+  rememberPairing?: boolean;
 }
 
 /** 终端的大小（字符数，airhand_proto::terminal::TermSize） */

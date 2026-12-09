@@ -46,7 +46,7 @@ mod update;
 #[cfg(windows)]
 mod winsvc;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -419,7 +419,12 @@ fn save_language(state: &AppState, lang: Lang) {
 }
 
 /// 换更新通道 / 打开、关掉自动检查更新（托盘菜单、控制台），马上生效，记进 config.toml
-fn set_update_prefs(app: &AppHandle, channel: Option<update::Channel>, auto_check: Option<bool>) {
+fn set_update_prefs(
+    app: &AppHandle,
+    channel: Option<update::Channel>,
+    auto_check: Option<bool>,
+    auto_install: Option<bool>,
+) {
     let state = app.state::<AppState>();
     if let Some(u) = state.updater.get() {
         if let Some(c) = channel {
@@ -428,29 +433,41 @@ fn set_update_prefs(app: &AppHandle, channel: Option<update::Channel>, auto_chec
         if let Some(on) = auto_check {
             u.set_auto_check(on);
         }
-        let (channel, check) = {
+        if let Some(on) = auto_install {
+            u.set_auto_install(on);
+        }
+        let (channel, check, auto_inst) = {
             let st = state.hub.borrow();
-            (st.update.channel, st.update.auto_check)
+            (st.update.channel, st.update.auto_check, st.update.auto_install)
         };
-        save_update_prefs(&state, channel, check);
+        save_update_prefs(&state, channel, check, auto_inst);
     }
     // 勾选项被点击时系统会自动翻转勾选状态：按现在的设置重建菜单
     state.hub.send_modify(|_| {});
 }
 
 /// 把更新的设置记进 config.toml。Windows 安装版：配置文件由服务里的被控端维护，经命名管道交给它写
-fn save_update_prefs(state: &AppState, channel: update::Channel, check: bool) {
+fn save_update_prefs(
+    state: &AppState,
+    channel: update::Channel,
+    check: bool,
+    auto_install: bool,
+) {
     #[cfg(windows)]
     if state.service_mode {
         if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
-            link.send(winsvc::ipc::ToAgent::SetUpdate { channel, check });
+            link.send(winsvc::ipc::ToAgent::SetUpdate {
+                channel,
+                check,
+                auto_install: Some(auto_install),
+            });
         }
         return;
     }
     #[cfg(not(windows))]
     let _ = state;
     std::thread::spawn(move || {
-        if let Err(e) = config::save_update(channel, check) {
+        if let Err(e) = config::save_update_prefs(channel, check, Some(auto_install)) {
             warn!("can't save the update settings: {e:#}");
         }
     });
@@ -1162,13 +1179,63 @@ fn update_open_page(state: tauri::State<'_, AppState>) {
 }
 
 #[tauri::command]
+fn save_export_file(filename: String, content: String) -> Result<String, Problem> {
+    let raw_name = Path::new(&filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("airhand-servers.json");
+    let clean_name: String = raw_name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            _ => c,
+        })
+        .collect();
+    #[cfg(not(windows))]
+    let base_dir = dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads")));
+    #[cfg(windows)]
+    let base_dir = std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Downloads"))
+        .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_path_buf));
+    let dir = base_dir.ok_or_else(|| Problem::failed("no Downloads folder available"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| Problem::failed(format!("{e}")))?;
+
+    let stem = Path::new(&clean_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("airhand-servers");
+    let ext = Path::new(&clean_name)
+        .extension()
+        .and_then(|s| s.to_str());
+    let mut target = dir.join(&clean_name);
+    let mut n = 1usize;
+    while target.exists() && n < 1000 {
+        let next = match ext {
+            Some(e) => format!("{stem}-{n}.{e}"),
+            None => format!("{stem}-{n}"),
+        };
+        target = dir.join(next);
+        n += 1;
+    }
+    std::fs::write(&target, content.as_bytes()).map_err(|e| Problem::failed(format!("{e}")))?;
+    Ok(target.display().to_string())
+}
+
+#[tauri::command]
 fn update_set_channel(app: AppHandle, channel: update::Channel) {
-    set_update_prefs(&app, Some(channel), None);
+    set_update_prefs(&app, Some(channel), None, None);
 }
 
 #[tauri::command]
 fn update_set_auto_check(app: AppHandle, on: bool) {
-    set_update_prefs(&app, None, Some(on));
+    set_update_prefs(&app, None, Some(on), None);
+}
+
+#[tauri::command]
+fn update_set_auto_install(app: AppHandle, on: bool) {
+    set_update_prefs(&app, None, None, Some(on));
 }
 
 // ───────────────────────────── 入口 ─────────────────────────────
@@ -1300,6 +1367,7 @@ pub fn run() {
             servers_config,
             set_servers_config,
             forget_server_trust,
+            save_export_file,
             privacy_image_preview,
             set_privacy_image,
             update_status,
@@ -1308,6 +1376,7 @@ pub fn run() {
             update_open_page,
             update_set_channel,
             update_set_auto_check,
+            update_set_auto_install,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

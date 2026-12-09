@@ -205,6 +205,8 @@ pub struct Settings {
     pub update_channel: crate::update::Channel,
     /// 自动检查更新（`check_updates`）。同上
     pub check_updates: bool,
+    /// 发现新版本且空闲时自动下载安装（`auto_update`）。同上
+    pub auto_update: bool,
     /// Linux 硬件编码后端偏好（`hw_encoder`，模板里没有它：默认 `"auto"`）
     #[cfg(target_os = "linux")]
     pub hw_encoder: HwEncoderPref,
@@ -237,6 +239,7 @@ impl Default for Settings {
             pause_awdl: false,
             update_channel: crate::update::Channel::Stable,
             check_updates: true,
+            auto_update: false,
             #[cfg(target_os = "linux")]
             hw_encoder: HwEncoderPref::Auto,
             #[cfg(target_os = "linux")]
@@ -415,6 +418,9 @@ fn parse(text: &str) -> Result<Settings> {
     }
     if let Some(v) = doc.get("check_updates").and_then(|v| v.as_bool()) {
         s.check_updates = v;
+    }
+    if let Some(v) = doc.get("auto_update").and_then(|v| v.as_bool()) {
+        s.auto_update = v;
     }
     if let Some(v) = doc.get("language").and_then(|v| v.as_str()) {
         s.language = Lang::from_code(v);
@@ -1379,6 +1385,9 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(on) = old.get("check_updates").and_then(Item::as_bool) {
         put_check_updates(&mut doc, on);
     }
+    if let Some(on) = old.get("auto_update").and_then(Item::as_bool) {
+        put_auto_update(&mut doc, on);
+    }
     #[cfg(target_os = "linux")]
     {
         if let Some(v) = old
@@ -1932,12 +1941,37 @@ fn pause_awdl_note() -> String {
 }
 
 /// 保存更新的设置：更新通道、要不要自动检查（托盘菜单、控制台里切换的，见 [`crate::update`]）
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn save_update(channel: crate::update::Channel, check: bool) -> Result<()> {
+    save_update_prefs(channel, check, None)
+}
+
+/// 保存更新的设置：包含自动下载安装开关
+pub fn save_update_prefs(
+    channel: crate::update::Channel,
+    check: bool,
+    auto_install: Option<bool>,
+) -> Result<()> {
     edit(|doc| {
         put_update_channel(doc, channel);
         put_check_updates(doc, check);
+        if let Some(on) = auto_install {
+            put_auto_update(doc, on);
+        }
         Ok(())
     })
+}
+
+/// 写入 `auto_update`（模板里没有：默认关闭）
+fn put_auto_update(doc: &mut DocumentMut, on: bool) {
+    put_setting(doc, "auto_update", toml_edit::value(on), auto_update_note);
+}
+
+fn auto_update_note() -> String {
+    tr!(
+        "# 发现新版本且本机没有正在进行的远程会话时，自动下载并安装更新。在主窗口的设置 → 更新里切换时记下\n",
+        "# Automatically download and install updates when a new version is found and no remote session is active. Saved when you switch it in the main window's Settings → Updates\n"
+    )
 }
 
 /// 写入 `update_channel`（模板里没有：默认正式版。加上时带一段说明）

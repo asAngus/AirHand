@@ -110,6 +110,7 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SET_VERSION: ${{ needs.prepare.outputs.set_version }}
+      AIRHAND_UPDATE_REPO: ${{ github.repository }}
       CANDIDATE_SERVER: ${{ inputs.server || vars.AIRHAND_SERVER || '39.105.40.56:4433' }}
       CANDIDATE_SERVER_FP: ${{ inputs.server_fp || vars.AIRHAND_SERVER_FP || '5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe' }}
     steps:
@@ -170,6 +171,7 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SET_VERSION: ${{ needs.prepare.outputs.set_version }}
+      AIRHAND_UPDATE_REPO: ${{ github.repository }}
       CANDIDATE_SERVER: ${{ inputs.server || vars.AIRHAND_SERVER || '39.105.40.56:4433' }}
       CANDIDATE_SERVER_FP: ${{ inputs.server_fp || vars.AIRHAND_SERVER_FP || '5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe' }}
     steps:

@@ -119,6 +119,8 @@ pub enum ToAgent {
     SetUpdate {
         channel: crate::update::Channel,
         check: bool,
+        #[serde(default)]
+        auto_install: Option<bool>,
     },
     /// 控制台里改的中转服务器设置：写进 config.toml，被控端马上用新的设置重新连接，
     /// 然后在 [`AgentStatus::server`] 里告诉托盘（托盘的控制台随之换过去）。被控端自己再检查一遍
@@ -383,9 +385,15 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
                 tokio::task::spawn_blocking(move || crate::host::terminal::save_allowed(&hub, on))
                     .await;
         }
-        ToAgent::SetUpdate { channel, check } => {
-            let r = tokio::task::spawn_blocking(move || crate::config::save_update(channel, check))
-                .await;
+        ToAgent::SetUpdate {
+            channel,
+            check,
+            auto_install,
+        } => {
+            let r = tokio::task::spawn_blocking(move || {
+                crate::config::save_update_prefs(channel, check, auto_install)
+            })
+            .await;
             match r {
                 Ok(Ok(())) => info!(channel = channel.code(), check, "update settings saved"),
                 Ok(Err(e)) => warn!("can't save the update settings: {e:#}"),

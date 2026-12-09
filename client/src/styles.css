@@ -2346,6 +2346,37 @@ label.row-title {
   align-items: center;
   gap: 8px;
 }
+.server-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.server-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.server-transfer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+.server-transfer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.transfer-preview {
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
 .error-text {
   color: var(--bad);
 }

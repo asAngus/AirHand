@@ -67,6 +67,7 @@ const updates: Updates = {
   openPage: () => invoke<void>("update_open_page"),
   setChannel: (channel) => invoke<void>("update_set_channel", { channel }),
   setAutoCheck: (on) => invoke<void>("update_set_auto_check", { on }),
+  setAutoInstall: (on) => invoke<void>("update_set_auto_install", { on }),
 };
 
 /** 中转服务器的设置（见 src-tauri/src/config.rs 的 set_server）：保存后本机的被控端和控制台用新的设置重新连接 */
@@ -76,6 +77,7 @@ const serverSettings: ServerSettings = {
   getAll: () => invoke<ServersConfig>("servers_config"),
   setAll: (profiles: ServerProfile[]) => invoke<ServersConfig>("set_servers_config", { profiles }),
   forgetTrust: (server: string) => invoke<ServersConfig>("forget_server_trust", { server }),
+  exportFile: (filename: string, content: string) => invoke<string>("save_export_file", { filename, content }),
 };
 
 /** 本机的被控端（见 src-tauri/src/status.rs 的 HostView、lib.rs 的 Action）：状态由 Rust 维护，托盘菜单里的操作也会发 host-changed */

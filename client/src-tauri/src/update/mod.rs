@@ -220,6 +220,9 @@ pub struct UpdateStatus {
     pub channel: Channel,
     /// 自动检查更新
     pub auto_check: bool,
+    /// 发现新版本且本机无正在进行的远程控制时，自动下载并安装更新
+    #[serde(default)]
+    pub auto_install: bool,
     /// 这一份 Airhand 能自己装新版本；不能的话"更新"打开发布页面
     pub can_install: bool,
     #[serde(flatten)]
@@ -253,9 +256,11 @@ pub struct GhAsset {
     pub digest: Option<String>,
 }
 
-/// tag（`v0.4.2`、`v0.4.2-rc.1`）里的版本号
+/// tag（`v0.4.2`、`v0.4.2-rc.1`、`desktop-v0.4.6`）里的版本号
 pub fn parse_tag(tag: &str) -> Option<Version> {
-    Version::parse(tag.trim().strip_prefix('v')?).ok()
+    let t = tag.trim();
+    let ver = t.strip_prefix("desktop-v").or_else(|| t.strip_prefix('v'))?;
+    Version::parse(ver).ok()
 }
 
 /// `sha256:…` → 32 字节
@@ -396,6 +401,21 @@ impl Updater {
         }
     }
 
+    /// 打开、关掉自动下载并安装更新。记进配置文件由调用方做
+    pub fn set_auto_install(&self, on: bool) {
+        let changed = self.hub.send_if_modified(|s| {
+            let changed = s.update.auto_install != on;
+            s.update.auto_install = on;
+            changed
+        });
+        if changed {
+            info!(on, "automatic update install changed");
+            if on && matches!(self.hub.borrow().update.state, UpdateState::Available { .. }) {
+                self.install();
+            }
+        }
+    }
+
     /// 打开发布页面：找到了新版本的话是它的页面
     pub fn open_page(&self) {
         let st = self.hub.borrow().update.clone();
@@ -420,6 +440,7 @@ pub fn initial(target: &Target) -> UpdateStatus {
         current: crate::config::VERSION.to_string(),
         channel: s.update_channel,
         auto_check: s.check_updates,
+        auto_install: s.auto_update,
         can_install: target.can_install(),
         state: UpdateState::Idle,
     }
@@ -542,6 +563,18 @@ impl Worker {
                     Some(release) => UpdateState::Available { release },
                     None => UpdateState::UpToDate,
                 });
+                let should_auto_install = !manual
+                    && self.target.can_install()
+                    && {
+                        let st = self.hub.borrow();
+                        st.update.auto_install
+                            && matches!(st.update.state, UpdateState::Available { .. })
+                            && st.host.controllers.is_empty()
+                    };
+                if should_auto_install {
+                    info!("starting automatic update installation");
+                    self.install();
+                }
             }
             Err(detail) => {
                 warn!("checking for updates failed: {detail}");
@@ -637,7 +670,7 @@ mod tests {
     const SUFFIX: &str = "windows-x64-setup.exe";
 
     fn release(tag: &str, prerelease: bool, with_asset: bool) -> GhRelease {
-        let v = tag.trim_start_matches('v');
+        let v = tag.strip_prefix("desktop-v").unwrap_or_else(|| tag.trim_start_matches('v'));
         let mut assets = vec![GhAsset {
             name: "SHA256SUMS.txt".into(),
             browser_download_url: format!(
@@ -866,12 +899,26 @@ mod tests {
     }
 
     #[test]
+    fn desktop_tag_parses_and_picks_newer() {
+        assert_eq!(
+            parse_tag("desktop-v0.4.7"),
+            Some(Version::parse("0.4.7").unwrap())
+        );
+        let list = vec![
+            release("desktop-v0.4.6", false, true),
+            release("desktop-v0.4.7", false, true),
+        ];
+        assert_eq!(picked(list, Channel::Stable, "0.4.6"), Some("0.4.7".into()));
+    }
+
+    #[test]
     fn status_json() {
         let st = UpdateStatus {
             enabled: true,
             current: "0.4.0".into(),
             channel: Channel::Prerelease,
             auto_check: true,
+            auto_install: true,
             can_install: true,
             state: UpdateState::Failed {
                 problem: UpdateProblem::Network {

@@ -22,7 +22,15 @@ import { hostAction } from "../lib/actions";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
 import { OS } from "../lib/platform";
-import { normalizeFingerprint, validServer } from "../lib/server-config";
+import { saveBlob } from "../lib/files";
+import {
+  mergeServerProfiles,
+  normalizeFingerprint,
+  parseImportedServers,
+  serializeServersJson,
+  serializeServersToml,
+  validServer,
+} from "../lib/server-config";
 import { serverStatus, store, useStore, type SettingsSection } from "../lib/store";
 import { THEMES, setThemePref, useResolvedTheme, useThemePref, type ThemePref } from "../lib/theme";
 import {
@@ -675,6 +683,7 @@ function MultiServerPage() {
   const switching = useStore((s) => s.switchingServer);
   const [cfg, setCfg] = useState<ServersConfig | null>(null);
   const [editingId, setEditingId] = useState<string | "new" | null>(null);
+  const [transferMode, setTransferMode] = useState<"import" | "export" | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -806,7 +815,14 @@ function MultiServerPage() {
                 )}
               </div>
               <div className="row-control server-row-actions">
-                <button className="ghost-btn small" disabled={busy} onClick={() => setEditingId(p.id)}>
+                <button
+                  className="ghost-btn small"
+                  disabled={busy}
+                  onClick={() => {
+                    setTransferMode(null);
+                    setEditingId(p.id);
+                  }}
+                >
                   {t("server.edit")}
                 </button>
                 {profiles.length > 1 && (
@@ -849,10 +865,61 @@ function MultiServerPage() {
             />
           </div>
         ) : (
-          <div className="row">
-            <button className="ghost-btn small" disabled={busy || profiles.length >= 16} onClick={() => setEditingId("new")}>
+          <div className="row server-toolbar">
+            <button
+              className="ghost-btn small"
+              disabled={busy || profiles.length >= 16}
+              onClick={() => {
+                setTransferMode(null);
+                setEditingId("new");
+              }}
+            >
               + {t("server.add")}
             </button>
+            <div className="server-toolbar-right">
+              <button
+                className={`ghost-btn small ${transferMode === "import" ? "active" : ""}`}
+                disabled={busy}
+                onClick={() => {
+                  setEditingId(null);
+                  setTransferMode((m) => (m === "import" ? null : "import"));
+                }}
+              >
+                {t("server.import")}
+              </button>
+              <button
+                className={`ghost-btn small ${transferMode === "export" ? "active" : ""}`}
+                disabled={busy}
+                onClick={() => {
+                  setEditingId(null);
+                  setTransferMode((m) => (m === "export" ? null : "export"));
+                }}
+              >
+                <IconDownload size={14} />
+                {t("server.export")}
+              </button>
+            </div>
+          </div>
+        )}
+        {transferMode === "import" && (
+          <div className="row stack">
+            <ServerImportPanel
+              busy={busy}
+              onCancel={() => setTransferMode(null)}
+              onApply={async (imported, mode) => {
+                const next = mergeServerProfiles(profiles, imported, mode);
+                if (await applyProfiles(next)) setTransferMode(null);
+              }}
+            />
+          </div>
+        )}
+        {transferMode === "export" && (
+          <div className="row stack">
+            <ServerExportPanel
+              profiles={profiles}
+              onClose={() => setTransferMode(null)}
+              onExportFile={settings.exportFile}
+            />
           </div>
         )}
       </Group>
@@ -1044,6 +1111,215 @@ function ServerProfileForm({
   );
 }
 
+function ServerImportPanel({
+  busy,
+  onCancel,
+  onApply,
+}: {
+  busy: boolean;
+  onCancel: () => void;
+  onApply: (imported: ServerProfile[], mode: "merge" | "replace") => Promise<void>;
+}) {
+  const t = useT();
+  const [text, setText] = useState("");
+  const [mode, setMode] = useState<"merge" | "replace">("merge");
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  let parsed: ServerProfile[] | null = null;
+  let parseErr: string | null = null;
+  if (text.trim() !== "") {
+    try {
+      parsed = parseImportedServers(text);
+    } catch (e) {
+      parseErr = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  const onFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setText(content);
+    } catch {
+      // 忽略读取取消
+    }
+  };
+
+  return (
+    <div className="server-transfer">
+      <div className="server-transfer-head">
+        <div>
+          <div className="row-title">{t("server.importTitle")}</div>
+          <div className="row-desc">{t("server.importHint")}</div>
+        </div>
+        <div className="segmented" role="group" aria-label={t("server.importTitle")}>
+          <button type="button" className={mode === "merge" ? "active" : ""} onClick={() => setMode("merge")}>
+            {t("server.importModeMerge")}
+          </button>
+          <button type="button" className={mode === "replace" ? "active" : ""} onClick={() => setMode("replace")}>
+            {t("server.importModeReplace")}
+          </button>
+        </div>
+      </div>
+      <textarea
+        className="text-input mono transfer-preview"
+        rows={6}
+        value={text}
+        placeholder={t("server.importPlaceholder")}
+        spellCheck={false}
+        disabled={busy}
+        onChange={(e) => setText(e.target.value)}
+      />
+      {parseErr && <div className="field-error">{parseErr}</div>}
+      {parsed && (
+        <div className="row-desc">
+          {t("server.importPreview", {
+            n: parsed.length,
+            list: parsed.map((p) => (p.name !== p.server ? `${p.name} (${p.server})` : p.server)).join("、"),
+          })}
+        </div>
+      )}
+      <div className="form-actions">
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".json,.toml,.conf,.txt,application/json,text/plain"
+          className="visually-hidden"
+          onChange={(e) => void onFile(e)}
+        />
+        <button type="button" className="ghost-btn small" disabled={busy} onClick={() => fileRef.current?.click()}>
+          {t("server.importChooseFile")}
+        </button>
+        <span className="spacer" />
+        <button type="button" className="ghost-btn small" disabled={busy} onClick={onCancel}>
+          {t("confirm.cancel")}
+        </button>
+        <button
+          type="button"
+          className="primary-btn small"
+          disabled={busy || !parsed}
+          onClick={() => parsed && void onApply(parsed, mode)}
+        >
+          {t("server.importConfirm")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ServerExportPanel({
+  profiles,
+  onClose,
+  onExportFile,
+}: {
+  profiles: ServerProfileView[];
+  onClose: () => void;
+  onExportFile?: (filename: string, content: string) => Promise<string>;
+}) {
+  const t = useT();
+  const [format, setFormat] = useState<"json" | "toml">("json");
+  const [includeRemembered, setIncludeRemembered] = useState(true);
+  const [copied, setCopied] = useState(false);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
+  const [saveErr, setSaveErr] = useState<string | null>(null);
+
+  const content =
+    format === "json"
+      ? serializeServersJson(profiles, includeRemembered)
+      : serializeServersToml(profiles, includeRemembered);
+  const filename = format === "json" ? "airhand-servers.json" : "airhand-servers.toml";
+
+  const copyText = async () => {
+    try {
+      await navigator.clipboard?.writeText(content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setSaveErr("Clipboard unavailable");
+    }
+  };
+
+  const saveFile = async () => {
+    setSaveErr(null);
+    setSavedPath(null);
+    const picker = window as unknown as {
+      showSaveFilePicker?: (o?: { suggestedName?: string }) => Promise<{
+        createWritable(): Promise<{ write(d: string): Promise<void>; close(): Promise<void> }>;
+      }>;
+    };
+    if (picker.showSaveFilePicker) {
+      try {
+        const handle = await picker.showSaveFilePicker({ suggestedName: filename });
+        const writable = await handle.createWritable();
+        await writable.write(content);
+        await writable.close();
+        setSavedPath(filename);
+        return;
+      } catch (e) {
+        if ((e as { name?: string })?.name === "AbortError") return;
+      }
+    }
+    if (onExportFile) {
+      try {
+        const path = await onExportFile(filename, content);
+        setSavedPath(path);
+        return;
+      } catch (e) {
+        setSaveErr(problemText(toProblem(e)));
+        return;
+      }
+    }
+    saveBlob(new Blob([content], { type: "text/plain;charset=utf-8" }), filename);
+    setSavedPath(filename);
+  };
+
+  return (
+    <div className="server-transfer">
+      <div className="server-transfer-head">
+        <div>
+          <div className="row-title">{t("server.exportTitle")}</div>
+          <div className="row-desc">{t("server.exportHint")}</div>
+        </div>
+        <div className="segmented" role="group" aria-label={t("server.exportTitle")}>
+          <button type="button" className={format === "json" ? "active" : ""} onClick={() => setFormat("json")}>
+            {t("server.exportFormatJson")}
+          </button>
+          <button type="button" className={format === "toml" ? "active" : ""} onClick={() => setFormat("toml")}>
+            {t("server.exportFormatToml")}
+          </button>
+        </div>
+      </div>
+      <label className="connect-check">
+        <input
+          type="checkbox"
+          checked={includeRemembered}
+          onChange={(e) => setIncludeRemembered(e.target.checked)}
+        />
+        <span>{t("server.exportIncludeRemembered")}</span>
+      </label>
+      <textarea className="text-input mono transfer-preview" rows={6} value={content} readOnly spellCheck={false} />
+      {savedPath && <div className="row-desc">{t("server.exportSaved", { path: savedPath })}</div>}
+      {saveErr && <div className="field-error">{saveErr}</div>}
+      <div className="form-actions">
+        <button type="button" className="ghost-btn small" onClick={() => void copyText()}>
+          <IconCopy size={14} />
+          {copied ? t("common.copied") : t("server.exportCopy")}
+        </button>
+        <button type="button" className="primary-btn small" onClick={() => void saveFile()}>
+          <IconDownload size={14} />
+          {t("server.exportSave")}
+        </button>
+        <span className="spacer" />
+        <button type="button" className="ghost-btn small" onClick={onClose}>
+          {t("confirm.cancel")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ───────────────────────── 更新 ─────────────────────────
 
 const CHANNELS: UpdateChannel[] = ["stable", "prerelease"];
@@ -1108,6 +1384,15 @@ function UpdatesPage({ u }: { u: UpdateStatus }) {
           checked={u.autoCheck}
           onChange={(on) => void updates.setAutoCheck(on)}
         />
+        {updates.setAutoInstall && (
+          <ToggleRow
+            title={t("update.autoInstall")}
+            desc={t("update.autoInstallHint")}
+            checked={!!u.autoInstall}
+            disabled={!u.canInstall}
+            onChange={(on) => void updates.setAutoInstall?.(on)}
+          />
+        )}
       </Group>
     </>
   );

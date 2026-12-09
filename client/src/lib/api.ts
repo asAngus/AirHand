@@ -306,6 +306,8 @@ export interface ServerSettings {
   getAll(): Promise<ServersConfig>;
   setAll(profiles: ServerProfile[]): Promise<ServersConfig>;
   forgetTrust(server: string): Promise<ServersConfig>;
+  /** 导出配置/服务器列表文本到下载目录并返回保存路径 */
+  exportFile?(filename: string, content: string): Promise<string>;
 }
 
 /** 更新通道（与 Rust 的 update::Channel 对应）：正式版（默认）/ 也升级到预发布版（-rc.N） */
@@ -334,6 +336,7 @@ export type UpdateStatus = {
   current: string;
   channel: UpdateChannel;
   autoCheck: boolean;
+  autoInstall?: boolean;
   /** 能自己装新版本；不能的话"更新"打开发布页面 */
   canInstall: boolean;
 } & (
@@ -356,6 +359,7 @@ export interface Updates {
   openPage(): Promise<void>;
   setChannel(channel: UpdateChannel): Promise<void>;
   setAutoCheck(on: boolean): Promise<void>;
+  setAutoInstall?(on: boolean): Promise<void>;
 }
 
 /** "我的设备"里的一台：连接过的电脑（与 Rust 端 devices::Device 对应，保存在 config.toml 的 [[device]] 里） */

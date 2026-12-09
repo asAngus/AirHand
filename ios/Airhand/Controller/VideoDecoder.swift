@@ -497,84 +497,90 @@ enum AV1 {
 
     /// av1C（AV1CodecConfigurationRecord）：从序列头 OBU 里读出档次、级别、位深和色度采样
     static func configRecord(sequenceHeaderObu obu: Data) -> Data? {
-        obu.withUnsafeBytes { b -> Data? in
-            guard b.count > 2 else { return nil }
-            let ext = b[0] & 0x04 != 0
-            let hasSize = b[0] & 0x02 != 0
-            var start = 1 + (ext ? 1 : 0)
-            if hasSize { while start < b.count, b[start] & 0x80 != 0 { start += 1 }; start += 1 }
-            guard start < b.count else { return nil }
-            var r = BitReader(UnsafeRawBufferPointer(rebasing: b[start...]))
-            let profile = r.bits(3)
-            _ = r.bits(1) // still_picture
-            let reduced = r.bits(1) == 1
-            var level = 0, tier = 0
-            if reduced {
-                level = r.bits(5)
-            } else {
-                var decoderModel = false
-                var bufferDelayLen = 0
-                if r.bits(1) == 1 { // timing_info_present
-                    _ = r.bits(32); _ = r.bits(32)
-                    if r.bits(1) == 1 { r.uvlc() }
-                    decoderModel = r.bits(1) == 1
-                    if decoderModel {
-                        bufferDelayLen = r.bits(5) + 1
-                        _ = r.bits(32); _ = r.bits(5); _ = r.bits(5)
-                    }
-                }
-                let initialDisplayDelay = r.bits(1) == 1
-                let count = r.bits(5) + 1
-                for i in 0..<count {
-                    _ = r.bits(12)
-                    let l = r.bits(5)
-                    let t = l > 7 ? r.bits(1) : 0
-                    if i == 0 { level = l; tier = t }
-                    if decoderModel, r.bits(1) == 1 { _ = r.bits(bufferDelayLen); _ = r.bits(bufferDelayLen); _ = r.bits(1) }
-                    if initialDisplayDelay, r.bits(1) == 1 { _ = r.bits(4) }
+        guard let header = obu.withUnsafeBytes({ parseConfigHeader($0) }) else { return nil }
+        var out = Data(header)
+        out.append(obu)
+        return out
+    }
+
+    private static func parseConfigHeader(_ b: UnsafeRawBufferPointer) -> [UInt8]? {
+        guard b.count > 2 else { return nil }
+        let ext = b[0] & 0x04 != 0
+        let hasSize = b[0] & 0x02 != 0
+        var start = 1 + (ext ? 1 : 0)
+        if hasSize { while start < b.count, b[start] & 0x80 != 0 { start += 1 }; start += 1 }
+        guard start < b.count else { return nil }
+        var r = BitReader(UnsafeRawBufferPointer(rebasing: b[start...]))
+        let profile = r.bits(3)
+        _ = r.bits(1) // still_picture
+        let reduced = r.bits(1) == 1
+        var level = 0, tier = 0
+        if reduced {
+            level = r.bits(5)
+        } else {
+            var decoderModel = false
+            var bufferDelayLen = 0
+            if r.bits(1) == 1 { // timing_info_present
+                _ = r.bits(32); _ = r.bits(32)
+                if r.bits(1) == 1 { r.uvlc() }
+                decoderModel = r.bits(1) == 1
+                if decoderModel {
+                    bufferDelayLen = r.bits(5) + 1
+                    _ = r.bits(32); _ = r.bits(5); _ = r.bits(5)
                 }
             }
-            let wBits = r.bits(4) + 1
-            let hBits = r.bits(4) + 1
-            _ = r.bits(wBits); _ = r.bits(hBits)
-            if !reduced, r.bits(1) == 1 { _ = r.bits(4); _ = r.bits(3) }
-            _ = r.bits(3) // use_128x128, filter_intra, intra_edge
-            if !reduced {
-                _ = r.bits(4) // interintra, masked, warped, dual_filter
-                let orderHint = r.bits(1) == 1
-                if orderHint { _ = r.bits(2) }
-                var forceScreen = 2
-                if r.bits(1) == 0 { forceScreen = r.bits(1) }
-                if forceScreen > 0, r.bits(1) == 0 { _ = r.bits(1) }
-                if orderHint { _ = r.bits(3) }
+            let initialDisplayDelay = r.bits(1) == 1
+            let count = r.bits(5) + 1
+            for i in 0..<count {
+                _ = r.bits(12)
+                let l = r.bits(5)
+                let t = l > 7 ? r.bits(1) : 0
+                if i == 0 { level = l; tier = t }
+                if decoderModel, r.bits(1) == 1 { _ = r.bits(bufferDelayLen); _ = r.bits(bufferDelayLen); _ = r.bits(1) }
+                if initialDisplayDelay, r.bits(1) == 1 { _ = r.bits(4) }
             }
-            _ = r.bits(3) // superres, cdef, restoration
-            // color_config
-            let high = r.bits(1)
-            var twelve = 0
-            if profile == 2, high == 1 { twelve = r.bits(1) }
-            let mono = profile == 1 ? 0 : r.bits(1)
-            var cp = 2, tc = 2, mc = 2
-            if r.bits(1) == 1 { cp = r.bits(8); tc = r.bits(8); mc = r.bits(8) }
-            var sx = 1, sy = 1, csp = 0
-            if mono == 1 {
-                _ = r.bits(1)
-            } else if cp == 1, tc == 13, mc == 0 {
-                sx = 0; sy = 0
-            } else {
-                _ = r.bits(1) // color_range
-                if profile == 0 { sx = 1; sy = 1 } else if profile == 1 { sx = 0; sy = 0 } else if twelve == 1 {
-                    sx = r.bits(1)
-                    sy = sx == 1 ? r.bits(1) : 0
-                } else { sx = 1; sy = 0 }
-                if sx == 1, sy == 1 { csp = r.bits(2) }
-            }
-            guard !r.overrun else { return nil }
-            var out = Data([0x81, UInt8(profile << 5 | level),
-                            UInt8(tier << 7 | high << 6 | twelve << 5 | mono << 4 | sx << 3 | sy << 2 | csp), 0])
-            out.append(obu)
-            return out
         }
+        let wBits = r.bits(4) + 1
+        let hBits = r.bits(4) + 1
+        _ = r.bits(wBits); _ = r.bits(hBits)
+        if !reduced, r.bits(1) == 1 { _ = r.bits(4); _ = r.bits(3) }
+        _ = r.bits(3) // use_128x128, filter_intra, intra_edge
+        if !reduced {
+            _ = r.bits(4) // interintra, masked, warped, dual_filter
+            let orderHint = r.bits(1) == 1
+            if orderHint { _ = r.bits(2) }
+            var forceScreen = 2
+            if r.bits(1) == 0 { forceScreen = r.bits(1) }
+            if forceScreen > 0, r.bits(1) == 0 { _ = r.bits(1) }
+            if orderHint { _ = r.bits(3) }
+        }
+        _ = r.bits(3) // superres, cdef, restoration
+        // color_config
+        let high = r.bits(1)
+        var twelve = 0
+        if profile == 2, high == 1 { twelve = r.bits(1) }
+        let mono = profile == 1 ? 0 : r.bits(1)
+        var cp = 2, tc = 2, mc = 2
+        if r.bits(1) == 1 { cp = r.bits(8); tc = r.bits(8); mc = r.bits(8) }
+        var sx = 1, sy = 1, csp = 0
+        if mono == 1 {
+            _ = r.bits(1)
+        } else if cp == 1, tc == 13, mc == 0 {
+            sx = 0; sy = 0
+        } else {
+            _ = r.bits(1) // color_range
+            if profile == 0 { sx = 1; sy = 1 } else if profile == 1 { sx = 0; sy = 0 } else if twelve == 1 {
+                sx = r.bits(1)
+                sy = sx == 1 ? r.bits(1) : 0
+            } else { sx = 1; sy = 0 }
+            if sx == 1, sy == 1 { csp = r.bits(2) }
+        }
+        guard !r.overrun else { return nil }
+        let byte1 = UInt8((profile << 5) | level)
+        let highBits = (tier << 7) | (high << 6) | (twelve << 5) | (mono << 4)
+        let chromaBits = (sx << 3) | (sy << 2) | csp
+        let byte2 = UInt8(highBits | chromaBits)
+        return [0x81, byte1, byte2, 0]
     }
 
     struct BitReader {

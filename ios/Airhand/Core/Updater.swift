@@ -39,7 +39,9 @@ struct AppVersion: Comparable, CustomStringConvertible {
 
     init?(_ text: String) {
         var s = Substring(text.trimmingCharacters(in: .whitespaces))
-        if s.hasPrefix("v") { s = s.dropFirst() }
+        if s.hasPrefix("mobile-v") { s = s.dropFirst("mobile-v".count) }
+        else if s.hasPrefix("desktop-v") { s = s.dropFirst("desktop-v".count) }
+        else if s.hasPrefix("v") { s = s.dropFirst() }
         // 构建信息（+xxx）不参与比较
         if let plus = s.firstIndex(of: "+") { s = s[..<plus] }
         var pre: [String] = []
@@ -95,7 +97,7 @@ enum UpdateCheck {
         let pages = "https://github.com/\(repo)/releases/"
         var best: (AppVersion, UpdateRelease)?
         for r in releases where !r.bool("draft") {
-            guard let tag = r.str("tag_name"), tag.hasPrefix("v"), let v = AppVersion(tag) else { continue }
+            guard let tag = r.str("tag_name"), (tag.hasPrefix("mobile-v") || tag.hasPrefix("v")), let v = AppVersion(tag) else { continue }
             let pre = r.bool("prerelease") || v.prerelease
             if (channel == .stable && pre) || v <= current { continue }
             if let b = best, v <= b.0 { continue }
@@ -225,10 +227,10 @@ final class Updater {
         }
     }
 
-    /// 这个通道上的发布：正式版问 GitHub 标成"最新"的那一个，预发布版要最近的 30 个
+    /// 这个通道上的发布：拉取最近的 30 个，筛选出包含 iOS IPA 的对应通道最新版本（兼容 mobile-v 与 v tag）
     private static func releases(_ repo: String, _ channel: UpdateChannel) async throws -> [JSON] {
-        let api = "https://api.github.com/repos/\(repo)/releases"
-        var req = URLRequest(url: URL(string: channel == .stable ? "\(api)/latest" : "\(api)?per_page=30")!)
+        let api = "https://api.github.com/repos/\(repo)/releases?per_page=30"
+        var req = URLRequest(url: URL(string: api)!)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("Airhand/\(AppModel.version) (ios)", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 30

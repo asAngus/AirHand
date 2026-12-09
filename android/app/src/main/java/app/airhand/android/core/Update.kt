@@ -172,7 +172,12 @@ object UpdateCheck {
             val r = releases.optJSONObject(i) ?: continue
             if (r.optBoolean("draft")) continue
             val tag = r.optString("tag_name")
-            val v = tag.takeIf { it.startsWith("v") }?.let { AppVersion.parse(it) } ?: continue
+            val verStr = when {
+                tag.startsWith("mobile-v") -> tag.removePrefix("mobile-v")
+                tag.startsWith("v") -> tag.removePrefix("v")
+                else -> continue
+            }
+            val v = AppVersion.parse(verStr) ?: continue
             val pre = r.optBoolean("prerelease") || v.prerelease
             if ((channel == UpdateChannel.STABLE && pre) || v <= current) continue
             if (best != null && v <= best.first) continue
@@ -367,17 +372,13 @@ class Updater(context: Context, private val settings: SettingsStore) {
         }
     }
 
-    /** 这个通道上的发布：正式版问 GitHub 标成"最新"的那一个，预发布版要最近的 30 个 */
+    /** 这个通道上的发布：最近 30 个里面挑包含 APK 的最新正式版或预发布版（兼容 mobile-v 与 v tag） */
     private fun releases(repo: String, channel: UpdateChannel): JSONArray {
-        val api = "https://api.github.com/repos/$repo/releases"
-        val c = open(if (channel == UpdateChannel.STABLE) "$api/latest" else "$api?per_page=30", "application/vnd.github+json")
+        val api = "https://api.github.com/repos/$repo/releases?per_page=30"
+        val c = open(api, "application/vnd.github+json")
         try {
-            return when (channel) {
-                UpdateChannel.STABLE -> JSONArray().put(JSONObject(c.text(8 shl 20)))
-                UpdateChannel.PRERELEASE -> JSONArray(c.text(8 shl 20))
-            }
+            return JSONArray(c.text(8 shl 20))
         } catch (e: HttpError) {
-            // 还没有正式版
             if (channel == UpdateChannel.STABLE && e.code == 404) return JSONArray()
             throw e
         } finally {

@@ -226,7 +226,9 @@ impl Ctl {
         }
     }
 
-    fn connect(&self, code: &str, opts: ConnectOptions) -> String {
+    fn connect(&self, code: &str, mut opts: ConnectOptions) -> String {
+        // 手机端目前界面未提供“不保留配对”选项，保持永久配对可保存（临时配对码仍由被控端自动不保存）
+        opts.remember_pairing = true;
         let queue = Arc::new(SessionQueue::default());
         let result = rt().block_on(
             self.svc

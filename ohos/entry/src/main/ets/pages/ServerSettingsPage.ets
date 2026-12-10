@@ -333,7 +333,7 @@ struct ServerSettingsPage {
               .fontSize(18)
               .fontWeight(FontWeight.Bold)
               .fontColor('#FFFFFF')
-            Text('支持桌面版导出的 JSON、config.toml（[[servers]]），或每行 host:port / 名称,host:port,指纹')
+            Text('支持桌面版导出的 JSON、config.toml（[[servers]] / [[device]]），或每行 host:port / 名称,host:port,指纹')
               .fontSize(12)
               .fontColor('#8E97AD')
             TextArea({ text: this.importText, placeholder: '粘贴配置文本…' })
@@ -370,12 +370,14 @@ struct ServerSettingsPage {
                 .fontColor('#FFFFFF')
                 .onClick(() => {
                   try {
-                    const count = this.ctl.importServers(this.importText, this.replaceMode);
-                    if (count <= 0) {
-                      promptAction.showToast({ message: '未识别到有效服务器条目' });
+                    const counts = this.ctl.importConfig(this.importText, this.replaceMode);
+                    if (counts.servers <= 0 && counts.devices <= 0) {
+                      promptAction.showToast({ message: '未识别到有效服务器或设备条目' });
                     } else {
                       this.showImport = false;
-                      promptAction.showToast({ message: `已导入 ${count} 条服务器配置` });
+                      promptAction.showToast({
+                        message: `已导入 ${counts.servers} 台服务器、${counts.devices} 台设备`,
+                      });
                     }
                   } catch (e) {
                     promptAction.showToast({ message: '配置解析失败，请检查格式' });

@@ -8,7 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { closeTab, fmtCode, toggleFullscreen } from "../lib/actions";
+import { closeTab, fmtCode, openTerminal, toggleFullscreen } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
@@ -40,6 +40,7 @@ import {
   IconShieldOff,
   IconShrink,
   IconSliders,
+  IconTerminal,
   IconVolume,
   IconVolumeOff,
   IconWarn,
@@ -507,6 +508,18 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </Dropdown>
             )}
           </div>
+
+          {s.hostPlatform !== "android" && s.hostPlatform !== "ios" && (
+            <button
+              className="tb-btn icon"
+              title={t("devices.terminal")}
+              aria-label={t("devices.terminal")}
+              disabled={!live}
+              onClick={() => void openTerminal(s.code, { server: s.server })}
+            >
+              <IconTerminal size={17} />
+            </button>
+          )}
 
           <div className="menu-anchor">
             <button

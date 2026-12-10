@@ -1,0 +1,15 @@
+.build-tools/
+.hvigor/
+.cxx/
+.sign/
+.idea/
+.clang-tidy
+.clangd
+oh_modules/
+oh-package-lock.json5
+local.properties
+entry/.cxx/
+entry/build/
+entry/libs/
+entry/oh_modules/
+entry/oh-package-lock.json5

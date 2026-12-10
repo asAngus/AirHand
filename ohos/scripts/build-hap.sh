@@ -5,6 +5,22 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+DEVECO_CONTENTS="/Applications/DevEco-Studio.app/Contents"
+if [ -d "$DEVECO_CONTENTS" ]; then
+  export DEVECO_SDK_HOME="${DEVECO_SDK_HOME:-$DEVECO_CONTENTS/sdk}"
+  if [ -d "$DEVECO_CONTENTS/jbr/Contents/Home" ] && [ -z "${JAVA_HOME:-}" ]; then
+    export JAVA_HOME="$DEVECO_CONTENTS/jbr/Contents/Home"
+  fi
+  for p in \
+    "$DEVECO_CONTENTS/tools/node/bin" \
+    "$DEVECO_CONTENTS/tools/ohpm/bin" \
+    "$DEVECO_CONTENTS/tools/hvigor/bin" \
+    "$DEVECO_CONTENTS/sdk/default/openharmony/toolchains"; do
+    [ -d "$p" ] && PATH="$p:$PATH"
+  done
+  export PATH
+fi
+
 "$ROOT/scripts/prepare-terminal.sh"
 "$ROOT/scripts/build-native.sh"
 

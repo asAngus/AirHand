@@ -139,15 +139,39 @@ export class AirhandStorage {
 }
 
 interface ImportedServerItem {
+  id?: string;
   name?: string;
   address?: string;
   fingerprint?: string;
   enabled?: boolean;
 }
 
+export interface ImportedDeviceItem {
+  code?: string;
+  name?: string;
+  alias?: string;
+  hostOs?: string;
+  os?: string;
+  hostKey?: string;
+  host_key?: string;
+  resume?: string;
+  server?: string;
+  serverId?: string;
+  mouseMode?: 'touchpad' | 'direct' | 'touch';
+  privacy?: boolean;
+  swapCtrlCommand?: boolean;
+  lastConnectedAt?: number;
+}
+
+export interface ImportedConfigResult {
+  servers: ServerProfile[];
+  devices: ImportedDeviceItem[];
+}
+
 interface ExportedServerPayload {
   version: number;
   servers: ImportedServerItem[];
+  devices?: ImportedDeviceItem[];
 }
 
 export function exportServersJson(servers: ServerProfile[]): string {
@@ -169,13 +193,14 @@ export function exportServersJson(servers: ServerProfile[]): string {
   return JSON.stringify(payload, null, 2);
 }
 
-export function parseImportedServers(raw: string): ServerProfile[] {
+export function parseImportedConfig(raw: string): ImportedConfigResult {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return [];
+    return { servers: [], devices: [] };
   }
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     let items: ImportedServerItem[] = [];
+    let devices: ImportedDeviceItem[] = [];
     if (trimmed.startsWith('[')) {
       items = JSON.parse(trimmed) as ImportedServerItem[];
     } else {
@@ -183,46 +208,76 @@ export function parseImportedServers(raw: string): ServerProfile[] {
       if (Array.isArray(obj.servers)) {
         items = obj.servers;
       }
+      if (Array.isArray(obj.devices)) {
+        devices = obj.devices;
+      }
     }
-    const out: ServerProfile[] = [];
+    const servers: ServerProfile[] = [];
     for (let idx = 0; idx < items.length; idx++) {
       const item = items[idx];
       const addr = (item.address ?? '').trim();
       if (!addr) {
         continue;
       }
-      out.push({
-        id: `srv-${Date.now()}-${idx}`,
+      servers.push({
+        id: (item.id ?? '').trim() || `srv-${Date.now()}-${idx}`,
         name: item.name ?? '',
         address: addr,
         fingerprint: item.fingerprint ?? '',
         enabled: item.enabled !== false,
       });
     }
-    return out;
+    return { servers, devices };
   }
 
-  const out: ServerProfile[] = [];
-  if (trimmed.includes('[[servers]]') || trimmed.includes('server =')) {
-    const blocks = trimmed.split(/\[\[servers\]\]/g);
-    for (let idx = 0; idx < blocks.length; idx++) {
-      const blk = blocks[idx];
+  const servers: ServerProfile[] = [];
+  const devices: ImportedDeviceItem[] = [];
+  if (trimmed.includes('[[servers]]') || trimmed.includes('[[device]]') || trimmed.includes('server =')) {
+    const serverBlocks = trimmed.split(/\[\[servers\]\]/g);
+    for (let idx = 1; idx < serverBlocks.length; idx++) {
+      const blk = serverBlocks[idx].split(/\[\[/)[0].split(/\n\[[^\[]/)[0];
       const addrMatch = /(?:address|server)\s*=\s*"([^"]+)"/.exec(blk);
       if (!addrMatch) {
         continue;
       }
+      const idMatch = /id\s*=\s*"([^"]*)"/.exec(blk);
       const nameMatch = /name\s*=\s*"([^"]*)"/.exec(blk);
       const fpMatch = /(?:fingerprint|server_fp)\s*=\s*"([^"]*)"/.exec(blk);
       const enMatch = /enabled\s*=\s*(true|false)/.exec(blk);
-      out.push({
-        id: `srv-${Date.now()}-${idx}`,
+      servers.push({
+        id: idMatch && idMatch[1].trim() ? idMatch[1].trim() : `srv-${Date.now()}-${idx}`,
         name: nameMatch ? nameMatch[1] : '',
         address: addrMatch[1].trim(),
         fingerprint: fpMatch ? fpMatch[1].trim() : '',
         enabled: enMatch ? enMatch[1] === 'true' : true,
       });
     }
-    return out;
+    const deviceBlocks = trimmed.split(/\[\[device\]\]/g);
+    for (let idx = 1; idx < deviceBlocks.length; idx++) {
+      const blk = deviceBlocks[idx].split(/\[\[/)[0].split(/\n\[[^\[]/)[0];
+      const codeMatch = /code\s*=\s*"([^"]+)"/.exec(blk);
+      if (!codeMatch) {
+        continue;
+      }
+      const nameMatch = /name\s*=\s*"([^"]*)"/.exec(blk);
+      const aliasMatch = /alias\s*=\s*"([^"]*)"/.exec(blk);
+      const osMatch = /os\s*=\s*"([^"]*)"/.exec(blk);
+      const hostKeyMatch = /host_key\s*=\s*"([^"]*)"/.exec(blk);
+      const serverMatch = /server\s*=\s*"([^"]*)"/.exec(blk);
+      const privMatch = /privacy\s*=\s*(true|false)/.exec(blk);
+      const swapMatch = /swap_ctrl_command\s*=\s*(true|false)/.exec(blk);
+      devices.push({
+        code: codeMatch[1].trim(),
+        name: nameMatch ? nameMatch[1] : '',
+        alias: aliasMatch ? aliasMatch[1] : undefined,
+        os: osMatch ? osMatch[1] : '',
+        hostKey: hostKeyMatch ? hostKeyMatch[1].trim() : undefined,
+        server: serverMatch ? serverMatch[1].trim() : undefined,
+        privacy: privMatch ? privMatch[1] === 'true' : false,
+        swapCtrlCommand: swapMatch ? swapMatch[1] === 'true' : false,
+      });
+    }
+    return { servers, devices };
   }
 
   const lines = trimmed.split(/\r?\n/);
@@ -233,7 +288,7 @@ export function parseImportedServers(raw: string): ServerProfile[] {
     }
     const parts = clean.split(',').map((p: string) => p.trim());
     if (parts.length === 1) {
-      out.push({
+      servers.push({
         id: `srv-${Date.now()}-${idx}`,
         name: '',
         address: parts[0],
@@ -241,7 +296,7 @@ export function parseImportedServers(raw: string): ServerProfile[] {
         enabled: true,
       });
     } else {
-      out.push({
+      servers.push({
         id: `srv-${Date.now()}-${idx}`,
         name: parts[0],
         address: parts[1],
@@ -250,5 +305,9 @@ export function parseImportedServers(raw: string): ServerProfile[] {
       });
     }
   }
-  return out;
+  return { servers, devices };
+}
+
+export function parseImportedServers(raw: string): ServerProfile[] {
+  return parseImportedConfig(raw).servers;
 }

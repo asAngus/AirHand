@@ -7,7 +7,6 @@
         "signingConfig": "default",
         "compatibleSdkVersion": "5.1.0(18)",
         "targetSdkVersion": "6.0.0(20)",
-        "compileSdkVersion": "6.0.0(20)",
         "runtimeOS": "HarmonyOS",
         "buildOption": {
           "strictMode": {

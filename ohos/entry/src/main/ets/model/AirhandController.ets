@@ -25,7 +25,7 @@ import {
   ServerRuntimeState,
   SessionStats,
 } from './Types';
-import { AirhandStorage, defaultServers, defaultSettings, exportServersJson, parseImportedServers } from './Storage';
+import { AirhandStorage, defaultServers, defaultSettings, exportServersJson, ImportedDeviceItem, parseImportedConfig } from './Storage';
 import { InputBuilder, RemoteInputEvent } from '../utils/InputProtocol';
 
 const LOG_DOMAIN = 0x0420;
@@ -34,6 +34,16 @@ const LOG_TAG = 'AirhandCtl';
 interface LearnedTrustWire {
   server: string;
   fp: string;
+}
+
+interface ServerHandleChoice {
+  serverId: string;
+  handle: number;
+}
+
+export interface ImportConfigCounts {
+  servers: number;
+  devices: number;
 }
 
 interface LinkSettingsWire {
@@ -427,32 +437,98 @@ export class AirhandController {
   }
 
   importServers(raw: string, replaceAll: boolean): number {
-    const parsed = parseImportedServers(raw);
-    if (parsed.length === 0) {
-      return 0;
+    return this.importConfig(raw, replaceAll).servers;
+  }
+
+  importConfig(raw: string, replaceAll: boolean): ImportConfigCounts {
+    const parsed = parseImportedConfig(raw);
+    const parsedServers = parsed.servers;
+    const parsedDevices = parsed.devices;
+    if (parsedServers.length === 0 && parsedDevices.length === 0) {
+      return { servers: 0, devices: 0 };
     }
-    if (replaceAll) {
-      this.saveServers(parsed);
-      return parsed.length;
-    }
-    const merged: ServerProfile[] = [...this.servers];
-    for (let i = 0; i < parsed.length; i++) {
-      const imp = parsed[i];
-      const idx = merged.findIndex((x) => x.address.trim() === imp.address.trim());
-      if (idx >= 0) {
-        merged[idx] = {
-          id: merged[idx].id,
-          name: imp.name || merged[idx].name,
-          address: imp.address,
-          fingerprint: imp.fingerprint || merged[idx].fingerprint,
-          enabled: imp.enabled,
-        };
+
+    if (parsedServers.length > 0) {
+      if (replaceAll) {
+        this.servers = parsedServers;
       } else {
-        merged.push(imp);
+        const merged: ServerProfile[] = [...this.servers];
+        for (let i = 0; i < parsedServers.length; i++) {
+          const imp = parsedServers[i];
+          const idx = merged.findIndex((x) => x.address.trim() === imp.address.trim());
+          if (idx >= 0) {
+            merged[idx] = {
+              id: merged[idx].id,
+              name: imp.name || merged[idx].name,
+              address: imp.address,
+              fingerprint: imp.fingerprint || merged[idx].fingerprint,
+              enabled: imp.enabled,
+            };
+          } else {
+            merged.push(imp);
+          }
+        }
+        this.servers = merged;
       }
+      this.storage.saveServers(this.servers);
+      this.restartServers();
     }
-    this.saveServers(merged);
-    return parsed.length;
+
+    if (parsedDevices.length > 0) {
+      const nextDevices: SavedDevice[] = replaceAll ? [] : [...this.devices];
+      const baseTs = Date.now();
+      for (let i = 0; i < parsedDevices.length; i++) {
+        const item: ImportedDeviceItem = parsedDevices[i];
+        const cleanCode = CodeHelper.parse(item.code ?? '');
+        if (!cleanCode) {
+          continue;
+        }
+        const srvAddr = (item.server ?? '').trim();
+        let resolvedServerId = (item.serverId ?? '').trim();
+        if (!resolvedServerId && srvAddr) {
+          const byAddr = this.servers.find((s) => s.address.trim() === srvAddr);
+          if (byAddr) {
+            resolvedServerId = byAddr.id;
+          }
+        }
+        if (!resolvedServerId) {
+          const firstEnabled = this.servers.find((s) => s.enabled) ?? this.servers[0];
+          resolvedServerId = firstEnabled ? firstEnabled.id : '';
+        }
+        const displayName = (item.alias ?? '').trim() || (item.name ?? '').trim() || CodeHelper.format(cleanCode);
+        const hostOs = (item.hostOs ?? item.os ?? '').trim();
+        const hostKey = (item.hostKey ?? item.host_key ?? '').trim() || undefined;
+        const resume = (item.resume ?? '').trim() || undefined;
+        const mouseMode: MouseMode = item.mouseMode ?? 'touchpad';
+        const privacy = item.privacy === true;
+        const swapCtrlCommand = item.swapCtrlCommand === true;
+        const lastConnectedAt = typeof item.lastConnectedAt === 'number' ? item.lastConnectedAt : (baseTs - i * 1000);
+
+        const existingIdx = nextDevices.findIndex((d) => d.code === cleanCode && d.serverId === resolvedServerId);
+        const rec: SavedDevice = {
+          code: cleanCode,
+          serverId: resolvedServerId,
+          name: displayName,
+          hostOs,
+          hostKey,
+          resume,
+          mouseMode,
+          privacy,
+          swapCtrlCommand,
+          lastConnectedAt,
+        };
+        if (existingIdx >= 0) {
+          nextDevices[existingIdx] = rec;
+        } else {
+          nextDevices.push(rec);
+        }
+      }
+      this.devices = nextDevices;
+      this.storage.saveDevices(this.devices);
+    }
+
+    this.notify();
+    return { servers: parsedServers.length, devices: parsedDevices.length };
   }
 
   renameDevice(code: string, serverId: string, alias: string): void {
@@ -588,7 +664,7 @@ export class AirhandController {
     }
   }
 
-  pickHandleForServer(preferredServerId?: string): { serverId: string; handle: number } | null {
+  pickHandleForServer(preferredServerId?: string): ServerHandleChoice | null {
     if (preferredServerId && this.handles.has(preferredServerId)) {
       const h = this.handles.get(preferredServerId) ?? 0;
       if (h > 0) {
@@ -728,7 +804,7 @@ export class AirhandController {
 
     try {
       const rawRes = await bridge.ctlCallAsync(sess.handle, JSON.stringify(cmd));
-      if (!this.session || this.session !== sess || sess.phase === 'closed') {
+      if (!this.session || this.session !== sess || (sess.phase as string) === 'closed') {
         return false;
       }
       const parsed = JSON.parse(rawRes) as CallResultWire;

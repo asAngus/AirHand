@@ -50,6 +50,7 @@ export CXX_aarch64_unknown_linux_ohos="$WRAPPER_DIR/ohos-clang++"
 export AR_aarch64_unknown_linux_ohos="$LLVM_BIN/llvm-ar"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$WRAPPER_DIR/ohos-clang"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_AR="$LLVM_BIN/llvm-ar"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_RUSTFLAGS="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_RUSTFLAGS:-} -C link-arg=-Wl,-soname,libairhand_ohos.so"
 
 echo "Building airhand-ohos for aarch64-unknown-linux-ohos using NDK: $NDK_DIR"
 (

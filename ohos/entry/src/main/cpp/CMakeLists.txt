@@ -6,7 +6,10 @@ set(AIRHAND_OHOS_HEADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/inclu
 set(AIRHAND_RUST_SO ${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/${OHOS_ARCH}/libairhand_ohos.so)
 
 add_library(airhand_ohos SHARED IMPORTED)
-set_target_properties(airhand_ohos PROPERTIES IMPORTED_LOCATION ${AIRHAND_RUST_SO})
+set_target_properties(airhand_ohos PROPERTIES
+    IMPORTED_LOCATION ${AIRHAND_RUST_SO}
+    IMPORTED_SONAME "libairhand_ohos.so"
+)
 
 add_library(airhand_bridge SHARED
     video_decoder.cpp

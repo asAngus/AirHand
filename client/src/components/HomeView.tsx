@@ -944,9 +944,9 @@ function DeviceItem({
         </span>
       </span>
       {!editing && (
-        <span className="device-actions">
+        <span className="device-right">
           <button
-            className="icon-btn"
+            className="device-term-btn"
             title={t("devices.terminal")}
             aria-label={t("devices.terminal")}
             disabled={disabled}
@@ -955,30 +955,33 @@ function DeviceItem({
               onTerminal();
             }}
           >
-            <IconTerminal size={14} />
+            <IconTerminal size={13} />
+            <span>{t("connect.terminal")}</span>
           </button>
-          <button
-            className="icon-btn"
-            title={t("devices.rename")}
-            aria-label={t("devices.rename")}
-            onClick={(e) => {
-              e.stopPropagation();
-              onEdit(true);
-            }}
-          >
-            <IconPencil size={13} />
-          </button>
-          <button
-            className="icon-btn"
-            title={t("devices.forget")}
-            aria-label={t("devices.forget")}
-            onClick={(e) => {
-              e.stopPropagation();
-              onForget();
-            }}
-          >
-            <IconClose size={13} />
-          </button>
+          <span className="device-actions">
+            <button
+              className="icon-btn"
+              title={t("devices.rename")}
+              aria-label={t("devices.rename")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onEdit(true);
+              }}
+            >
+              <IconPencil size={13} />
+            </button>
+            <button
+              className="icon-btn"
+              title={t("devices.forget")}
+              aria-label={t("devices.forget")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onForget();
+              }}
+            >
+              <IconClose size={13} />
+            </button>
+          </span>
         </span>
       )}
     </div>

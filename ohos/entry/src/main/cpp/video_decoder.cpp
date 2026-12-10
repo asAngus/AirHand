@@ -6,6 +6,7 @@
 #include <hilog/log.h>
 #include <multimedia/player_framework/native_avbuffer.h>
 #include <multimedia/player_framework/native_avformat.h>
+#include <native_window/external_window.h>
 
 #undef LOG_DOMAIN
 #undef LOG_TAG
@@ -69,6 +70,7 @@ void VideoDecoder::AttachSurface(uint64_t surfaceId) {
     if (window_ != nullptr) {
         OH_NativeWindow_DestroyNativeWindow(window_);
     }
+    OH_NativeWindow_NativeWindowSetScalingModeV2(next, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
     window_ = next;
     frames_.clear();
     needKeyframe_ = true;
@@ -290,14 +292,24 @@ void VideoDecoder::OnStreamChanged(OH_AVCodec *codec, OH_AVFormat *format, void 
     }
     int32_t w = 0;
     int32_t h = 0;
+    int32_t picW = 0;
+    int32_t picH = 0;
     OH_AVFormat_GetIntValue(format, OH_MD_KEY_WIDTH, &w);
     OH_AVFormat_GetIntValue(format, OH_MD_KEY_HEIGHT, &h);
+    OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_PIC_WIDTH, &picW);
+    OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_PIC_HEIGHT, &picH);
+    int32_t outW = picW > 0 ? picW : w;
+    int32_t outH = picH > 0 ? picH : h;
     std::lock_guard<std::mutex> lock(self->mutex_);
     if (self->destroyed_ || self->codec_ != codec) {
         return;
     }
-    if (w > 0 && h > 0 && self->onStats_) {
-        self->onStats_(self->activeCodec_, w, h, MimeForCodec(self->activeCodec_));
+    if (self->window_ != nullptr) {
+        OH_NativeWindow_NativeWindowSetScalingModeV2(self->window_, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
+    }
+    OH_LOG_INFO(LOG_APP, "StreamChanged wh=%{public}dx%{public}d pic=%{public}dx%{public}d", w, h, picW, picH);
+    if (outW > 0 && outH > 0 && self->onStats_) {
+        self->onStats_(self->activeCodec_, outW, outH, MimeForCodec(self->activeCodec_));
     }
 }
 

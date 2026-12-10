@@ -1,0 +1,6 @@
+{
+  "name": "libairhand_bridge.so",
+  "types": "./Index.d.ts",
+  "version": "0.4.7",
+  "description": "Airhand HarmonyOS NAPI/NDK bridge"
+}

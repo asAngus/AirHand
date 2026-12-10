@@ -168,7 +168,7 @@ export class VideoPlayer {
       this.unsupported(this.codec);
       return;
     }
-    if (decoder.decodeQueueSize > 8) { this.reset(); this.options.requestKeyframe(); return; }
+    if (decoder.decodeQueueSize > 12) { this.reset(); this.options.requestKeyframe(); return; }
     if (this.avc && !v.key) data = annexBToAvc(data).data;
     this.chunks++;
     const timestamp = v.seq * 1000;

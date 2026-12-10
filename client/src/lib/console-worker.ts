@@ -14,6 +14,7 @@ import type { Area, EnhanceLevel } from "./enhance";
 import * as media from "./media";
 import { MicEncoder } from "./mic-encoder";
 import { VideoPlayer } from "./video";
+import type { PortFromView, PortToView } from "./view-worker";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -29,6 +30,8 @@ export type ToWorker =
   | { t: "binary"; data: ArrayBuffer }
   /** 一个会话的画面（第 0 路的 canvas）：会话建立时交过来，之后一直在这里绘制 */
   | { t: "view"; id: number; canvas: OffscreenCanvas }
+  /** 独立解码 Worker 通道（每个会话独立解码渲染线程） */
+  | { t: "viewPort"; id: number; port: MessagePort }
   /** 第 stream 路画面的 canvas（多屏）：要看这一路之前交过来 */
   | { t: "canvas"; id: number; stream: number; canvas: OffscreenCanvas }
   | { t: "drop"; id: number }
@@ -122,12 +125,26 @@ class View {
   });
   /** 每一路画面（主线程交过来 canvas 的那几路） */
   readonly screens = new Map<number, Screen>();
+  /** 独立解码 Worker 端口（存在时音视频包零拷贝转交，不在本 Worker 解码渲染） */
+  port: MessagePort | null = null;
+  private keyAt = new Map<number, number>();
   /** 现在显示的连接 */
   chan: Chan | null = null;
 
-  constructor(id: number, canvas: OffscreenCanvas) {
+  constructor(id: number, target: OffscreenCanvas | MessagePort) {
     this.id = id;
-    this.addCanvas(0, canvas);
+    if ("postMessage" in target) {
+      this.port = target;
+      this.port.onmessage = (ev: MessageEvent<PortFromView>) => {
+        if (ev.data.t === "keyframe") this.requestKeyframe(ev.data.stream);
+        else if (ev.data.t === "mic") {
+          const sid = this.chan?.sid;
+          if (sid != null) send(media.micMessage(sid, ev.data.pkt));
+        }
+      };
+    } else {
+      this.addCanvas(0, target);
+    }
   }
 
   /** 第 stream 路画面画在 canvas 上 */
@@ -148,6 +165,7 @@ class View {
 
   /** 新的连接：解码器、缓冲、音画同步的测量都从头开始 */
   reset() {
+    this.port?.postMessage({ t: "reset" } satisfies PortToView);
     for (const s of this.screens.values()) {
       s.video.reset();
       s.seen = false;
@@ -166,9 +184,12 @@ class View {
   requestKeyframe(stream: number) {
     const sid = this.chan?.sid;
     const screen = this.screens.get(stream);
+    if (sid == null || (!screen && !this.port)) return;
     const now = performance.now();
-    if (sid == null || !screen || now - screen.keyAt < KEYFRAME_GAP_MS) return;
-    screen.keyAt = now;
+    const prev = screen ? screen.keyAt : (this.keyAt.get(stream) ?? -Infinity);
+    if (now - prev < KEYFRAME_GAP_MS) return;
+    if (screen) screen.keyAt = now;
+    else this.keyAt.set(stream, now);
     send(JSON.stringify(stream === 0 ? { cmd: "keyframe", sid } : { cmd: "keyframe", sid, stream }));
   }
 
@@ -256,21 +277,28 @@ function onBinary(buf: ArrayBuffer) {
   const view = chan.view;
   switch (media.kind(dv)) {
     case media.VIDEO: {
-      // 收到就确认（编码格式不认识的也确认，然后丢掉），被控端的在途帧控制因此把这一段也算进去。
-      // 还没有 canvas 的路（不应该发生：主线程要看一路之前先交过来）也确认，画面丢掉
+      // 收到就立即确认（哪怕对应独立解码线程还在解码），再零拷贝转交给独立解码线程
       const stream = media.videoStream(dv);
       acksOf(chan, stream).push(dv.getUint32(4, true));
-      const h = media.videoHeader(dv);
-      const screen = view.screens.get(stream);
-      if (h && screen) {
-        screen.seen = true;
-        screen.video.push(h, media.payload(pkt, dv));
+      if (view.port) {
+        view.port.postMessage({ t: "pkt", buf } satisfies PortToView, [buf]);
+      } else {
+        const h = media.videoHeader(dv);
+        const screen = view.screens.get(stream);
+        if (h && screen) {
+          screen.seen = true;
+          screen.video.push(h, media.payload(pkt, dv));
+        }
       }
       break;
     }
     case media.AUDIO: {
-      const a = media.audioHeader(dv);
-      view.audio.push(a.start, a.captureUs, media.payload(pkt, dv));
+      if (view.port) {
+        view.port.postMessage({ t: "pkt", buf } satisfies PortToView, [buf]);
+      } else {
+        const a = media.audioHeader(dv);
+        view.audio.push(a.start, a.captureUs, media.payload(pkt, dv));
+      }
       break;
     }
     case media.CURSOR:
@@ -301,6 +329,7 @@ function unbind(ch: number) {
   for (const a of chan.acks.values()) a.dispose();
   if (chan.view.chan === chan) {
     chan.view.chan = null;
+    chan.view.port?.postMessage({ t: "reset" } satisfies PortToView);
     for (const s of chan.view.screens.values()) s.video.reset();
   }
 }
@@ -323,6 +352,9 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
       return;
     case "view":
       views.set(m.id, new View(m.id, m.canvas));
+      return;
+    case "viewPort":
+      views.set(m.id, new View(m.id, m.port));
       return;
     case "bind":
       bind(m.ch, m.id);
@@ -350,6 +382,8 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
       return;
     case "drop":
       if (view.chan) unbind(view.chan.ch);
+      view.port?.close();
+      view.port = null;
       for (const s of view.screens.values()) s.video.dispose();
       view.audio.setPort(null);
       view.mic.setPort(null);
@@ -382,6 +416,6 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
 
 setInterval(() => {
   for (const v of views.values()) {
-    if (v.chan) post({ t: "stats", id: v.id, decodeMs: v.decodeMs, sync: v.sync.stats() });
+    if (v.chan && !v.port) post({ t: "stats", id: v.id, decodeMs: v.decodeMs, sync: v.sync.stats() });
   }
 }, STATS_MS);

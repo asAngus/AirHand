@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.4.7",
+  "description": "Airhand HarmonyOS entry module",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "libairhand_bridge.so": "file:./src/main/cpp/types/libairhand_bridge"
+  }
+}

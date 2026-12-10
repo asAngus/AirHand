@@ -418,3 +418,37 @@ test("offerImage 发二进制帧 [4, sid, png...]；offerPaths 发控制面调�
   h.text({ type: "reply", id: call.id, ok: null });
   await p;
 });
+
+test("Worker：viewPort 模式下视频/音频包零拷贝转交独立线程，确认包直接在 console-worker 发出且关键帧限流", async () => {
+  const w = workerHarness();
+  w.toWorker({ t: "open", url: "ws://x" });
+  const ws = w.sockets[0];
+  ws.readyState = 1;
+
+  const portMsgs: any[] = [];
+  let closed = false;
+  const port: any = {
+    onmessage: null as ((e: { data: any }) => void) | null,
+    postMessage(m: any) { portMsgs.push(m); },
+    close() { closed = true; },
+  };
+  w.toWorker({ t: "viewPort", id: 2, port });
+  w.toWorker({ t: "bind", ch: 8, id: 2 });
+  assert.deepEqual(portMsgs.map((m) => m.t), ["reset"]);
+
+  const vPkt = packet(8, media.VIDEO, 42);
+  ws.onmessage({ data: vPkt });
+  assert.equal(portMsgs.at(-1).t, "pkt");
+  assert.equal(portMsgs.at(-1).buf, vPkt);
+
+  w.toWorker({ t: "sid", ch: 8, sid: 11 });
+  assert.deepEqual(acks(ws), [[...new Uint8Array(ackMessage(11, 42))]]);
+
+  const sent = () => ws.sent.filter((d: unknown) => typeof d === "string").map((d: string) => JSON.parse(d));
+  port.onmessage({ data: { t: "keyframe", stream: 0 } });
+  port.onmessage({ data: { t: "keyframe", stream: 0 } });
+  assert.deepEqual(sent(), [{ cmd: "keyframe", sid: 11 }]);
+
+  w.toWorker({ t: "drop", id: 2 });
+  assert.equal(closed, true);
+});

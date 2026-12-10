@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Airhand 远程控制端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Airhand 远程控制主页面"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Airhand"
+    }
+  ]
+}

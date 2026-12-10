@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Airhand remote control client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Airhand controller ability"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Airhand"
+    }
+  ]
+}

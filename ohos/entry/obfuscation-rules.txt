@@ -1,0 +1,3 @@
+# Keep ArkTS NAPI bridge names intact
+-keep
+./src/main/cpp/types/libairhand_bridge/Index.d.ts

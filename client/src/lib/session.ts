@@ -89,7 +89,10 @@ export interface EncoderState {
   height: number;
 }
 
-const BACKGROUND_FPS = 5;
+const BACKGROUND_FPS = 1;
+const BACKGROUND_KBPS = 400;
+const GRID_FPS = 12;
+const GRID_KBPS = 2000;
 /** 一个会话最多同时看几个显示器（airhand_proto::MAX_STREAMS） */
 const MAX_STREAMS = 4;
 /** 一个光标形状按几种比例生成的 CSS 留着（主窗口和弹出窗口里的比例可能不一样） */
@@ -1452,11 +1455,13 @@ export class RemoteSession implements GamepadTarget {
   }
 
   setInteractive(v: boolean) {
+    if (this.interactive === v) return;
     this.interactive = v;
     this.input.interactive = v;
     if (!v) this.releaseAll();
     this.syncGamepads();
     this.layout();
+    if (this.visible && !this.popouts.size) this.pushSettings();
   }
 
   updateSettings(s: QualitySettings) {
@@ -1486,7 +1491,13 @@ export class RemoteSession implements GamepadTarget {
     // 不算画质：保存的画质里就算带着也不用
     delete s.drawCursor;
     if (this.input.mode === "game") s.drawCursor = true;
-    if (!this.visible && !this.popouts.size) s.fps = Math.min(s.fps, BACKGROUND_FPS);
+    if (!this.visible && !this.popouts.size) {
+      s.fps = Math.min(s.fps, BACKGROUND_FPS);
+      s.bitrateKbps = Math.min(s.bitrateKbps, BACKGROUND_KBPS);
+    } else if (!this.interactive && !this.foreground && !this.popouts.size && this.hostEl !== null) {
+      s.fps = Math.min(s.fps, GRID_FPS);
+      s.bitrateKbps = Math.min(s.bitrateKbps, GRID_KBPS);
+    }
     return s;
   }
 

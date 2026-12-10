@@ -71,6 +71,8 @@
     try {
       if (window.AirhandAndroid) {
         window.AirhandAndroid.post(s);
+      } else if (window.AirhandOhos) {
+        window.AirhandOhos.post(s);
       } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.airhand) {
         window.webkit.messageHandlers.airhand.postMessage(s);
       }

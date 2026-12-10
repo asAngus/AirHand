@@ -856,3 +856,41 @@ test("对方电脑被标记成 Windows To Go 的提示：不盖住别的提示�
   other.onEvent({ type: "notice", notice: { kind: "windowsToGo" } });
   assert.equal(other.notice?.kind, "noDisplays");
 });
+
+test("后台标签降至 1fps/400kbps，总览网格降帧省解码，回到主控即恢复满画质", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.session;
+  Object.assign(s, {
+    settings: { fps: 60, bitrateKbps: 8000, maxShort: 1080, adaptive: true, codec: "h264" },
+    visible: true,
+    foreground: true,
+    interactive: true,
+    hostEl: { getBoundingClientRect: () => ({ width: 1280, height: 720 }) },
+    view: { ...s.view, requestKeyframe() {} },
+    emit() {},
+    layout() {},
+    releaseAll() {},
+    syncGamepads() {},
+  });
+  await s.start();
+  const sentSettings = () =>
+    h.calls.filter((c) => Array.isArray(c) && c[0] === "settings").map((c) => c[2]);
+
+  // 切到后台标签
+  s.setVisible(false);
+  s.setForeground(false);
+  assert.equal(sentSettings().at(-1).fps, 1);
+  assert.equal(sentSettings().at(-1).bitrateKbps, 400);
+
+  // 切到 GridView 多机总览（visible=true, foreground=false, interactive=false）
+  s.setVisible(true);
+  s.setInteractive(false);
+  assert.equal(sentSettings().at(-1).fps, 12);
+  assert.equal(sentSettings().at(-1).bitrateKbps, 2000);
+
+  // 点进该机器恢复前景交互
+  s.setForeground(true);
+  s.setInteractive(true);
+  assert.equal(sentSettings().at(-1).fps, 60);
+  assert.equal(sentSettings().at(-1).bitrateKbps, 8000);
+});

@@ -31,6 +31,8 @@ import type { AvSyncStats } from "./avsync";
 import type { FromWorker, ToWorker } from "./console-worker";
 import type { Area, EnhanceLevel } from "./enhance";
 import ConsoleWorker from "./console-worker?worker";
+import type { FromViewWorker, ToViewWorker } from "./view-worker";
+import ViewWorker from "./view-worker?worker";
 
 /** 会话的画面在 Worker 里，它告诉主线程的 */
 export interface ViewOutput {
@@ -414,6 +416,37 @@ export class ConsoleLink {
     const id = this.nextView++;
     const offscreen = canvas.transferControlToOffscreen();
     this.views.set(id, out);
+
+    // 每个远控桌面独占一个解码渲染 Worker，避免多台设备共用单线程互相卡顿与阻塞确认包
+    if (typeof ViewWorker === "function" && typeof MessageChannel === "function") {
+      const worker = new ViewWorker();
+      const ch = new MessageChannel();
+      worker.onmessage = (e: MessageEvent<FromViewWorker>) => this.onWorker(e.data);
+      const postView = (m: ToViewWorker, transfer: Transferable[] = []) => worker.postMessage(m, transfer);
+      postView({ t: "init", id, canvas: offscreen, port: ch.port1 }, [offscreen, ch.port1]);
+      this.post({ t: "viewPort", id, port: ch.port2 }, [ch.port2]);
+      return {
+        id,
+        setSync: (on) => postView({ t: "sync", on }),
+        setAudio: (port) => postView({ t: "audio", port }, port ? [port] : []),
+        setMic: (port) => postView({ t: "mic", port }, port ? [port] : []),
+        audioClock: (hostUs, localMs, appliedMs) =>
+          postView({ t: "clock", hostUs, at: performance.timeOrigin + localMs, appliedMs }),
+        requestKeyframe: () => postView({ t: "keyframe" }),
+        addCanvas: (stream, c) => {
+          const off = c.transferControlToOffscreen();
+          postView({ t: "canvas", stream, canvas: off }, [off]);
+        },
+        setLayout: (stream, area, enhance) => postView({ t: "layout", stream, area, enhance }),
+        dispose: () => {
+          this.views.delete(id);
+          this.post({ t: "drop", id });
+          postView({ t: "dispose" });
+          worker.terminate();
+        },
+      };
+    }
+
     this.post({ t: "view", id, canvas: offscreen }, [offscreen]);
     return {
       id,
@@ -424,9 +457,9 @@ export class ConsoleLink {
       audioClock: (hostUs, localMs, appliedMs) =>
         this.post({ t: "clock", id, hostUs, at: performance.timeOrigin + localMs, appliedMs }),
       requestKeyframe: () => this.post({ t: "keyframe", id }),
-      addCanvas: (stream, canvas) => {
-        const offscreen = canvas.transferControlToOffscreen();
-        this.post({ t: "canvas", id, stream, canvas: offscreen }, [offscreen]);
+      addCanvas: (stream, c) => {
+        const off = c.transferControlToOffscreen();
+        this.post({ t: "canvas", id, stream, canvas: off }, [off]);
       },
       setLayout: (stream, area, enhance) => this.post({ t: "layout", id, stream, area, enhance }),
       dispose: () => {

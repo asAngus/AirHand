@@ -2,7 +2,7 @@
 //! 或控制台被锁屏/安全策略限制返回 `0x80070005` `E_ACCESSDENIED`）时通过 `BitBlt` 采集桌面。
 
 use std::ffi::c_void;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use airhand_proto::session::{CursorShape, DisplayInfo};
 use anyhow::{Context, Result, anyhow, bail};
@@ -57,7 +57,7 @@ unsafe extern "system" fn enum_monitor(
 }
 
 fn monitors() -> Vec<Monitor> {
-    let mut list = Vec::new();
+    let mut list: Vec<Monitor> = Vec::new();
     let ptr = (&raw mut list) as isize;
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(enum_monitor), LPARAM(ptr));
@@ -261,8 +261,12 @@ impl Capturer for GdiCapturer {
         drop(screen);
 
         let mut update = CaptureUpdate::default();
-        if self.first || self.dib_slice() != self.prev_buf.as_slice() {
-            self.prev_buf.copy_from_slice(self.dib_slice());
+        // SAFETY: `self.dib_bits` holds `width * height * 4` bytes until `DrawIconEx` below.
+        let dib = unsafe {
+            std::slice::from_raw_parts(self.dib_bits, self.width as usize * self.height as usize * 4)
+        };
+        if self.first || dib != self.prev_buf.as_slice() {
+            self.prev_buf.copy_from_slice(dib);
             let mut frame = pool.checkout(self.width, self.height);
             std::sync::Arc::get_mut(&mut frame)
                 .expect("unique frame")

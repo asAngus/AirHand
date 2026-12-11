@@ -282,6 +282,8 @@ export default {
   "connect.manageServers": "配置服务器",
   "connect.terminal": "终端",
   "connect.terminalTip": "不传画面，只在对方电脑上开一个命令行终端（适合运行 claude、codex、pi 这类程序）",
+  "connect.tunnel": "端口映射",
+  "connect.tunnelTip": "不传画面，把对方电脑（或内网）的 TCP 端口映射到本地（例如 5900 VNC、22 SSH、3306 数据库）",
   "connect.privacy": "连接后自动开启隐私屏",
   "connect.privacyTip": "连上后对方电脑的所有物理显示器都会全屏显示屏保（或黑屏），只有你看得见桌面，并在我的设备里记住此开关",
 
@@ -299,6 +301,7 @@ export default {
   "devices.open": "已打开",
   "devices.known": "我的设备：{name}",
   "devices.terminal": "打开终端（不传画面）",
+  "devices.tunnel": "端口映射（不传画面）",
 
   // 画质预设
   "preset.saver": "省流",
@@ -392,7 +395,9 @@ export default {
   "session.download": "下载",
   "session.downloading": "正在下载 {pct}%",
   "session.filesOffered": "已放进对方的剪贴板，到对方那里粘贴即可",
-  "session.dropFiles": "松开鼠标，放进对方的剪贴板",
+  "session.filesSending": "正在准备并粘贴文件…",
+  "session.filesPasted": "已粘贴到目标目录",
+  "session.dropFiles": "松开鼠标，直接粘贴到当前目录",
   "session.sound": "声音",
   "session.soundMuted": "声音（已静音）",
   "session.playSound": "播放远程声音",
@@ -476,6 +481,30 @@ export default {
   "terminal.error.tooMany": "开的终端太多了，先关掉几个",
   "terminal.error.expired": "要接回的终端已经不在了",
   "terminal.error.spawnFailed": "启动 shell 失败：{detail}",
+
+  // 端口映射（不传画面，见 lib/tunnel.ts）
+  "tunnel.label": "端口映射",
+  "tunnel.short": "端口",
+  "tunnel.title": "端口映射（TCP 隧道）",
+  "tunnel.desc": "将对方电脑（或对方能访问的内网地址）端口映射到本地端口，直接用本地 VNC / SSH / 浏览器 / 数据库客户端连接（端到端加密，支持直连与中转）",
+  "tunnel.bindAddr": "本地监听地址",
+  "tunnel.localOnly": "仅本机",
+  "tunnel.lanAccess": "局域网",
+  "tunnel.localPort": "本地端口（0 为随机）",
+  "tunnel.remoteHost": "远端目标主机",
+  "tunnel.remotePort": "远端目标端口",
+  "tunnel.add": "添加映射",
+  "tunnel.empty": "还没有端口映射规则，在上方输入端口（例如 5900）并点击“添加映射”即可直接访问",
+  "tunnel.statusListening": "监听中",
+  "tunnel.statusError": "出错",
+  "tunnel.statusPaused": "已暂停",
+  "tunnel.statusWaiting": "等待连接",
+  "tunnel.activeConns": "当前连接 {n}",
+  "tunnel.copyAddr": "复制地址",
+  "tunnel.copied": "已复制",
+  "tunnel.pause": "暂停",
+  "tunnel.enable": "启用",
+  "tunnel.remove": "删除规则",
 
   // 声音 / 音画同步提示
   "audio.muted": "已静音，被控端停止采集声音",

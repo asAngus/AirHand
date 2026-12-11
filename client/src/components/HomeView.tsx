@@ -15,6 +15,7 @@ import {
   hostAction,
   openSession,
   openTerminal,
+  openTunnel,
   renameDevice,
   resetDraft,
   restoreDevice,
@@ -38,6 +39,7 @@ import {
   IconShield,
   IconShieldOff,
   IconTerminal,
+  IconTunnel,
   IconWarn,
 } from "./Icons";
 
@@ -511,8 +513,18 @@ function ConnectCard() {
     });
   };
 
+  /** 打开端口映射（不传画面，见 lib/tunnel.ts） */
+  const connectTunnel = () => {
+    if (!ready || busy || !online || !api.tunnelAdd) return;
+    void openTunnel(code, {
+      pairing: pairingReady ? pairing : null,
+      server: selectedServer,
+      rememberPairing: known ? true : rememberPairing,
+    });
+  };
+
   /** 回车：接着最近一次的连法（要配对码时输完配对码按回车） */
-  const enter = () => (draft.terminal ? connectTerminal() : connect());
+  const enter = () => (draft.tunnel ? connectTunnel() : draft.terminal ? connectTerminal() : connect());
 
   return (
     <section className="card connect-card" aria-labelledby="connect-title">
@@ -721,7 +733,7 @@ function ConnectCard() {
 
       <div className="card-actions">
         <button className="primary-btn large" disabled={!ready || busy || !online} onClick={connect}>
-          {busy && !draft.terminal && <span className="spinner" />}
+          {busy && !draft.terminal && !draft.tunnel && <span className="spinner" />}
           <span>{busy ? t("connect.busy") : !online ? t("connect.waitServer") : t("connect.go")}</span>
         </button>
         {busy ? (
@@ -729,11 +741,19 @@ function ConnectCard() {
             {t("connect.cancel")}
           </button>
         ) : (
-          // 只想跑命令行程序：不传画面，开一个终端
-          <button className="ghost-btn large" disabled={!ready || !online} title={t("connect.terminalTip")} onClick={connectTerminal}>
-            <IconTerminal size={17} />
-            <span>{t("connect.terminal")}</span>
-          </button>
+          <>
+            {/* 只想跑命令行程序：不传画面，开一个终端 */}
+            <button className="ghost-btn large" disabled={!ready || !online} title={t("connect.terminalTip")} onClick={connectTerminal}>
+              <IconTerminal size={17} />
+              <span>{t("connect.terminal")}</span>
+            </button>
+            {api.kind === "desktop" && api.tunnelAdd && (
+              <button className="ghost-btn large" disabled={!ready || !online} title={t("connect.tunnelTip")} onClick={connectTunnel}>
+                <IconTunnel size={17} />
+                <span>{t("tunnel.short")}</span>
+              </button>
+            )}
+          </>
         )}
       </div>
     </section>
@@ -847,6 +867,7 @@ function MyDevices() {
               editing={editing === key}
               onOpen={() => openDevice(d)}
               onTerminal={() => void openTerminal(d.code, { server: d.server ?? null })}
+              onTunnel={api.kind === "desktop" && api.tunnelAdd ? () => void openTunnel(d.code, { server: d.server ?? null }) : undefined}
               onEdit={(on) => setEditing(on ? key : null)}
               onForget={() => {
                 forgetDevice(d.code, d.server);
@@ -869,6 +890,7 @@ function DeviceItem({
   editing,
   onOpen,
   onTerminal,
+  onTunnel,
   onEdit,
   onForget,
 }: {
@@ -880,6 +902,7 @@ function DeviceItem({
   editing: boolean;
   onOpen: () => void;
   onTerminal: () => void;
+  onTunnel?: () => void;
   onEdit: (on: boolean) => void;
   onForget: () => void;
 }) {
@@ -958,6 +981,21 @@ function DeviceItem({
             <IconTerminal size={13} />
             <span>{t("connect.terminal")}</span>
           </button>
+          {onTunnel && (
+            <button
+              className="device-term-btn"
+              title={t("devices.tunnel")}
+              aria-label={t("devices.tunnel")}
+              disabled={disabled}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTunnel();
+              }}
+            >
+              <IconTunnel size={13} />
+              <span>{t("tunnel.short")}</span>
+            </button>
+          )}
           <span className="device-actions">
             <button
               className="icon-btn"

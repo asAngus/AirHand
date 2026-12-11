@@ -236,11 +236,15 @@ pub enum Call {
     OfferFiles {
         sid: u32,
         items: Vec<FileEntry>,
+        #[serde(default)]
+        wait_ready: bool,
     },
     /// 桌面控制台把拖放到窗口里的本地路径公告给被控端（仅桌面版允许）
     OfferPaths {
         sid: u32,
         paths: Vec<std::path::PathBuf>,
+        #[serde(default)]
+        wait_ready: bool,
     },
     /// 回答服务的 `fileList`
     FileListed {
@@ -276,6 +280,25 @@ pub enum Call {
     RemoteClose {
         sid: u32,
         file: u32,
+    },
+    /// 新增端口映射规则：在本地绑定 `local_host:local_port`，转发到对端可访问的 `remote_host:remote_port`
+    TunnelAdd {
+        sid: u32,
+        #[serde(default)]
+        local_host: Option<String>,
+        local_port: u16,
+        #[serde(default)]
+        remote_host: String,
+        remote_port: u16,
+    },
+    /// 移除端口映射规则
+    TunnelRemove {
+        sid: u32,
+        rule: u32,
+    },
+    /// 查询当前会话的端口映射列表
+    TunnelList {
+        sid: u32,
     },
     /// 对会话的操作（输入、画质……）
     #[serde(untagged)]
@@ -887,18 +910,46 @@ impl Console {
                 return;
             }
             Call::Ping => Ok(Value::Null),
-            Call::OfferFiles { sid, items } => {
+            Call::OfferFiles {
+                sid,
+                items,
+                wait_ready,
+            } => {
                 let files = ConsoleFiles {
                     link: self.local.clone(),
                     items,
                     known: Mutex::default(),
                 };
-                self.resolve_sid(sid).and_then(|(svc, svc_sid)| {
-                    svc.offer_files(svc_sid, Arc::new(files))
-                        .map(|()| Value::Null)
-                })
+                if !wait_ready {
+                    self.resolve_sid(sid).and_then(|(svc, svc_sid)| {
+                        svc.offer_files(svc_sid, Arc::new(files))
+                            .map(|()| Value::Null)
+                    })
+                } else {
+                    let (svc, svc_sid) = match self.resolve_sid(sid) {
+                        Ok(s) => s,
+                        Err(e) => return self.out.reply(req.id, Err(e)),
+                    };
+                    let out = self.out.clone();
+                    self.tasks.spawn(async move {
+                        let r = svc
+                            .offer_files_ready(
+                                svc_sid,
+                                Arc::new(files),
+                                std::time::Duration::from_secs(15),
+                            )
+                            .await
+                            .map(|ready| serde_json::json!({ "ready": ready }));
+                        out.reply(req.id, r);
+                    });
+                    return;
+                }
             }
-            Call::OfferPaths { sid, paths } => {
+            Call::OfferPaths {
+                sid,
+                paths,
+                wait_ready,
+            } => {
                 if self.clipboard.is_none() {
                     return self.out.reply(
                         req.id,
@@ -911,17 +962,29 @@ impl Console {
                 };
                 let out = self.out.clone();
                 self.tasks.spawn(async move {
-                    let r = tokio::task::spawn_blocking(move || crate::files::LocalFs::new(&paths))
-                        .await
-                        .map_err(Problem::failed)
-                        .and_then(|local| {
-                            if local.is_empty() {
-                                Ok(Value::Null)
-                            } else {
-                                svc.offer_files(svc_sid, Arc::new(local))
-                                    .map(|()| Value::Null)
-                            }
-                        });
+                    let local =
+                        tokio::task::spawn_blocking(move || crate::files::LocalFs::new(&paths))
+                            .await
+                            .map_err(Problem::failed);
+                    let r = match local {
+                        Ok(local) if local.is_empty() => Ok(if wait_ready {
+                            serde_json::json!({ "ready": false })
+                        } else {
+                            Value::Null
+                        }),
+                        Ok(local) if wait_ready => svc
+                            .offer_files_ready(
+                                svc_sid,
+                                Arc::new(local),
+                                std::time::Duration::from_secs(15),
+                            )
+                            .await
+                            .map(|ready| serde_json::json!({ "ready": ready })),
+                        Ok(local) => svc
+                            .offer_files(svc_sid, Arc::new(local))
+                            .map(|()| Value::Null),
+                        Err(e) => Err(e),
+                    };
                     out.reply(req.id, r);
                 });
                 return;
@@ -1026,6 +1089,41 @@ impl Console {
                 self.remote.lock().unwrap().remove(&(sid, file));
                 Ok(Value::Null)
             }
+            Call::TunnelAdd {
+                sid,
+                local_host,
+                local_port,
+                remote_host,
+                remote_port,
+            } => {
+                if self.clipboard.is_none() {
+                    return self.out.reply(
+                        req.id,
+                        Err(Problem::failed("port forwarding requires desktop console")),
+                    );
+                }
+                let (svc, svc_sid) = match self.resolve_sid(sid) {
+                    Ok(s) => s,
+                    Err(e) => return self.out.reply(req.id, Err(e)),
+                };
+                let out = self.out.clone();
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .tunnel_add(svc_sid, local_host, local_port, remote_host, remote_port)
+                        .await
+                        .and_then(|rule| serde_json::to_value(rule).map_err(Problem::failed));
+                    out.reply(req.id, r);
+                });
+                return;
+            }
+            Call::TunnelRemove { sid, rule } => self
+                .resolve_sid(sid)
+                .and_then(|(svc, svc_sid)| svc.tunnel_remove(svc_sid, rule))
+                .map(|removed| serde_json::json!({ "removed": removed })),
+            Call::TunnelList { sid } => self
+                .resolve_sid(sid)
+                .and_then(|(svc, svc_sid)| svc.tunnel_list(svc_sid))
+                .and_then(|rules| serde_json::to_value(rules).map_err(Problem::failed)),
             Call::Session(mut c) => match self.resolve_sid(c.sid()) {
                 Ok((svc, svc_sid)) => {
                     c.set_sid(svc_sid);

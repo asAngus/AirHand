@@ -79,6 +79,7 @@ mod link;
 mod queue;
 mod receiver;
 mod session;
+mod tunnel;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -115,6 +116,7 @@ use crate::{Problem, ServerState};
 pub use link::{Established, establish};
 pub use receiver::{FromHost, HostReceiver};
 pub use session::{NoticeView, SessionEvent, SessionUi, UiClosed};
+pub use tunnel::TunnelRuleStatus;
 
 /// 桌面版检查本机剪贴板变化的间隔
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
@@ -124,7 +126,7 @@ const BULK_QUEUE: usize = 4;
 /// 麦克风的声音包最多排着这么多个没发出去（约 320 ms），再多就丢：本来就是数据报
 const MIC_QUEUE: usize = 16;
 /// 本机刚公告了文件时，输入最多扣住这么久等被控端放好（见 [`ControllerService::command`] 的输入）
-const HOLD_INPUT: Duration = Duration::from_secs(1);
+const HOLD_INPUT: Duration = Duration::from_secs(3);
 
 /// 发给被控端的文件消息（见 [`crate::files::Peer`]）：控制通道上的经命令队列，大块通道上的（公告、列表）经大块通道。
 /// 会话结束时（[`Files::close`]）放开它们
@@ -433,6 +435,8 @@ struct SessionHandle {
     held: Arc<Mutex<Option<VecDeque<ControllerMsg>>>>,
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取，见 [`ControllerService::remote_files`]）
     remote: Arc<Mutex<Option<RemoteOffer>>>,
+    /// 端口映射转发
+    tunnels: Arc<tunnel::SessionTunnels>,
 }
 
 /// 一个会话的麦克风
@@ -641,6 +645,8 @@ impl ControllerService {
             }
             Frontend::Browser => (session::Mode::Browser, None),
         };
+        let (tunnel_tx, tunnel_rx) = mpsc::unbounded_channel();
+        let tunnels = tunnel::SessionTunnels::new(tx.clone(), tunnel_tx);
         let io = session::SessionIo {
             control: link.control,
             bulk: (link.bulk.0, bulk_rx, link.bulk.1),
@@ -658,6 +664,7 @@ impl ControllerService {
             mic: (grant.session_id, mic_rx, link.mic),
             files: (files.clone(), files_task),
             remote: remote.clone(),
+            tunnels: (tunnels.clone(), tunnel_rx),
         };
         let registration = link.registration;
         let inner = self.inner.clone();
@@ -684,6 +691,7 @@ impl ControllerService {
                 files,
                 held: Arc::default(),
                 remote,
+                tunnels,
             },
         );
         info!(sid, code, host = %grant.host_name, %safety, "session established");
@@ -870,6 +878,24 @@ impl ControllerService {
         Ok(())
     }
 
+    /// 公告文件并等待对方确认放好（拖放直接粘贴到目标目录用）
+    pub async fn offer_files_ready(
+        &self,
+        sid: u32,
+        provider: Arc<dyn Provider>,
+        wait: Duration,
+    ) -> Result<bool, Problem> {
+        let files = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            if s.files.offer(provider).is_none() {
+                return Ok(false);
+            }
+            s.files.clone()
+        };
+        Ok(files.await_ready(wait).await)
+    }
+
     /// 界面这边复制或粘贴了图片（PNG 字节）：登记并经大块通道通知被控端通过文件通道拉取。
     pub fn offer_image(&self, sid: u32, png: Bytes) -> Result<(), Problem> {
         if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE {
@@ -939,9 +965,43 @@ impl ControllerService {
         Ok(())
     }
 
+    /// 在本地绑定监听端口并转发到对端可访问的 `remote_host:remote_port`
+    pub async fn tunnel_add(
+        &self,
+        sid: u32,
+        local_host: Option<String>,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<TunnelRuleStatus, Problem> {
+        let tunnels = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            s.tunnels.clone()
+        };
+        tunnels
+            .add_rule(local_host, local_port, remote_host, remote_port)
+            .await
+    }
+
+    /// 移除本地端口映射规则并关闭该规则的所有代理连接
+    pub fn tunnel_remove(&self, sid: u32, id: u32) -> Result<bool, Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        Ok(s.tunnels.remove_rule(id))
+    }
+
+    /// 列出当前会话的端口映射规则及流量统计
+    pub fn tunnel_list(&self, sid: u32) -> Result<Vec<TunnelRuleStatus>, Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        Ok(s.tunnels.list_rules())
+    }
+
     /// 断开会话（[`Command::Disconnect`]）
     pub fn disconnect(&self, sid: u32) {
         if let Some(s) = self.inner.sessions.lock().unwrap().remove(&sid) {
+            s.tunnels.close();
             let _ = s.tx.send(queue::input(vec![InputEvent::ReleaseAll]));
             // 给写任务一点时间把"释放按键"发出去
             let task = s.task;

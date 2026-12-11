@@ -18,6 +18,8 @@ markPlatform();
 
 /** 远程终端的标签页（和 xterm.js 一起用到时才加载，见 lib/actions.ts 的 openTerminal） */
 const TerminalView = lazy(() => import("./components/TerminalView").then((m) => ({ default: m.TerminalView })));
+/** 端口映射的标签页（见 lib/actions.ts 的 openTunnel） */
+const TunnelView = lazy(() => import("./components/TunnelView").then((m) => ({ default: m.TunnelView })));
 
 export function App() {
   // 语言切换时整个界面重新渲染
@@ -142,6 +144,10 @@ function Main() {
         ) : active?.kind === "terminal" ? (
           <Suspense fallback={null}>
             <TerminalView key={active.id} s={active} />
+          </Suspense>
+        ) : active?.kind === "tunnel" ? (
+          <Suspense fallback={null}>
+            <TunnelView key={active.id} s={active} />
           </Suspense>
         ) : active ? (
           <SessionView key={active.id} s={active} />

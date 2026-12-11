@@ -20,6 +20,7 @@ import type {
   ServerState,
   SessionEvent,
   SessionInfo,
+  TunnelRuleStatus,
 } from "./api";
 import { FILE_ERRORS, type LocalFiles } from "./files";
 
@@ -495,10 +496,15 @@ export class ConsoleLink {
 
   // ───────────────────────── 剪贴板里的文件（见 files.ts） ─────────────────────────
 
-  async offerFiles(sid: number, files: LocalFiles): Promise<void> {
+  async offerFiles(sid: number, files: LocalFiles, waitReady = false): Promise<boolean> {
     this.local.push(files);
     while (this.local.length > KEEP_LOCAL) this.local.shift();
-    await this.call<void>("offerFiles", { sid, items: files.items() });
+    const r = await this.call<{ ready?: boolean } | null>("offerFiles", {
+      sid,
+      items: files.items(),
+      ...(waitReady ? { waitReady: true } : {}),
+    });
+    return Boolean(r?.ready);
   }
 
   async offerImage(sid: number, png: Uint8Array): Promise<void> {
@@ -511,8 +517,13 @@ export class ConsoleLink {
     this.post({ t: "binary", data: buf }, [buf]);
   }
 
-  async offerPaths(sid: number, paths: string[]): Promise<void> {
-    await this.call<void>("offerPaths", { sid, paths });
+  async offerPaths(sid: number, paths: string[], waitReady = false): Promise<boolean> {
+    const r = await this.call<{ ready?: boolean } | null>("offerPaths", {
+      sid,
+      paths,
+      ...(waitReady ? { waitReady: true } : {}),
+    });
+    return Boolean(r?.ready);
   }
 
   async remoteList(sid: number, clip: number, path: string[], recursive: boolean): Promise<FileEntry[]> {
@@ -553,6 +564,22 @@ export class ConsoleLink {
 
   remoteClose(sid: number, file: number) {
     if (this.connected) this.post({ t: "send", text: JSON.stringify({ cmd: "remoteClose", sid, file }) });
+  }
+
+  async tunnelAdd(
+    sid: number,
+    rule: { localHost?: string; localPort: number; remoteHost: string; remotePort: number },
+  ): Promise<TunnelRuleStatus> {
+    return this.call<TunnelRuleStatus>("tunnelAdd", { sid, ...rule });
+  }
+
+  async tunnelRemove(sid: number, id: number): Promise<boolean> {
+    const r = await this.call<{ removed?: boolean }>("tunnelRemove", { sid, rule: id });
+    return Boolean(r?.removed);
+  }
+
+  async tunnelList(sid: number): Promise<TunnelRuleStatus[]> {
+    return this.call<TunnelRuleStatus[]>("tunnelList", { sid });
   }
 
   /** 对会话的操作。输入这类高频消息不等回复 */

@@ -28,6 +28,7 @@ pub mod queue;
 pub mod session;
 mod streams;
 pub mod terminal;
+mod tunnel;
 mod write;
 
 use std::future::Future;

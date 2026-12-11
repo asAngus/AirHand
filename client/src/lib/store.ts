@@ -19,9 +19,10 @@ import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
 import { DEFAULT_PRESET, type PresetId } from "./presets";
 import type { RemoteSession } from "./session";
 import type { TerminalSession } from "./terminal";
+import type { TunnelSession } from "./tunnel";
 
-/** 一个标签里的连接：桌面（画面）或者终端（见 terminal.ts） */
-export type Session = RemoteSession | TerminalSession;
+/** 一个标签里的连接：桌面（画面）、终端（terminal.ts）或者端口映射（tunnel.ts） */
+export type Session = RemoteSession | TerminalSession | TunnelSession;
 
 /** 桌面会话（多屏总览、弹出窗口、画面的设置只管它们） */
 export const isDesktop = (s: Session): s is RemoteSession => s.kind === "desktop";
@@ -46,6 +47,8 @@ export interface Draft {
   privacy: boolean;
   /** 最近一次连的是终端（要配对码时按回车接着开终端） */
   terminal: boolean;
+  /** 最近一次连的是端口映射 */
+  tunnel: boolean;
   busy: boolean;
   /** 保存类型而不是文字：切换语言后错误提示也跟着变 */
   error: Problem | null;
@@ -57,6 +60,7 @@ export interface Recent {
   name: string;
   server?: string | null;
   settings: QualitySettings | null;
+  kind?: "desktop" | "terminal" | "tunnel";
 }
 
 /**
@@ -168,6 +172,7 @@ export const emptyDraft = (): Draft => ({
   rememberPairing: false,
   privacy: false,
   terminal: false,
+  tunnel: false,
   busy: false,
   error: null,
 });
@@ -354,7 +359,10 @@ export const store = {
       view: s.id,
       draft: { ...emptyDraft(), preset: state.draft.preset, server: state.draft.server },
       recent: state.recent.filter(
-        (r) => r.code !== s.code || (r.server ?? null) !== (s.server ?? null) || (r.settings === null) !== (s.kind === "terminal"),
+        (r) =>
+          r.code !== s.code ||
+          (r.server ?? null) !== (s.server ?? null) ||
+          (r.kind ?? (r.settings ? "desktop" : "terminal")) !== s.kind,
       ),
     }),
   /** 关闭会话标签（断开连接）。和浏览器一样，关掉当前标签后显示右边的，没有就显示左边的 */
@@ -368,9 +376,12 @@ export const store = {
     const keepRecent = s.rememberPairing || state.devices.some((d) => d.code === s.code && (d.server ?? null) === (s.server ?? null));
     const recent = keepRecent
       ? [
-          { code: s.code, name: s.hostName, server: s.server, settings },
+          { code: s.code, name: s.hostName, server: s.server, settings, kind: s.kind },
           ...state.recent.filter(
-            (r) => r.code !== s.code || (r.server ?? null) !== (s.server ?? null) || (r.settings === null) !== (settings === null),
+            (r) =>
+              r.code !== s.code ||
+              (r.server ?? null) !== (s.server ?? null) ||
+              (r.kind ?? (r.settings ? "desktop" : "terminal")) !== s.kind,
           ),
         ].slice(0, MAX_RECENT)
       : state.recent;

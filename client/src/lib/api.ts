@@ -587,7 +587,21 @@ export type SessionEvent =
   | { type: "terminalExited"; term: number; code: number | null }
   /** 终端开不了、接不回来 */
   | { type: "terminalFailed"; term: number; error: TermError; detail: string | null }
+  /** 端口映射规则与实时流量更新 */
+  | { type: "tunnelState"; rules: TunnelRuleStatus[] }
   | { type: "closed"; reason: Problem; retry: boolean };
+
+export interface TunnelRuleStatus {
+  id: number;
+  localHost: string;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+  active: number;
+  txBytes: number;
+  rxBytes: number;
+  lastError: string | null;
+}
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
 
@@ -730,15 +744,24 @@ export interface Backend {
    * 剪贴板里的文件（见 files.ts）。这里复制的文件（粘贴到画面上、拖到画面上的）公告给被控端，它粘贴时才来取
    * （由 `files` 读）；桌面版的本机剪贴板由 Rust 端自己同步，只有拖放走这里
    */
-  offerFiles(sid: number, files: LocalFiles): Promise<void>;
+  offerFiles(sid: number, files: LocalFiles, waitReady?: boolean): Promise<boolean>;
   /** 粘贴或发送剪贴板图片（PNG 字节）到被控端剪贴板 */
   offerImage(sid: number, png: Uint8Array): Promise<void>;
   /** 桌面版：把拖放到窗口的本机路径公告给被控端 */
-  offerPaths?(sid: number, paths: string[]): Promise<void>;
+  offerPaths?(sid: number, paths: string[], waitReady?: boolean): Promise<boolean>;
   /** 桌面版：监听拖文件进入/离开窗口 */
   onDesktopDrag?(cb: (dragging: boolean) => void): () => void;
-  /** 桌面版：监听文件拖放到窗口 */
-  onDesktopDrop?(cb: (paths: string[]) => void): () => void;
+  /** 桌面版：监听文件拖放到窗口（含逻辑坐标，用于拖放直接粘贴到目标目录） */
+  onDesktopDrop?(cb: (drop: { paths: string[]; x?: number; y?: number }) => void): () => void;
+  /** 桌面版：新增本地端口映射 */
+  tunnelAdd?(
+    sid: number,
+    rule: { localHost?: string; localPort: number; remoteHost: string; remotePort: number },
+  ): Promise<TunnelRuleStatus>;
+  /** 桌面版：移除本地端口映射 */
+  tunnelRemove?(sid: number, id: number): Promise<boolean>;
+  /** 桌面版：查询当前会话的端口映射 */
+  tunnelList?(sid: number): Promise<TunnelRuleStatus[]>;
   /** 被控端复制的文件（clipboardFiles 事件）：列出目录 */
   remoteList(sid: number, clip: number, path: string[], recursive: boolean): Promise<FileEntry[]>;
   /** 被控端复制的文件：从 offset 开始最多读 len 字节（`file` 是这边选的编号，一个文件一个；读完了 remoteClose） */

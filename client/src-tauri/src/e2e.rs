@@ -443,8 +443,10 @@ async fn e2e_roundtrip() {
             }
             // 这个测试不插手柄，不会有震动
             HostMsg::Rumble { .. } => panic!("rumble without a gamepad"),
-            // 桌面会话里不开终端
-            HostMsg::Terminal(_) => panic!("a terminal message in a desktop session"),
+            // 桌面会话里不开终端/端口转发
+            HostMsg::Terminal(_) | HostMsg::Tunnel(_) => {
+                panic!("a terminal or tunnel message in a desktop session")
+            }
             HostMsg::Notice(notice) => {
                 println!("提示: {notice:?}");
                 match notice.expect("同一个版本的提示都认识") {

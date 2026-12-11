@@ -741,8 +741,8 @@ impl Platform for Desktop {
                 self.presence.confirmed(self.session_id);
                 self.screens.set_privacy(on);
             }
-            // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
-            Request::Terminal(_) => {}
+            // 终端与端口映射请求由会话自己处理（见 airhand_link::host::{terminal, tunnel}），到不了这里
+            Request::Terminal(_) | Request::Tunnel(_) => {}
             Request::Mic(enabled) => {
                 self.mic.wanted = enabled;
                 if enabled && self.mic.lease.is_none() {

@@ -36,7 +36,9 @@ use tracing::{info, warn};
 use super::queue::Outbox;
 use super::streams::{Admitted, ControllerReceiver, HostStreams, Writer};
 use super::terminal::{SessionTerms, TermHost};
+use super::tunnel::SessionTunnels;
 use airhand_proto::terminal::TermRequest;
+use airhand_proto::tunnel::TunnelRequest;
 
 /// 画面确认交给谁（[`Platform::acks`]）：桌面版是每一路画面的 [`crate::flow::Flow`]（[`Flows`]），Android 是画面分发。
 /// 在读任务里调用：要快，不能等什么。`stream` 是第几路画面（见 `airhand_proto::session` 的"多屏"），
@@ -161,6 +163,8 @@ pub enum Request {
     Privacy(bool),
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
+    /// 端口映射转发请求：会话自己处理（[`super::tunnel`]），不会到平台
+    Tunnel(TunnelRequest),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：
@@ -385,6 +389,7 @@ where
         .then(|| platform.terminals())
         .flatten()
         .map(|host| host.session(admitted.key, session_id, out.clone()));
+    let mut tunnels = SessionTunnels::new(session_id, out.clone(), gate.terminal());
     let result = drive(
         session_id,
         &admitted,
@@ -394,10 +399,12 @@ where
         &mut kick,
         &mut io.writer,
         &mut terms,
+        &mut tunnels,
         &|| started.notify_one(),
     )
     .await;
     // 先停掉还拿着发送端的东西，写任务才能把排着的（例如 Bye）发完
+    tunnels.close();
     if let Some(t) = &mut terms {
         t.suspend();
     }
@@ -423,6 +430,7 @@ async fn drive<P: Platform>(
     kick: &mut watch::Receiver<ByeReason>,
     writer: &mut Writer,
     terms: &mut Option<SessionTerms>,
+    tunnels: &mut SessionTunnels,
     started: &(dyn Fn() + Sync),
 ) -> Result<()> {
     // 本机用户可能在端到端握手期间已经点了断开，不能先开始采集再处理这个通知。
@@ -479,6 +487,7 @@ async fn drive<P: Platform>(
                         Some(t) => t.handle(r).await,
                         None => super::terminal::unavailable(out, &r),
                     },
+                    Some(Request::Tunnel(r)) => tunnels.handle(r).await,
                     Some(req) => platform.request(req).await?,
                 }
             }
@@ -641,6 +650,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let _bulk = _bulk;
             let mut writer = Writer(OwnedTask(tokio::spawn(std::future::pending())));
+            let mut tunnels = SessionTunnels::new(7, out.clone(), true);
             drive(
                 7,
                 &admitted(admission),
@@ -650,6 +660,7 @@ mod tests {
                 &mut kick_rx,
                 &mut writer,
                 &mut None,
+                &mut tunnels,
                 &|| {},
             )
             .await

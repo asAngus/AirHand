@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::receiver::{FromHost, HostReceiver};
+use super::tunnel::{SessionTunnels, TunnelRuleStatus};
 use crate::audio::Bundler;
 use crate::merge::Video;
 use crate::paths::{DatagramSender, Paths};
@@ -336,6 +337,8 @@ pub enum SessionEvent {
         error: TermError,
         detail: Option<String>,
     },
+    /// 端口映射列表和流量变化
+    TunnelState { rules: Vec<TunnelRuleStatus> },
     /// `retry=false` 表示对方主动断开，不应自动重连
     Closed { reason: Problem, retry: bool },
 }
@@ -518,6 +521,11 @@ pub(super) struct SessionIo {
     pub files: (Files, OwnedTask<()>),
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取）
     pub remote: Arc<std::sync::Mutex<Option<RemoteOffer>>>,
+    /// 端口映射转发控制器与状态推送
+    pub tunnels: (
+        Arc<SessionTunnels>,
+        mpsc::UnboundedReceiver<Vec<TunnelRuleStatus>>,
+    ),
 }
 
 /// 会话的直连任务（[`crate::direct::controller`]）：被控端发来的候选地址交给它
@@ -560,6 +568,7 @@ pub(super) async fn run(
         mic: (session_id, mut mic_rx, mut mic_sealer),
         files: (files, _files_task),
         remote,
+        tunnels: (tunnels, mut tunnel_rx),
     } = io;
     let mut file_notices = files.notices();
     let notices_ui = ui.clone();
@@ -569,6 +578,13 @@ pub(super) async fn run(
                 name: n.name,
                 error: n.error,
             });
+        }
+        std::future::pending::<()>().await
+    };
+    let tunnel_ui = ui.clone();
+    let tunnel_events = async move {
+        while let Some(rules) = tunnel_rx.recv().await {
+            let _ = tunnel_ui.event(SessionEvent::TunnelState { rules });
         }
         std::future::pending::<()>().await
     };
@@ -621,6 +637,7 @@ pub(super) async fn run(
     let on_direct = video_direct.clone();
     let video_stats = recv.video_stats();
     let reporter_feedback = feedback.clone();
+    let reader_tunnels = tunnels.clone();
     let reader = async move {
         let mut cursor = super::cursor::CursorReceiver::default();
         // 每个终端被拆开的半个 UTF-8 字符（见 utf8_chunk）
@@ -947,6 +964,8 @@ pub(super) async fn run(
                 }
                 // 对方版本新增的终端消息：跳过
                 HostMsg::Terminal(None) => {}
+                HostMsg::Tunnel(Some(e)) => reader_tunnels.handle_event(e),
+                HostMsg::Tunnel(None) => {}
             }
         }
         #[allow(unreachable_code)]
@@ -1099,12 +1118,14 @@ pub(super) async fn run(
         () = direct => Ok(()),
         () = mic => Ok(()),
         () = notices => Ok(()),
+        () = tunnel_events => Ok(()),
         () = pads => Ok(()),
         r = writer => r.and(Err(Problem::SessionEnded.into())),
         r = bulk_writer => r.and(Err(Problem::SessionEnded.into())),
     };
     // 停下给到一半的、取到一半的（本机剪贴板里留着的公告之后再读也只是失败）
     files.close();
+    tunnels.close();
     let reason = match result {
         Ok(()) => Problem::SessionEnded,
         Err(e) => Problem::from_error(e, Problem::failed),

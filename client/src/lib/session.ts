@@ -1201,6 +1201,17 @@ export class RemoteSession implements GamepadTarget {
     return out;
   }
 
+  /** 指针（屏幕坐标）是否真的落在主窗口某一路画面之内 */
+  private hitCanvas(x: number, y: number): { x: number; y: number; stream: number } | null {
+    for (const i of this.mainStreams) {
+      const rect = this.canvases[i]?.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+        return this.locate(x, y);
+      }
+    }
+    return null;
+  }
+
   /** 指针（屏幕坐标）在主窗口里的第几路画面上的哪里：落在缝里、外面时是最近的那一路的边上 */
   private locate(x: number, y: number): { x: number; y: number; stream: number } {
     const main = this.mainStreams;
@@ -1695,6 +1706,47 @@ export class RemoteSession implements GamepadTarget {
       this.emit();
     });
     return true;
+  }
+
+  /** 拖放到画面某一点：等对方剪贴板就绪后自动点击该位置并粘贴到目标目录 */
+  async dropAndPaste(
+    target: { paths: string[] } | { files: LocalFiles },
+    clientX?: number,
+    clientY?: number,
+  ): Promise<"pasted" | "offered" | "none"> {
+    if (this.sid === null || !this.clipboardSync) return "none";
+    if ("paths" in target && (target.paths.length === 0 || !api.offerPaths)) return "none";
+    const hit = clientX != null && clientY != null ? this.hitCanvas(clientX, clientY) : null;
+    const canAutoPaste = () => this.state === "live" && this.interactive && this.mouseMode !== "game";
+    const waitReady = hit !== null && canAutoPaste();
+    let ready = false;
+    try {
+      ready = "paths" in target
+        ? await api.offerPaths!(this.sid, target.paths, waitReady)
+        : await api.offerFiles(this.sid, target.files, waitReady);
+    } catch (e) {
+      this.notice = { kind: "filesUnsupported" };
+      console.warn("can't offer the dropped files", e);
+      this.emit();
+      return "none";
+    }
+    if (!waitReady || !ready || hit === null || !canAutoPaste() || this.sid === null) {
+      return "offered";
+    }
+    this.focus();
+    this.enqueue(
+      [
+        { type: "mouseMove", x: hit.x, y: hit.y, stream: hit.stream },
+        { type: "mouseButton", button: "left", down: true },
+        { type: "mouseButton", button: "left", down: false },
+      ],
+      true,
+    );
+    await new Promise<void>((r) => setTimeout(r, 80));
+    if (this.state === "live" && this.sid !== null) {
+      this.sendCombo(this.hostPlatform === "mac" ? ["MetaLeft", "KeyV"] : ["ControlLeft", "KeyV"]);
+    }
+    return "pasted";
   }
 
   /** 网页版：在用户点击操作内把对方复制的图片写入浏览器剪贴板或下载保存 */

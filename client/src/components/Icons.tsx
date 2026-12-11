@@ -315,6 +315,15 @@ export const IconLink = (p: P) =>
       <path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1" />
     </>,
   );
+/** 端口映射 / 网络转发（不传画面，把远程端口映射到本地） */
+export const IconTunnel = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M5 8h11M13 5l3 3-3 3" />
+      <path d="M19 16H8M11 13l-3 3 3 3" />
+    </>,
+  );
 
 // 窗口按钮：细线图标（10×10），与 Windows 11 的标题栏按钮一致
 function win(children: React.ReactNode) {

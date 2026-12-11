@@ -281,11 +281,13 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
         ControllerMsg::Privacy { on } => Request::Privacy(on),
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
-        // 直连的回答交给直连任务，剪贴板里的文件和图片交给 Files（都在读任务里）；对方版本新增的终端消息跳过
+        ControllerMsg::Tunnel(Some(t)) => Request::Tunnel(t),
+        // 直连的回答交给直连任务，剪贴板里的文件和图片交给 Files（都在读任务里）；对方版本新增的终端或端口映射消息跳过
         ControllerMsg::Direct(_)
         | ControllerMsg::Files(_)
         | ControllerMsg::ClipboardImage { .. }
-        | ControllerMsg::Terminal(None) => {
+        | ControllerMsg::Terminal(None)
+        | ControllerMsg::Tunnel(None) => {
             return None;
         }
     })

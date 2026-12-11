@@ -416,7 +416,44 @@ test("offerImage 发二进制帧 [4, sid, png...]；offerPaths 发控制面调�
   const call = h.sent().at(-1);
   assert.deepEqual(call, { id: call.id, cmd: "offerPaths", sid: 9, paths: ["/tmp/a.png"] });
   h.text({ type: "reply", id: call.id, ok: null });
-  await p;
+  assert.equal(await p, false);
+
+  const pw = h.link.offerPaths(9, ["/tmp/b.png"], true);
+  const callW = h.sent().at(-1);
+  assert.deepEqual(callW, { id: callW.id, cmd: "offerPaths", sid: 9, paths: ["/tmp/b.png"], waitReady: true });
+  h.text({ type: "reply", id: callW.id, ok: { ready: true } });
+  assert.equal(await pw, true);
+
+  const ta = h.link.tunnelAdd(9, { localHost: "127.0.0.1", localPort: 5900, remoteHost: "127.0.0.1", remotePort: 5900 });
+  const callTa = h.sent().at(-1);
+  assert.deepEqual(callTa, {
+    id: callTa.id,
+    cmd: "tunnelAdd",
+    sid: 9,
+    localHost: "127.0.0.1",
+    localPort: 5900,
+    remoteHost: "127.0.0.1",
+    remotePort: 5900,
+  });
+  const rule = {
+    id: 1,
+    localHost: "127.0.0.1",
+    localPort: 5900,
+    remoteHost: "127.0.0.1",
+    remotePort: 5900,
+    active: 0,
+    txBytes: 0,
+    rxBytes: 0,
+    lastError: null,
+  };
+  h.text({ type: "reply", id: callTa.id, ok: rule });
+  assert.deepEqual(await ta, rule);
+
+  const tr = h.link.tunnelRemove(9, 1);
+  const callTr = h.sent().at(-1);
+  assert.deepEqual(callTr, { id: callTr.id, cmd: "tunnelRemove", sid: 9, rule: 1 });
+  h.text({ type: "reply", id: callTr.id, ok: { removed: true } });
+  assert.equal(await tr, true);
 });
 
 test("Worker：viewPort 模式下视频/音频包零拷贝转交独立线程，确认包直接在 console-worker 发出且关键帧限流", async () => {

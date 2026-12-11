@@ -8,7 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { closeTab, fmtCode, openTerminal, toggleFullscreen } from "../lib/actions";
+import { closeTab, fmtCode, openTerminal, openTunnel, toggleFullscreen } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
@@ -41,6 +41,7 @@ import {
   IconShrink,
   IconSliders,
   IconTerminal,
+  IconTunnel,
   IconVolume,
   IconVolumeOff,
   IconWarn,
@@ -240,21 +241,33 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
   const live = s.state === "live";
 
+  const runDrop = useCallback(
+    (target: { paths: string[] } | { files: LocalFiles }, x?: number, y?: number) => {
+      const pending = setTimeout(() => setToast(t("session.filesSending")), 250);
+      void s.dropAndPaste(target, x, y).then((outcome) => {
+        clearTimeout(pending);
+        if (outcome === "pasted") setToast(t("session.filesPasted"));
+        else if (outcome === "offered") setToast(t("session.filesOffered"));
+      });
+    },
+    [s, setToast],
+  );
+
   useEffect(() => {
     if (!live || !api.onDesktopDrag || !api.onDesktopDrop) {
       setDropping(false);
       return;
     }
     const unDrag = api.onDesktopDrag((dragging) => setDropping(dragging));
-    const unDrop = api.onDesktopDrop((paths) => {
+    const unDrop = api.onDesktopDrop(({ paths, x, y }) => {
       setDropping(false);
-      if (s.offerPaths(paths)) setToast(t("session.filesOffered"));
+      runDrop({ paths }, x, y);
     });
     return () => {
       unDrag();
       unDrop();
     };
-  }, [live, s]);
+  }, [live, runDrop]);
 
   const sendClipboardImage = async () => {
     if (!api.localClipboardImage) return;
@@ -510,15 +523,28 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
 
           {s.hostPlatform !== "android" && s.hostPlatform !== "ios" && (
-            <button
-              className="tb-btn icon"
-              title={t("devices.terminal")}
-              aria-label={t("devices.terminal")}
-              disabled={!live}
-              onClick={() => void openTerminal(s.code, { server: s.server })}
-            >
-              <IconTerminal size={17} />
-            </button>
+            <>
+              <button
+                className="tb-btn icon"
+                title={t("devices.terminal")}
+                aria-label={t("devices.terminal")}
+                disabled={!live}
+                onClick={() => void openTerminal(s.code, { server: s.server })}
+              >
+                <IconTerminal size={17} />
+              </button>
+              {api.kind === "desktop" && api.tunnelAdd && (
+                <button
+                  className="tb-btn icon"
+                  title={t("devices.tunnel")}
+                  aria-label={t("devices.tunnel")}
+                  disabled={!live}
+                  onClick={() => void openTunnel(s.code, { server: s.server })}
+                >
+                  <IconTunnel size={17} />
+                </button>
+              )}
+            </>
           )}
 
           <div className="menu-anchor">
@@ -814,7 +840,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           e.preventDefault();
           setDropping(false);
           const files = LocalFiles.fromDataTransfer(e.dataTransfer);
-          if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
+          if (files) runDrop({ files }, e.clientX, e.clientY);
         }}
       >
         <CanvasHost s={s} interactive={s.state === "live"} />

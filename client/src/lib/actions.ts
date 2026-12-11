@@ -5,6 +5,7 @@ import { OS } from "./platform";
 import { RemoteSession } from "./session";
 import { emptyDraft, isDesktop, store, type Session } from "./store";
 import type { TerminalSession } from "./terminal";
+import type { TunnelSession } from "./tunnel";
 
 export { fmtCode } from "./devices";
 
@@ -87,11 +88,16 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   }
 }
 
-/**
- * 在控制码为 `code` 的电脑上开一个远程终端（不传画面，见 terminal.ts），在主页上显示进度和错误，连上后打开一个终端标签。
- * 同一台电脑可以开好几个终端（每个标签一个）
- */
-export async function openTerminal(code: string, opts: OpenOptions = {}): Promise<void> {
+async function openLightSession<T extends TerminalSession | TunnelSession>(
+  kind: "terminal" | "tunnel",
+  code: string,
+  opts: OpenOptions,
+  create: (
+    saved: SavedDevice | undefined,
+    server: string | null,
+    rememberPairing: boolean,
+  ) => Promise<T>,
+): Promise<void> {
   const st = store.get();
   if (st.draft.busy) return;
   if (st.view !== "home") store.setView("home");
@@ -103,12 +109,17 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
     st.servers.find((srv) => srv.state.state === "connected")?.server ??
     null;
   const rememberPairing = opts.rememberPairing ?? !!saved;
-  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: true, server });
-  // 终端（xterm.js）用到时才加载：不开终端的不用多下载它
-  let s: TerminalSession;
+  store.patchDraft({
+    digits: code.split(""),
+    busy: true,
+    error: null,
+    terminal: kind === "terminal",
+    tunnel: kind === "tunnel",
+    server,
+  });
+  let s: T;
   try {
-    const { TerminalSession } = await import("./terminal");
-    s = new TerminalSession(code, saved, opts.pairing, server, rememberPairing);
+    s = await create(saved, server, rememberPairing);
   } catch (e) {
     store.patchDraft({ busy: false, error: toProblem(e) });
     return;
@@ -121,11 +132,11 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
       return;
     }
     store.add(s);
-    const shouldRemember = (sess: TerminalSession) =>
+    const shouldRemember = (sess: T) =>
       sess.rememberPairing || !!findSavedDevice(store.get().devices, sess.code, sess.server);
-    if (s.sid !== null && shouldRemember(s)) rememberTerminal(s);
-    s.onConnected = (sess) => {
-      if (shouldRemember(sess)) rememberTerminal(sess);
+    if (s.sid !== null && shouldRemember(s)) rememberLightSession(s);
+    s.onConnected = () => {
+      if (shouldRemember(s)) rememberLightSession(s);
     };
   } catch (e) {
     s.dispose();
@@ -133,6 +144,28 @@ export async function openTerminal(code: string, opts: OpenOptions = {}): Promis
   } finally {
     if (pending === s) pending = null;
   }
+}
+
+/**
+ * 在控制码为 `code` 的电脑上开一个远程终端（不传画面，见 terminal.ts），在主页上显示进度和错误，连上后打开一个终端标签。
+ * 同一台电脑可以开好几个终端（每个标签一个）
+ */
+export async function openTerminal(code: string, opts: OpenOptions = {}): Promise<void> {
+  return openLightSession("terminal", code, opts, async (saved, server, rememberPairing) => {
+    const { TerminalSession } = await import("./terminal");
+    return new TerminalSession(code, saved, opts.pairing, server, rememberPairing);
+  });
+}
+
+/**
+ * 打开到控制码为 `code` 的电脑的端口映射标签（不传画面，见 tunnel.ts）。
+ */
+export async function openTunnel(code: string, opts: OpenOptions = {}): Promise<void> {
+  if (!api.tunnelAdd) return;
+  return openLightSession("tunnel", code, opts, async (saved, server, rememberPairing) => {
+    const { TunnelSession } = await import("./tunnel");
+    return new TunnelSession(code, saved, opts.pairing, server, rememberPairing);
+  });
 }
 
 /** 放弃主页上正在进行的连接 */
@@ -153,6 +186,7 @@ export function reopenLast() {
   const r = store.get().recent[0];
   if (!r) return;
   if (r.settings) void openSession(r.code, r.settings, { server: r.server ?? null });
+  else if (r.kind === "tunnel") void openTunnel(r.code, { server: r.server ?? null });
   else void openTerminal(r.code, { server: r.server ?? null });
 }
 
@@ -227,8 +261,8 @@ export function rememberSession(s: RemoteSession) {
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
 
-/** 终端连上了：同样记下这台电脑（画质、鼠标模式这些桌面的偏好不动） */
-function rememberTerminal(s: TerminalSession) {
+/** 终端 / 端口映射连上了：同样记下这台电脑（画质、鼠标模式这些桌面的偏好不动） */
+function rememberLightSession(s: TerminalSession | TunnelSession) {
   const seen = {
     code: s.code,
     name: s.hostName,

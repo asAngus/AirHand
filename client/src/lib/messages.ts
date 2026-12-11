@@ -83,6 +83,7 @@ export function sessionStateText(s: Session): string {
   switch (s.state) {
     case "live": {
       if (s.kind === "terminal") return `${t("terminal.label")} · ${s.rttMs != null ? Math.round(s.rttMs) : "—"} ms`;
+      if (s.kind === "tunnel") return `${t("tunnel.label")} · ${s.rttMs != null ? Math.round(s.rttMs) : "—"} ms`;
       return `${Math.round(s.stats.fps)} fps · ${s.stats.rttMs != null ? Math.round(s.stats.rttMs) : "—"} ms`;
     }
     case "reconnecting":

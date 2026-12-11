@@ -109,8 +109,13 @@ class DesktopConsole extends ConsoleLink implements Backend {
     return unlistenLater(listen<boolean>("desktop-file-drag", (e) => cb(e.payload)));
   }
 
-  onDesktopDrop(cb: (paths: string[]) => void) {
-    return unlistenLater(listen<string[]>("desktop-file-drop", (e) => cb(e.payload)));
+  onDesktopDrop(cb: (drop: { paths: string[]; x?: number; y?: number }) => void) {
+    return unlistenLater(
+      listen<{ paths: string[]; x: number; y: number } | string[]>("desktop-file-drop", (e) => {
+        const p = e.payload;
+        cb(Array.isArray(p) ? { paths: p } : p);
+      }),
+    );
   }
 
   loadDevices() {

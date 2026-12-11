@@ -178,6 +178,7 @@ use crate::SessionLane;
 use crate::cbor::open_enum;
 use crate::files::FileMsg;
 use crate::terminal::{TermEvent, TermRequest};
+use crate::tunnel::{TunnelEvent, TunnelRequest};
 
 /// 被控端 → 控制端。变体的编号是线上的类型，不能改、不能复用。走哪条通道见模块说明
 #[derive(Encode, Decode, Debug, Clone)]
@@ -288,6 +289,9 @@ pub enum HostMsg {
         #[n(1)]
         size: u64,
     },
+    /// 端口映射转发事件（见 [`crate::tunnel`]）。不认识的是 `None`：跳过
+    #[n(19)]
+    Tunnel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TunnelEvent>),
 }
 
 open_enum! {
@@ -412,7 +416,8 @@ impl HostMsg {
             | HostMsg::Privacy { .. }
             | HostMsg::Gamepad { .. }
             | HostMsg::Rumble { .. }
-            | HostMsg::Terminal(_) => SessionLane::Control,
+            | HostMsg::Terminal(_)
+            | HostMsg::Tunnel(_) => SessionLane::Control,
         }
     }
 }
@@ -798,6 +803,9 @@ pub enum ControllerMsg {
         #[n(1)]
         size: u64,
     },
+    /// 端口映射转发请求（见 [`crate::tunnel`]）。不认识的是 `None`：跳过
+    #[n(16)]
+    Tunnel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TunnelRequest>),
 }
 
 impl ControllerMsg {
@@ -815,7 +823,8 @@ impl ControllerMsg {
             | Self::Direct(_)
             | Self::Mic { .. }
             | Self::Privacy { .. }
-            | Self::Terminal(_) => SessionLane::Control,
+            | Self::Terminal(_)
+            | Self::Tunnel(_) => SessionLane::Control,
         }
     }
 }

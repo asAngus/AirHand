@@ -1481,9 +1481,25 @@ pub fn run() {
                 WindowEvent::DragDrop(tauri::DragDropEvent::Leave) => {
                     let _ = window.emit("desktop-file-drag", false);
                 }
-                WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
+                    paths, position, ..
+                }) => {
                     let _ = window.emit("desktop-file-drag", false);
-                    let _ = window.emit("desktop-file-drop", paths);
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    #[derive(Clone, Serialize)]
+                    struct DesktopDrop<'a> {
+                        paths: &'a [std::path::PathBuf],
+                        x: f64,
+                        y: f64,
+                    }
+                    let _ = window.emit(
+                        "desktop-file-drop",
+                        DesktopDrop {
+                            paths,
+                            x: position.x / scale,
+                            y: position.y / scale,
+                        },
+                    );
                 }
                 _ => {}
             }

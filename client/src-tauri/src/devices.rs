@@ -72,6 +72,9 @@ pub struct Device {
     /// 上次用的鼠标模式："desktop" / "game"，`None` 是自动（不认识的也当自动，见 [`mouse_mode`]）
     #[serde(default)]
     pub mouse: Option<String>,
+    /// 上次用的系统快捷键传递模式："always" / "off"，`None` 是自动（全屏时传递）
+    #[serde(default)]
+    pub system_keys: Option<String>,
     /// 设备所在的中转服务器地址（`host:port`）；`None` 表示未记录（旧版本兼容）
     #[serde(default)]
     pub server: Option<String>,
@@ -87,6 +90,14 @@ fn mouse_mode(s: &str) -> Option<&'static str> {
     match s.trim() {
         "desktop" => Some("desktop"),
         "game" => Some("game"),
+        _ => None,
+    }
+}
+
+fn system_keys_mode(s: &str) -> Option<&'static str> {
+    match s.trim() {
+        "always" => Some("always"),
+        "off" => Some("off"),
         _ => None,
     }
 }
@@ -109,6 +120,11 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());
         d.host_key = d.host_key.as_deref().and_then(host_key);
         d.mouse = d.mouse.as_deref().and_then(mouse_mode).map(Into::into);
+        d.system_keys = d
+            .system_keys
+            .as_deref()
+            .and_then(system_keys_mode)
+            .map(Into::into);
         d.server = d.server.as_deref().map(clip).filter(|s| !s.is_empty());
     }
     list.sort_by_key(|d| std::cmp::Reverse(d.last_used));
@@ -183,6 +199,11 @@ fn from_table(t: &Table) -> Option<Device> {
                 .get("mouse")
                 .and_then(Item::as_str)
                 .and_then(mouse_mode)
+                .map(Into::into),
+            system_keys: t
+                .get("system_keys")
+                .and_then(Item::as_str)
+                .and_then(system_keys_mode)
                 .map(Into::into),
             server: (!server.is_empty()).then_some(server),
             privacy: t.get("privacy").and_then(Item::as_bool) == Some(true),
@@ -279,6 +300,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     }
     if let Some(m) = d.mouse.as_deref().and_then(mouse_mode) {
         t["mouse"] = toml_edit::value(m);
+    }
+    if let Some(sk) = d.system_keys.as_deref().and_then(system_keys_mode) {
+        t["system_keys"] = toml_edit::value(sk);
     }
     if d.swap_ctrl_command {
         t["swap_ctrl_command"] = toml_edit::value(true);
@@ -383,6 +407,7 @@ mod tests {
                 draw_cursor: false,
             }),
             mouse: Some("game".into()),
+            system_keys: None,
             server: None,
             privacy: false,
             swap_ctrl_command: true,
@@ -419,6 +444,7 @@ mod tests {
             resume: None,
             quality: None,
             mouse: None,
+            system_keys: None,
             swap_ctrl_command: false,
             last_used: 0,
             host_key: None,
@@ -448,6 +474,23 @@ mod tests {
             assert_eq!(from_table(&t).unwrap().mouse, None);
             assert_eq!(normalize(vec![other])[0].mouse, None);
         }
+        // 系统快捷键传递模式：always / off 持久化，auto / 未知省略
+        for sk in ["always", "off"] {
+            let dev = Device {
+                system_keys: Some(sk.into()),
+                ..d.clone()
+            };
+            let t = to_table(&dev).unwrap();
+            assert!(t.to_string().contains(&format!("system_keys = \"{sk}\"")));
+            assert_eq!(from_table(&t).unwrap().system_keys.as_deref(), Some(sk));
+        }
+        let auto_sk = Device {
+            system_keys: Some("auto".into()),
+            ..d.clone()
+        };
+        let auto_t = to_table(&auto_sk).unwrap();
+        assert!(!auto_t.to_string().contains("system_keys"));
+        assert_eq!(from_table(&auto_t).unwrap().system_keys, None);
     }
 
     #[test]

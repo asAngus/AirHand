@@ -1,6 +1,6 @@
 // "我的设备"的列表操作（纯函数）。保存在 config.toml 的 [[device]] 里（见 Rust 端 devices.rs），
 // 每次变化都把整个列表交给 api.saveDevices（见 actions.ts）。
-import type { MouseMode, QualitySettings, ResumeToken, SavedDevice } from "./api";
+import type { MouseMode, QualitySettings, ResumeToken, SavedDevice, SystemKeysMode } from "./api";
 
 /** 最多保存多少台（与 Rust 端 devices::MAX 相同） */
 export const MAX_DEVICES = 50;
@@ -27,6 +27,7 @@ export function remember(
     mouse?: MouseMode | null;
     server?: string | null;
     swapCtrlCommand?: boolean;
+    systemKeys?: SystemKeysMode | null;
     privacy?: boolean;
   },
   now: number,
@@ -46,6 +47,7 @@ export function remember(
     mouse: seen.mouse ?? old?.mouse ?? null,
     server: srv ?? old?.server ?? null,
     swapCtrlCommand: seen.swapCtrlCommand ?? old?.swapCtrlCommand ?? false,
+    systemKeys: seen.systemKeys !== undefined ? seen.systemKeys : (old?.systemKeys ?? null),
     privacy: seen.privacy ?? old?.privacy ?? false,
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
@@ -63,7 +65,7 @@ const sameDevice = (d: SavedDevice, code: string, server?: string | null) =>
 export function patchDevice(
   list: SavedDevice[],
   code: string,
-  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand" | "privacy">>,
+  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand" | "systemKeys" | "privacy">>,
   server?: string | null,
 ) {
   if (!list.some((d) => sameDevice(d, code, server))) return list;

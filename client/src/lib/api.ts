@@ -44,6 +44,27 @@ export interface QualitySettings {
 export type MouseMode = "auto" | "desktop" | "game";
 export const MOUSE_MODES: MouseMode[] = ["auto", "desktop", "game"];
 
+/**
+ * 系统快捷键（Win、Alt+Tab、Cmd+Tab、Cmd+Space、Alt+F4 等）传递到远端的方式：
+ * auto：全屏时自动拦截本机系统快捷键并传递到远端（默认）；
+ * always：窗口模式和全屏下只要焦点在远程画面都传递；
+ * off：不拦截，保留给本机使用
+ */
+export type SystemKeysMode = "auto" | "always" | "off";
+export const SYSTEM_KEYS_MODES: SystemKeysMode[] = ["auto", "always", "off"];
+
+export interface NativeKeyEvent {
+  window: string;
+  code: string;
+  down: boolean;
+  repeat: boolean;
+}
+
+export interface KeyboardGrabStatus {
+  active: boolean;
+  permissionMissing: boolean;
+}
+
 export interface DisplayInfo {
   index: number;
   name: string;
@@ -383,6 +404,8 @@ export interface SavedDevice {
   server?: string | null;
   /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
   swapCtrlCommand?: boolean;
+  /** 系统快捷键传递模式："always" | "off"，未设置或 "auto" 表示全屏时传递 */
+  systemKeys?: SystemKeysMode | null;
   /** 连这台设备时默认开启隐私屏，默认关闭 */
   privacy?: boolean;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
@@ -726,6 +749,10 @@ export interface Backend {
   setWindowFullscreen(on: boolean): Promise<void>;
   /** 窗口退出了全屏（例如按了系统快捷键） */
   onWindowFullscreenExit(cb: () => void): () => void;
+  /** 桌面版：开启/关闭目标窗口（"main" 或弹出窗口 label）的系统快捷键捕获 */
+  setKeyboardGrab?(label: string | null, enabled: boolean): Promise<KeyboardGrabStatus>;
+  /** 桌面版：监听原生钩子捕获并转发过来的物理按键事件 */
+  onNativeKey?(cb: (ev: NativeKeyEvent) => void): () => void;
   /**
    * 把系统指针移到主窗口网页里的 (x, y)（CSS 像素），见 scroll-style.ts 的边缘模式。只有桌面版（网页不能移动系统指针）；
    * 系统不让移（Linux 的 Wayland）时 reject

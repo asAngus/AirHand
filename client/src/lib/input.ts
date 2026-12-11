@@ -91,6 +91,17 @@ export function isLockShortcut(e: KeyboardEvent): boolean {
   return e.code === "KeyM" && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey;
 }
 
+function isLockShortcutPressed(code: string, pressed: Set<string>): boolean {
+  return (
+    code === "KeyM" &&
+    (pressed.has("ControlLeft") || pressed.has("ControlRight")) &&
+    (pressed.has("AltLeft") || pressed.has("AltRight")) &&
+    (pressed.has("ShiftLeft") || pressed.has("ShiftRight")) &&
+    !pressed.has("MetaLeft") &&
+    !pressed.has("MetaRight")
+  );
+}
+
 type Lockable = HTMLElement & { requestPointerLock(options?: { unadjustedMovement?: boolean }): Promise<void> | void };
 
 /** 指针（屏幕坐标）在第几路画面上、在它上面的归一化坐标（0..1） */
@@ -124,11 +135,16 @@ export class RemoteInput {
   private outgoingCode(code: string) {
     return this.swapForChord ? CTRL_COMMAND_SWAP.get(code) ?? code : code;
   }
+  /** 画面元素是否持有一致的键盘焦点 */
+  private _focused = false;
   /** 按着的鼠标键（PointerEvent.buttons 的位） */
   private buttons = 0;
   /** 拦下来的快捷键：抬起时也不发 */
   private swallowed = new Set<string>();
   private abort = new AbortController();
+
+  /** 画面焦点变化（用于桌面端按需启用/解除系统快捷键拦截） */
+  onFocusChange: ((focused: boolean) => void) | null = null;
 
   // ── 相对移动 ──
   /** 被控端的光标隐藏了（按着鼠标键时出现了先不算，见 setRemoteCursorHidden） */
@@ -182,12 +198,19 @@ export class RemoteInput {
 
   get interactive() { return this._interactive; }
   set interactive(v: boolean) {
+    if (this._interactive === v) return;
+    const was = this.focused;
     this._interactive = v;
     if (!v) {
       this.cancelEscHold();
       this.unlock();
       this.swallowing = false;
     }
+    if (this.focused !== was) this.onFocusChange?.(this.focused);
+  }
+
+  get focused(): boolean {
+    return this._interactive && this._focused;
   }
 
   /** 鼠标模式（见文件开头） */
@@ -593,8 +616,8 @@ export class RemoteInput {
       e.stopPropagation();
       const code = physicalCode(e);
       if (!code) return;
-      if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
       if (paste) {
+        if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
         this.pressed.add(code);
         this.holdPaste(0);
         this.enqueue([{ type: "key", code, down: true }], true);
@@ -605,37 +628,85 @@ export class RemoteInput {
         this.swallowed.add(code);
         return;
       }
-      // 锁定时的 Esc（全屏时浏览器不再用它解除锁定）：照常发给对方，按住够久就解除，松开之前不发自动重复
-      if (code === "Escape" && (this.escHeld || this.locked)) {
-        if (e.repeat) return;
-        this.holdEsc();
-      }
-      if (IS_MAC && code === "CapsLock") return this.tapCaps();
-      if (e.repeat && !this.pressed.has(code)) return;
-      this.pressed.add(code);
-      this.enqueue([{ type: "key", code: this.outgoingCode(code), down: true }], true);
+      this.processPhysicalKey(code, true, e.repeat, true);
     });
     on("keyup", e => {
       if (!this._interactive) return;
       e.preventDefault(); e.stopPropagation();
       const code = physicalCode(e);
       if (!code) return;
-      if (this.swallowed.delete(code)) return;
-      if (code === "Escape") this.cancelEscHold();
-      if (IS_MAC && code === "CapsLock") return this.tapCaps();
-      this.pressed.delete(code);
-      const events: InputEvent[] = [];
-      if (IS_MAC && META_KEYS.has(code)) {
-        for (const held of this.pressed) {
-          if (MODIFIERS.has(held)) continue;
-          this.pressed.delete(held);
-          events.push({ type: "key", code: held, down: false });
-        }
-      }
-      events.push({ type: "key", code: this.outgoingCode(code), down: false });
-      this.enqueue(events, true);
+      this.processPhysicalKey(code, false, false, true);
     });
-    on("blur", () => { this.cancelEscHold(); this.releaseAll(); });
+    const setFocus = (next: boolean) => {
+      if (this._focused === next) return;
+      this._focused = next;
+      this.onFocusChange?.(this.focused);
+    };
+    this._focused = doc?.activeElement === c && (doc?.hasFocus?.() ?? true);
+    on("focus", () => setFocus(true));
+    on("blur", () => {
+      this.cancelEscHold();
+      setFocus(false);
+      this.releaseAll();
+    });
+    const win = doc?.defaultView;
+    win?.addEventListener?.("focus", () => {
+      if (doc?.activeElement === c) setFocus(true);
+    }, { signal });
+    win?.addEventListener?.("blur", () => {
+      this.cancelEscHold();
+      setFocus(false);
+      this.releaseAll();
+    }, { signal });
+    doc?.addEventListener?.("pointerdown", (e) => {
+      if (!this._focused) return;
+      const node = e.target as Node | null;
+      if (node && typeof (c as { contains?: unknown }).contains === "function" && !c.contains(node)) {
+        (c as { blur?: () => void }).blur?.();
+        setFocus(false);
+      }
+    }, { capture: true, signal });
+  }
+
+  /** 原生快捷键钩子（macOS CGEventTap / Windows WH_KEYBOARD_LL）转发来的物理按键 */
+  handleNativeKey(code: string, down: boolean, repeat: boolean) {
+    if (!this._interactive || !code) return;
+    if (down && isLockShortcutPressed(code, this.pressed)) {
+      if (!repeat) this.toggleGame();
+      this.swallowed.add(code);
+      return;
+    }
+    this.processPhysicalKey(code, down, repeat, false);
+  }
+
+  private processPhysicalKey(code: string, down: boolean, repeat: boolean, fromDom: boolean) {
+    if (down) {
+      if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
+      // 锁定时的 Esc（全屏时浏览器不再用它解除锁定）：照常发给对方，按住够久就解除，松开之前不发自动重复
+      if (code === "Escape" && (this.escHeld || this.locked)) {
+        if (repeat) return;
+        this.holdEsc();
+      }
+      if (IS_MAC && code === "CapsLock") return this.tapCaps();
+      if (repeat && !this.pressed.has(code)) return;
+      this.pressed.add(code);
+      this.enqueue([{ type: "key", code: this.outgoingCode(code), down: true }], true);
+      return;
+    }
+    if (this.swallowed.delete(code)) return;
+    if (code === "Escape") this.cancelEscHold();
+    if (IS_MAC && code === "CapsLock") return this.tapCaps();
+    this.pressed.delete(code);
+    const events: InputEvent[] = [];
+    if (fromDom && IS_MAC && META_KEYS.has(code)) {
+      for (const held of this.pressed) {
+        if (MODIFIERS.has(held)) continue;
+        this.pressed.delete(held);
+        events.push({ type: "key", code: held, down: false });
+      }
+    }
+    events.push({ type: "key", code: this.outgoingCode(code), down: false });
+    this.enqueue(events, true);
   }
 
   private tapCaps() {

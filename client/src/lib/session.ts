@@ -34,6 +34,7 @@ import {
   type ResumeToken,
   type SavedDevice,
   type SessionEvent,
+  type SystemKeysMode,
   type MicState,
   type Platform,
   type PrivacyState,
@@ -208,6 +209,12 @@ export class RemoteSession implements GamepadTarget {
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
   /** 按设备记住的偏好，只在对方报告 mac 平台时用于输入 */
   swapCtrlCommand = false;
+  /** 系统快捷键传递到远端的模式：auto（全屏时）/ always / off */
+  systemKeysMode: SystemKeysMode = "auto";
+  /** 原生系统快捷键拦截目前是否已激活 */
+  systemKeysGrabActive = false;
+  /** macOS 上因缺少“辅助功能”权限而未能拦截系统快捷键 */
+  systemKeysPermissionMissing = false;
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
   onPrivacyChange: ((s: RemoteSession) => void) | null = null;
 
@@ -289,6 +296,10 @@ export class RemoteSession implements GamepadTarget {
   // 输入
   private interactive = false;
   private visible = true;
+  private menuOpen = false;
+  private grabKey = "0:";
+  private grabLabel: string | null = null;
+  private unNativeKey: (() => void) | null = null;
   private readonly input: RemoteInput;
   /** 原始大小显示时画面跟着指针移动（只在主窗口：弹出窗口总是按窗口大小显示） */
   private readonly scroller = new ViewScroll(
@@ -314,7 +325,7 @@ export class RemoteSession implements GamepadTarget {
   constructor(
     code: string,
     settings: QualitySettings,
-    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "server" | "privacy">,
+    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "systemKeys" | "server" | "privacy">,
     pairing?: string | null,
     server?: string | null,
     privacy?: boolean,
@@ -356,6 +367,23 @@ export class RemoteSession implements GamepadTarget {
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
     this.swapCtrlCommand = saved?.swapCtrlCommand ?? false;
+    this.systemKeysMode = saved?.systemKeys ?? "auto";
+    this.unNativeKey =
+      api.onNativeKey?.((ev) => {
+        if (this.disposed || this.state !== "live") return;
+        if (ev.window === "main") {
+          if (this.interactive && !this.menuOpen && !store.get().confirm && this.input.focused) {
+            this.input.handleNativeKey(ev.code, ev.down, ev.repeat);
+          }
+          return;
+        }
+        for (const d of this.popouts.values()) {
+          if (d.popout.label === ev.window && d.input.focused) {
+            d.input.handleNativeKey(ev.code, ev.down, ev.repeat);
+            break;
+          }
+        }
+      }) ?? null;
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(saved?.mouse ?? "auto", false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
@@ -396,6 +424,7 @@ export class RemoteSession implements GamepadTarget {
       this.emit();
       this.onInputSettingsChange?.(this);
     };
+    input.onFocusChange = () => this.syncKeyboardGrab();
     // 网页版：在画面上按粘贴键时，浏览器给的剪贴板里有图片或文件就先发给对方（见 files.ts），粘贴键随后才发。
     // 桌面版的本机剪贴板由 Rust 端自己同步
     if (api.kind === "web") {
@@ -430,6 +459,7 @@ export class RemoteSession implements GamepadTarget {
     // 弹出窗口里的画面：连着的时候就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
     const live = this.state === "live" && !this.disposed;
     for (const d of this.popouts.values()) if (d.input.interactive !== live) d.input.interactive = live;
+    this.syncKeyboardGrab();
     this.version++;
     for (const l of this.listeners) l();
   }
@@ -652,6 +682,8 @@ export class RemoteSession implements GamepadTarget {
     this.disposed = true;
     this.attempt.invalidate();
     clearTimeout(this.retryTimer);
+    this.unNativeKey?.();
+    this.unNativeKey = null;
     this.input.dispose();
     this.view.dispose();
     clearTimeout(this.viewTimer);
@@ -665,6 +697,7 @@ export class RemoteSession implements GamepadTarget {
     for (const name of [...this.popouts.keys()]) this.dropPopout(name);
     for (const p of this.opening.values()) p.close();
     this.opening.clear();
+    this.syncKeyboardGrab();
     this.emit();
   }
 
@@ -1471,6 +1504,7 @@ export class RemoteSession implements GamepadTarget {
     this.input.interactive = v;
     if (!v) this.releaseAll();
     this.syncGamepads();
+    this.syncKeyboardGrab();
     this.layout();
     if (this.visible && !this.popouts.size) this.pushSettings();
   }
@@ -1609,8 +1643,12 @@ export class RemoteSession implements GamepadTarget {
       this.dropPopout(name);
       this.popoutsChanged();
     };
+    popout.canKeyboardLock = () => this.systemKeysMode !== "off";
     popout.onResize = () => this.layout();
-    popout.onChange = () => this.emit();
+    popout.onChange = () => {
+      this.syncKeyboardGrab();
+      this.emit();
+    };
     // 主窗口里按着的键、鼠标键先放开
     this.releaseAll();
     this.popoutsChanged();
@@ -1855,6 +1893,76 @@ export class RemoteSession implements GamepadTarget {
     this.swapCtrlCommand = enabled;
     this.onInputSettingsChange?.(this);
     this.emit();
+  }
+
+  /** 当前会话在任意窗口中是否正在要求传递系统快捷键 */
+  get systemKeysWanted(): boolean {
+    return (
+      this.systemKeysMode === "always" ||
+      (this.systemKeysMode === "auto" && (store.get().immersive || [...this.popouts.values()].some((d) => d.popout.fullscreen)))
+    );
+  }
+
+  setSystemKeysMode(mode: SystemKeysMode) {
+    if (this.systemKeysMode === mode) return;
+    this.systemKeysMode = mode;
+    if (mode === "off") this.systemKeysPermissionMissing = false;
+    this.syncKeyboardGrab();
+    this.onInputSettingsChange?.(this);
+    this.emit();
+  }
+
+  setMenuOpen(open: boolean) {
+    if (this.menuOpen === open) return;
+    this.menuOpen = open;
+    this.syncKeyboardGrab();
+  }
+
+  /** 同步桌面端原生系统快捷键拦截（只在目标画面有焦点、无弹窗菜单、且处于对应模式时开启） */
+  syncKeyboardGrab() {
+    if (!api.setKeyboardGrab) return;
+    let enabled = false;
+    let label: string | null = null;
+    if (!this.disposed && this.state === "live") {
+      for (const d of this.popouts.values()) {
+        const wantPop =
+          d.input.focused && (this.systemKeysMode === "always" || (this.systemKeysMode === "auto" && d.popout.fullscreen));
+        if (wantPop) {
+          enabled = true;
+          label = d.popout.label;
+          break;
+        }
+      }
+      if (!enabled) {
+        const wantMain =
+          this.interactive &&
+          !this.menuOpen &&
+          !store.get().confirm &&
+          this.input.focused &&
+          (this.systemKeysMode === "always" || (this.systemKeysMode === "auto" && store.get().immersive));
+        if (wantMain) {
+          enabled = true;
+          label = null;
+        }
+      }
+    }
+    const key = enabled ? `1:${label ?? "main"}` : "0:";
+    if (key === this.grabKey) return;
+    const targetForDisable = label ?? this.grabLabel;
+    this.grabKey = key;
+    this.grabLabel = enabled ? label : null;
+    if (!enabled) this.systemKeysGrabActive = false;
+    void api
+      .setKeyboardGrab(enabled ? label : targetForDisable, enabled)
+      .then((res) => {
+        if (this.grabKey !== key) return;
+        const changed =
+          this.systemKeysGrabActive !== res.active || this.systemKeysPermissionMissing !== res.permissionMissing;
+        this.systemKeysGrabActive = res.active;
+        this.systemKeysPermissionMissing = res.permissionMissing;
+        if (changed) this.emit();
+      })
+      .catch(() => {});
   }
 
   /** 鼠标模式（见 input.ts） */

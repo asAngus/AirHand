@@ -57,6 +57,16 @@ test("Ctrl / Command 互换只记在选中的设备，重连保留，也能关�
   assert.equal(remember(list, { ...seen("482913"), swapCtrlCommand: false }, 4)[0].swapCtrlCommand, false);
 });
 
+test("系统快捷键模式按设备记住：默认为自动（null），修改后保留", () => {
+  let list = remember([], seen("482913"), 1);
+  assert.equal(list[0].systemKeys, null);
+  list = patchDevice(list, "482913", { systemKeys: "always" });
+  list = remember(list, seen("482913"), 2);
+  assert.equal(list[0].systemKeys, "always");
+  list = patchDevice(list, "482913", { systemKeys: null });
+  assert.equal(remember(list, seen("482913"), 3)[0].systemKeys, null);
+});
+
 test("自己起的名字：重连后保留；改回对方的名字或清空就是不另起名字", () => {
   let list = remember([], seen("482913"), 1);
   list = renameDevice(list, "482913", "  书房  ");

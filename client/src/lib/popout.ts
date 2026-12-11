@@ -65,6 +65,8 @@ export class Popout {
   onResize: (() => void) | null = null;
   /** 全屏变了（界面刷新） */
   onChange: (() => void) | null = null;
+  /** 是否允许进入全屏时调用浏览器的 Keyboard Lock API */
+  canKeyboardLock: (() => boolean) | null = null;
 
   private readonly abort = new AbortController();
   private closedTimer: ReturnType<typeof setInterval> | undefined;
@@ -257,7 +259,7 @@ export class Popout {
     if (WEB_FULLSCREEN && on) {
       // 先进入网页全屏（键盘锁定的前提），再让窗口全屏
       if (!doc.fullscreenElement) await doc.documentElement.requestFullscreen?.().catch(() => {});
-      await keyboard?.lock?.().catch(() => {});
+      if (this.canKeyboardLock?.() ?? true) await keyboard?.lock?.().catch(() => {});
     } else if (WEB_FULLSCREEN) {
       keyboard?.unlock?.();
       if (doc.fullscreenElement) await doc.exitFullscreen().catch(() => {});

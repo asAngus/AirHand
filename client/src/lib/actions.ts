@@ -256,6 +256,7 @@ export function rememberSession(s: RemoteSession) {
     mouse: s.mouseMode,
     server: s.server,
     swapCtrlCommand: s.swapCtrlCommand,
+    systemKeys: s.systemKeysMode === "auto" ? null : s.systemKeysMode,
     privacy: s.privacyWanted,
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
@@ -283,7 +284,16 @@ function rememberQuality(s: RemoteSession) {
 /** 输入偏好按设备记住（只更新已经记下的） */
 function rememberInputSettings(s: RemoteSession) {
   setDevices(
-    devices.patchDevice(store.get().devices, s.code, { mouse: s.mouseMode, swapCtrlCommand: s.swapCtrlCommand }, s.server),
+    devices.patchDevice(
+      store.get().devices,
+      s.code,
+      {
+        mouse: s.mouseMode,
+        swapCtrlCommand: s.swapCtrlCommand,
+        systemKeys: s.systemKeysMode === "auto" ? null : s.systemKeysMode,
+      },
+      s.server,
+    ),
   );
 }
 
@@ -362,12 +372,25 @@ const keyboardApi = () => (navigator as Navigator & { keyboard?: KeyboardLock })
 // 而且 WebKit 会把网页挪进它自己的全屏窗口，再加上窗口全屏就成了两个全屏空间
 const WEB_FULLSCREEN = !(api.frame && OS === "mac");
 
+function allowWebKeyboardLock(): boolean {
+  const st = store.get();
+  const active = st.sessions.find((s) => s.id === st.view);
+  return !active || !isDesktop(active) || active.systemKeysMode !== "off";
+}
+
+/** 网页版 / WebView2 在全屏期间动态开启或释放 Keyboard Lock */
+export async function syncWebKeyboardLock(enabled: boolean) {
+  if (!WEB_FULLSCREEN || !document.fullscreenElement) return;
+  if (enabled) await keyboardApi()?.lock?.().catch(() => {});
+  else keyboardApi()?.unlock?.();
+}
+
 /** 进入 / 退出全屏（网页全屏 + 键盘锁定 + 窗口全屏）。可以重复调用 */
 export async function applyFullscreen(on: boolean) {
   if (WEB_FULLSCREEN && on) {
     // 先进入网页全屏（Keyboard Lock 的前提），再让窗口全屏
     if (!document.fullscreenElement) await document.documentElement.requestFullscreen?.().catch(() => {});
-    await keyboardApi()?.lock?.().catch(() => {});
+    if (allowWebKeyboardLock()) await keyboardApi()?.lock?.().catch(() => {});
   } else if (WEB_FULLSCREEN) {
     keyboardApi()?.unlock?.();
     if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});

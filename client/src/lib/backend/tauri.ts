@@ -9,7 +9,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
   HostState,
+  KeyboardGrabStatus,
   LocalHost,
+  NativeKeyEvent,
   PopoutFrames,
   SavedDevice,
   ServerConfig,
@@ -156,6 +158,14 @@ class DesktopConsole extends ConsoleLink implements Backend {
         if (!(await invoke<boolean>("window_fullscreen"))) cb();
       }),
     );
+  }
+
+  setKeyboardGrab(label: string | null, enabled: boolean) {
+    return invoke<KeyboardGrabStatus>("set_keyboard_grab", { label, enabled });
+  }
+
+  onNativeKey(cb: (ev: NativeKeyEvent) => void) {
+    return unlistenLater(listen<NativeKeyEvent>("native-key", (e) => cb(e.payload)));
   }
 }
 

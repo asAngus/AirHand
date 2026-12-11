@@ -1232,6 +1232,14 @@ kbd {
   max-height: var(--pop-max-h, calc(100vh - 120px));
   overflow-y: auto;
 }
+.keys-menu {
+  width: 310px;
+  max-height: var(--pop-max-h, calc(100vh - 120px));
+  overflow-y: auto;
+}
+.keys-menu .dd-title {
+  padding: 6px 10px 4px;
+}
 .scale-menu .dd-item:disabled {
   opacity: 0.45;
   cursor: default;

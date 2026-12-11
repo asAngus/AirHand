@@ -536,3 +536,61 @@ test("异步 onPaste（例如图片转码）完成前先暂缓发出粘贴键，
   ]);
   input.dispose();
 });
+
+test("handleNativeKey 转发系统快捷键并遵守 Ctrl/Command 互换与游戏模式快捷键", async () => {
+  const { canvas } = fakeCanvas();
+  const sent: { code: string; down: boolean }[] = [];
+  const modes: string[] = [];
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push({ code: e.code, down: e.down });
+  });
+  input.interactive = true;
+  input.onMouseMode = m => modes.push(m);
+  input.shouldSwapCtrlCommand = () => true;
+
+  // Cmd+Tab -> ControlLeft+Tab
+  input.handleNativeKey("MetaLeft", true, false);
+  input.handleNativeKey("Tab", true, false);
+  input.handleNativeKey("Tab", false, false);
+  input.handleNativeKey("MetaLeft", false, false);
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), [
+    { code: "ControlLeft", down: true },
+    { code: "Tab", down: true },
+    { code: "Tab", down: false },
+    { code: "ControlLeft", down: false },
+  ]);
+
+  // Ctrl+Alt+Shift+M 切换游戏模式（此时 swap 会将 Ctrl 映射出去，但本地组合仍识别真实按下的 ControlLeft）
+  input.shouldSwapCtrlCommand = () => false;
+  input.handleNativeKey("ControlLeft", true, false);
+  input.handleNativeKey("AltLeft", true, false);
+  input.handleNativeKey("ShiftLeft", true, false);
+  input.handleNativeKey("KeyM", true, false);
+  input.handleNativeKey("KeyM", false, false);
+  assert.deepEqual(modes, ["game"]);
+  await Promise.resolve();
+  assert.equal(sent.some(e => e.code === "KeyM"), false);
+  input.dispose();
+});
+
+test("焦点离开 canvas 或点击外部时立即更新 focused 状态", () => {
+  const { canvas, fire } = fakeCanvas();
+  const focusEvents: boolean[] = [];
+  const input = new RemoteInput(canvas, () => true, () => {});
+  input.onFocusChange = v => focusEvents.push(v);
+  assert.equal(input.focused, false);
+
+  input.interactive = true;
+  fire("focus", {});
+  assert.equal(input.focused, true);
+
+  fire("blur", {});
+  assert.equal(input.focused, false);
+
+  fire("focus", {});
+  input.interactive = false;
+  assert.equal(input.focused, false);
+  assert.deepEqual(focusEvents, [true, false, true, false]);
+  input.dispose();
+});

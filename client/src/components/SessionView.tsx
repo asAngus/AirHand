@@ -8,8 +8,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { closeTab, fmtCode, openTerminal, openTunnel, toggleFullscreen } from "../lib/actions";
-import { api, MOUSE_MODES, type MouseMode, type Platform } from "../lib/api";
+import { closeTab, fmtCode, hostAction, openTerminal, openTunnel, syncWebKeyboardLock, toggleFullscreen } from "../lib/actions";
+import { api, MOUSE_MODES, SYSTEM_KEYS_MODES, type MouseMode, type Platform } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
 import { gamepads } from "../lib/gamepad";
@@ -189,6 +189,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
   useT();
   useSession(s);
   const immersive = useStore((st) => st.immersive);
+  const confirm = useStore((st) => st.confirm);
   const multi = useStore((st) => st.sessions.length > 1);
   const title = useSessionTitle(s);
   const [menu, setMenu] = useState<Menu>(null);
@@ -216,6 +217,14 @@ export function SessionView({ s }: { s: RemoteSession }) {
     s.focus();
   }, [s]);
   const toggleMenu = (m: Menu) => setMenu((cur) => (cur === m ? null : m));
+
+  useEffect(() => {
+    s.setMenuOpen(menu !== null);
+  }, [s, menu]);
+
+  useEffect(() => {
+    s.syncKeyboardGrab();
+  }, [s, immersive, confirm]);
 
   useEffect(() => {
     if (!toast) return;
@@ -467,11 +476,20 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
 
           <div className="menu-anchor">
-            <button className={`tb-btn icon ${menu === "keys" ? "on" : ""}`} title={t("session.shortcuts")} onClick={() => toggleMenu("keys")}>
+            <button
+              className={`tb-btn icon ${menu === "keys" ? "on" : ""}`}
+              title={s.systemKeysWanted ? t("session.shortcutsGrabbing") : t("session.shortcuts")}
+              onClick={() => toggleMenu("keys")}
+            >
               <IconKeyboard size={17} />
+              {s.systemKeysPermissionMissing ? (
+                <span className="tb-dot warn" />
+              ) : (
+                s.systemKeysWanted && <span className="tb-dot" />
+              )}
             </button>
             {menu === "keys" && (
-              <Dropdown onClose={closeMenu}>
+              <Dropdown onClose={closeMenu} className="keys-menu">
                 {s.hostActions.length > 0
                   ? // 手机：系统操作（返回、主页……），对方列出了哪些就显示哪些
                     s.hostActions.map((a) => (
@@ -500,6 +518,44 @@ export function SessionView({ s }: { s: RemoteSession }) {
                         {t(c.label)}
                       </button>
                     ))}
+                {s.hostPlatform !== "android" && s.hostPlatform !== "ios" && (
+                  <>
+                    <div className="dd-sep" />
+                    <div className="dd-title pop-title">{t("keys.systemTitle")}</div>
+                    {SYSTEM_KEYS_MODES.filter((m) => api.kind === "desktop" || m !== "always").map((m) => (
+                      <button
+                        key={m}
+                        className={`dd-item ${s.systemKeysMode === m ? "active" : ""}`}
+                        aria-pressed={s.systemKeysMode === m}
+                        onClick={() => {
+                          s.setSystemKeysMode(m);
+                          void syncWebKeyboardLock(m !== "off");
+                          closeMenu();
+                          s.focus();
+                        }}
+                      >
+                        <span>
+                          {t(`keys.${m}` as const)}
+                          <span className="muted small block">{t(`keys.${m}.hint` as const)}</span>
+                        </span>
+                      </button>
+                    ))}
+                    {s.systemKeysPermissionMissing && (
+                      <>
+                        <div className="dd-foot muted small">{t("keys.needPermission")}</div>
+                        <button
+                          className="dd-item"
+                          onClick={() => {
+                            closeMenu();
+                            hostAction({ cmd: "openPermission", pane: "input" });
+                          }}
+                        >
+                          {t("keys.openPermission")}
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
                 {s.hostPlatform === "mac" && (
                   <>
                     <div className="dd-sep" />

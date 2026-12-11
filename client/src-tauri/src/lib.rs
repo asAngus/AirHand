@@ -31,6 +31,7 @@ mod e2e;
 mod ephemeral;
 mod fullscreen;
 pub mod host;
+mod keygrab;
 #[cfg(target_os = "macos")]
 mod login_item;
 mod pointer;
@@ -84,6 +85,8 @@ pub struct AppState {
     updater: std::sync::OnceLock<update::Updater>,
     /// 主窗口的外观（见 [`theme`]）
     theme: Mutex<theme::Theme>,
+    /// 系统快捷键捕获与传递状态（见 [`keygrab`]）
+    keygrab: keygrab::Coordinator,
 }
 
 #[derive(Default)]
@@ -1105,6 +1108,22 @@ fn window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, Problem> {
     fullscreen::is_on(&window).map_err(Problem::failed)
 }
 
+/// 开启 / 关闭指定窗口（主窗口或弹出窗口）的系统快捷键捕获并传递到远端（见 [`keygrab`]）
+#[tauri::command]
+fn set_keyboard_grab(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    label: Option<String>,
+    enabled: bool,
+) -> keygrab::GrabStatus {
+    let target = label
+        .as_deref()
+        .filter(|l| *l == CONSOLE || l.starts_with("popout-"))
+        .and_then(|l| app.get_webview_window(l))
+        .unwrap_or(window);
+    keygrab::set_grab(&app, &target, enabled)
+}
+
 /// 把系统指针移到控制台网页里的 (x, y)（物理像素）。移不了时返回错误，界面改为持续滚动（见 [`pointer`]）
 #[tauri::command]
 fn warp_pointer(window: tauri::WebviewWindow, x: f64, y: f64) -> Result<(), Problem> {
@@ -1339,6 +1358,7 @@ pub fn run() {
             console: Default::default(),
             updater: Default::default(),
             theme: Mutex::new(config::settings().theme),
+            keygrab: keygrab::Coordinator::default(),
         })
         // 控制台的麦克风（把本机的麦克风发给对方，见 client/src/lib/mic.ts）：用户在连接里打开了才会用到，
         // 直接允许，不再弹 WebView 自己的询问（控制台的数据目录是临时的，不然每次打开控制台都要问一遍）
@@ -1355,6 +1375,7 @@ pub fn run() {
             clipboard_text,
             set_fullscreen,
             window_fullscreen,
+            set_keyboard_grab,
             warp_pointer,
             popout_set_fullscreen,
             popout_fullscreen,
@@ -1470,6 +1491,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            keygrab::on_window_event(window.app_handle(), window.label(), event);
             if window.label() != CONSOLE {
                 return;
             }
@@ -1543,6 +1565,7 @@ pub fn run() {
         RunEvent::Reopen { .. } => open_console(app),
         RunEvent::Exit => {
             EXITING.store(true, Ordering::Release);
+            keygrab::shutdown();
             let state = app.state::<AppState>();
             {
                 let mut sv = state.services.lock().unwrap();

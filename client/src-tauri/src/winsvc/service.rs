@@ -21,7 +21,10 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
 };
-use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
+};
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
     SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
@@ -206,13 +209,108 @@ impl Agent {
 
 const NO_SESSION: u32 = 0xFFFF_FFFF;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WtsSession {
+    pub id: u32,
+    pub active: bool,
+    pub has_user: bool,
+}
+
+/// 从会话列表里选出当前应该托管被控端的交互会话：
+/// 1. 优先有已登录用户的 `WTSActive` 会话（物理控制台本身活跃且已登录时优先用它，否则支持 RDP 等活跃会话）；
+/// 2. 其次任一 `WTSActive` 会话（例如登录/锁屏桌面）；
+/// 3. 最后兜底有效物理控制台会话 `console`。
+pub(super) fn pick_target_session(console: u32, sessions: &[WtsSession]) -> Option<u32> {
+    let valid = |id: u32| id != NO_SESSION && id != 0;
+    if valid(console)
+        && sessions
+            .iter()
+            .any(|s| s.id == console && s.active && s.has_user)
+    {
+        return Some(console);
+    }
+    if let Some(s) = sessions
+        .iter()
+        .filter(|s| valid(s.id) && s.active && s.has_user)
+        .max_by_key(|s| s.id)
+    {
+        return Some(s.id);
+    }
+    if valid(console) && sessions.iter().any(|s| s.id == console && s.active) {
+        return Some(console);
+    }
+    if let Some(s) = sessions.iter().find(|s| valid(s.id) && s.active) {
+        return Some(s.id);
+    }
+    valid(console).then_some(console)
+}
+
+fn session_has_user(session_id: u32) -> bool {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            WTSUserName,
+            &mut buf,
+            &mut bytes,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let non_empty = if !buf.is_null() && bytes >= 2 {
+            let slice = std::slice::from_raw_parts(buf.0, (bytes as usize) / 2);
+            slice.iter().take_while(|&&c| c != 0).next().is_some()
+        } else {
+            false
+        };
+        if !buf.is_null() {
+            WTSFreeMemory(buf.0.cast());
+        }
+        non_empty
+    }
+}
+
+/// 查询当前最活跃的目标会话（覆盖物理控制台与活跃的 RDP 会话）。
+pub(super) fn target_session() -> Option<u32> {
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    let mut ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+    let mut count = 0u32;
+    let sessions = unsafe {
+        if WTSEnumerateSessionsW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut ptr, &mut count)
+            .is_ok()
+            && !ptr.is_null()
+        {
+            let slice = std::slice::from_raw_parts(ptr, count as usize);
+            let list: Vec<WtsSession> = slice
+                .iter()
+                .map(|s| {
+                    let active = s.State == WTSActive;
+                    let has_user = active && s.SessionId != 0 && session_has_user(s.SessionId);
+                    WtsSession {
+                        id: s.SessionId,
+                        active,
+                        has_user,
+                    }
+                })
+                .collect();
+            WTSFreeMemory(ptr.cast());
+            list
+        } else {
+            Vec::new()
+        }
+    };
+    pick_target_session(console, &sessions)
+}
+
 fn supervise(stop: &Owned, session_changed: &Owned) {
     let mut agent: Option<Agent> = None;
     let mut backoff = Duration::from_secs(1);
     let mut next_try = Instant::now();
     loop {
-        // 0xFFFFFFFF：正在切换会话；会话 0 不能显示界面
-        let console = unsafe { WTSGetActiveConsoleSessionId() };
+        let target = target_session();
         if let Some(a) = &agent {
             if a.exited() {
                 let ran = a.started.elapsed();
@@ -223,11 +321,13 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
                 next_try = Instant::now() + backoff;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
                 agent = None;
-            } else if console != NO_SESSION && console != 0 && a.session != console {
+            } else if let Some(to) = target
+                && a.session != to
+            {
                 info!(
                     from = a.session,
-                    to = console,
-                    "the console session changed, moving the host"
+                    to,
+                    "the active interactive session changed, moving the host"
                 );
                 if let Some(a) = agent.take() {
                     a.stop();
@@ -235,14 +335,17 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
                 next_try = Instant::now();
             }
         }
-        if agent.is_none() && console != NO_SESSION && console != 0 && Instant::now() >= next_try {
-            match spawn_agent(console) {
+        if agent.is_none()
+            && let Some(session) = target
+            && Instant::now() >= next_try
+        {
+            match spawn_agent(session) {
                 Ok(a) => {
-                    info!(session = console, "host started");
+                    info!(session, "host started");
                     agent = Some(a);
                 }
                 Err(e) => {
-                    warn!(session = console, "can't start the host: {e:#}");
+                    warn!(session, "can't start the host: {e:#}");
                     next_try = Instant::now() + backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
@@ -261,6 +364,43 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
     if let Some(a) = agent {
         info!("stopping the host");
         a.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(id: u32, active: bool, has_user: bool) -> WtsSession {
+        WtsSession {
+            id,
+            active,
+            has_user,
+        }
+    }
+
+    #[test]
+    fn picks_console_or_active_rdp_session() {
+        // 物理控制台正常登录：选中控制台
+        assert_eq!(
+            pick_target_session(1, &[s(0, false, false), s(1, true, true)]),
+            Some(1)
+        );
+        // 物理控制台锁屏/未登录，RDP 会话 2 活跃登录中：选中 RDP 会话 2
+        assert_eq!(
+            pick_target_session(
+                1,
+                &[s(0, false, false), s(1, false, false), s(2, true, true)],
+            ),
+            Some(2)
+        );
+        // 仅在物理控制台锁屏/登录界面：选中控制台
+        assert_eq!(
+            pick_target_session(1, &[s(0, false, false), s(1, true, false)]),
+            Some(1)
+        );
+        // 过渡期无有效会话：返回 None
+        assert_eq!(pick_target_session(NO_SESSION, &[s(0, false, false)]), None);
     }
 }
 

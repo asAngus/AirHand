@@ -1772,10 +1772,12 @@ button.big-code:hover {
 .device-item {
   position: relative;
   display: flex;
-  align-items: center;
-  gap: 11px;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 9px;
   min-height: 62px;
-  padding: 10px 8px 10px 12px;
+  padding: 11px 12px;
   border-radius: var(--r-lg);
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1802,12 +1804,24 @@ button.big-code:hover {
   cursor: default;
 }
 .device-item.disabled .avatar,
-.device-item.disabled .device-meta {
+.device-item.disabled .device-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.device-meta {
   opacity: 0.55;
 }
 .device-item.editing {
   cursor: default;
   border-color: var(--text);
+}
+.device-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
 }
 .device-meta {
   flex: 1;
@@ -1831,12 +1845,12 @@ button.big-code:hover {
 .device-sub {
   display: flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 4px 5px;
   min-width: 0;
   font-size: 11.5px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 .device-code {
   flex-shrink: 0;
@@ -1844,8 +1858,10 @@ button.big-code:hover {
 .device-right {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 .device-term-btn {
   display: inline-flex;
@@ -1873,13 +1889,18 @@ button.big-code:hover {
 }
 /* 悬停时出现重命名 / 移除 */
 .device-actions {
-  display: none;
-  gap: 0;
-  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
 }
 .device-item:hover .device-actions,
 .device-item:focus-within .device-actions {
-  display: flex;
+  opacity: 1;
+  pointer-events: auto;
 }
 
 /* 网页版用不了时的说明 */

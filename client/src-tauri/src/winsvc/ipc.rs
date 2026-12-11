@@ -1,7 +1,7 @@
 //! 托盘 ⇄ 系统服务里的被控端：命名管道，每行一条 JSON 消息。
 //!
-//! * 管道名带会话编号（`\\.\pipe\airhand-host-<会话>`），每个会话的托盘只连自己会话里的被控端；
-//!   被控端还会核对连上来的进程是不是在同一个会话里；
+//! * 使用系统级全局管道 `\\.\pipe\airhand-host`，物理控制台、RDP 远程桌面、多用户切换时任意会话里的托盘
+//!   都能连上被控端并管理配置；
 //! * 只有交互登录的用户（和 SYSTEM、管理员）能连接，而且不能另开同名管道冒充被控端（见 [`PIPE_SDDL`]）；
 //!   托盘还会核对管道的所有者是 SYSTEM（或管理员），普通用户的程序抢先开了同名管道也骗不了托盘；
 //! * 被控端 → 托盘：[`AgentStatus`]，连上时发一次，之后有变化就发；
@@ -31,8 +31,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_NONE, FILE_WRITE_DATA,
     OPEN_EXISTING,
 };
-use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
-use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::core::HSTRING;
 
@@ -54,9 +53,7 @@ pub(super) fn my_session() -> u32 {
     s
 }
 
-fn pipe_name(session: u32) -> String {
-    format!(r"\\.\pipe\airhand-host-{session}")
-}
+const HOST_PIPE: &str = r"\\.\pipe\airhand-host";
 
 /// 被控端 → 托盘
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,13 +220,12 @@ impl Agent {
     }
 }
 
-/// 在本会话的管道上接受托盘的连接
+/// 在系统级全局管道上接受所有本地活跃会话托盘的连接
 pub async fn serve(hub: StatusHub, agent: Agent) {
-    serve_on(pipe_name(my_session()), hub, agent).await
+    serve_on(HOST_PIPE.to_owned(), hub, agent).await
 }
 
 async fn serve_on(name: String, hub: StatusHub, agent: Agent) {
-    let session = my_session();
     let mut server = match create(&name, true) {
         Ok(s) => s,
         Err(e) => {
@@ -255,16 +251,6 @@ async fn serve_on(name: String, hub: StatusHub, agent: Agent) {
             }
         };
         let client = std::mem::replace(&mut server, next);
-        let mut client_session = u32::MAX;
-        unsafe {
-            use std::os::windows::io::AsRawHandle;
-            let _ =
-                GetNamedPipeClientSessionId(HANDLE(client.as_raw_handle()), &mut client_session);
-        }
-        if client_session != session {
-            warn!(client_session, "rejected a tray from another session");
-            continue;
-        }
         let (hub, agent) = (hub.clone(), agent.clone());
         tokio::spawn(async move {
             if let Err(e) = serve_tray(client, hub, agent).await {
@@ -526,14 +512,13 @@ async fn run(
     mut rx: mpsc::UnboundedReceiver<ToAgent>,
     on_stopped: impl FnOnce() + Send + 'static,
 ) {
-    let name = pipe_name(my_session());
     let mut seen_running = false;
     // 断开期间选的界面语言、外观、更新的设置：连上之后先发，不然就没记进配置文件
     let mut lang = None;
     let mut theme = None;
     let mut update = None;
     loop {
-        match open(&name) {
+        match open(HOST_PIPE) {
             Ok(pipe) => {
                 let first = [lang.take(), theme.take(), update.take()];
                 if let Err(e) = talk(pipe, &hub, &mut rx, &mut seen_running, first).await {
@@ -561,11 +546,10 @@ async fn run(
                 _ => {}
             }
         }
-        let (state, console) = tokio::task::spawn_blocking(|| {
-            (super::state(), unsafe { WTSGetActiveConsoleSessionId() })
-        })
-        .await
-        .unwrap_or((super::State::Running, my_session()));
+        let (state, target) =
+            tokio::task::spawn_blocking(|| (super::state(), super::service::target_session()))
+                .await
+                .unwrap_or((super::State::Running, Some(my_session())));
         if seen_running && matches!(state, super::State::Missing | super::State::Stopped) {
             info!(?state, "the Airhand service stopped");
             on_stopped();
@@ -578,8 +562,7 @@ async fn run(
             };
             let before = *svc;
             svc.running = running;
-            // 被控端只在控制台会话（物理屏幕前的那个）里运行
-            svc.elsewhere = console != my_session();
+            svc.elsewhere = target.is_some_and(|t| t != my_session());
             *svc != before
         });
         tokio::time::sleep(Duration::from_millis(500)).await;

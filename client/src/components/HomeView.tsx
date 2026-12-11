@@ -932,40 +932,42 @@ function DeviceItem({
       onClick={() => !off && !editing && onOpen()}
       onKeyDown={(e) => e.key === "Enter" && !off && !editing && onOpen()}
     >
-      <span className={`avatar ${session ? `on ${session.state}` : ""}`}>{title.slice(0, 1).toUpperCase()}</span>
-      <span className="device-meta">
-        {editing ? (
-          <input
-            className="device-rename"
-            autoFocus
-            defaultValue={title}
-            maxLength={60}
-            aria-label={t("devices.rename")}
-            onClick={(e) => e.stopPropagation()}
-            onFocus={(e) => e.target.select()}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (e.key === "Enter") finish(e.currentTarget.value);
-              else if (e.key === "Escape") finish(null);
-            }}
-            onBlur={(e) => finish(e.currentTarget.value)}
-          />
-        ) : (
-          <span className="device-name">{title}</span>
-        )}
-        <span className="device-sub">
-          {session && <span className={`dot ${session.state}`} />}
-          <span className="device-code">{fmtCode(d.code)}</span>
-          {serverLabel && <span className="badge subtle">{serverLabel}</span>}
-          {d.privacy && (
-            <span className="badge subtle privacy-badge" title={t("privacy.toggle")}>
-              <IconShield size={11} />
-            </span>
+      <div className="device-head">
+        <span className={`avatar ${session ? `on ${session.state}` : ""}`}>{title.slice(0, 1).toUpperCase()}</span>
+        <span className="device-meta">
+          {editing ? (
+            <input
+              className="device-rename"
+              autoFocus
+              defaultValue={title}
+              maxLength={60}
+              aria-label={t("devices.rename")}
+              onClick={(e) => e.stopPropagation()}
+              onFocus={(e) => e.target.select()}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === "Enter") finish(e.currentTarget.value);
+                else if (e.key === "Escape") finish(null);
+              }}
+              onBlur={(e) => finish(e.currentTarget.value)}
+            />
+          ) : (
+            <span className="device-name">{title}</span>
           )}
-          {status && <span className="ellipsis">· {status}</span>}
-          {!session && d.quality && <span className="ellipsis">· {p ? presetName(p) : t("connect.customQuality")}</span>}
+          <span className="device-sub">
+            {session && <span className={`dot ${session.state}`} />}
+            <span className="device-code">{fmtCode(d.code)}</span>
+            {serverLabel && <span className="badge subtle">{serverLabel}</span>}
+            {d.privacy && (
+              <span className="badge subtle privacy-badge" title={t("privacy.toggle")}>
+                <IconShield size={11} />
+              </span>
+            )}
+            {status && <span className="ellipsis">· {status}</span>}
+            {!session && d.quality && <span className="ellipsis">· {p ? presetName(p) : t("connect.customQuality")}</span>}
+          </span>
         </span>
-      </span>
+      </div>
       {!editing && (
         <span className="device-right">
           <button

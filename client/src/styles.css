@@ -567,16 +567,20 @@ html.os-web .title-actions {
   flex-shrink: 0;
   display: inline-block;
 }
-.dot.live {
+.dot.live,
+.dot.good {
   background: var(--good-dot);
 }
 .dot.connecting,
 .dot.reconnecting,
-.dot.waiting {
+.dot.waiting,
+.dot.warn,
+.dot.trying {
   background: var(--warn-dot);
   animation: pulse 1.2s infinite;
 }
-.dot.closed {
+.dot.closed,
+.dot.bad {
   background: var(--bad-dot);
 }
 /* 一直在跳的圆点：有人正在控制本机 */
@@ -637,6 +641,11 @@ html.os-web .title-actions {
   background: var(--primary);
   box-shadow: none;
 }
+.avatar.live {
+  color: var(--good);
+  background: var(--good-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--good) 28%, transparent);
+}
 .badge {
   flex-shrink: 0;
   display: inline-flex;
@@ -654,6 +663,12 @@ html.os-web .title-actions {
 .badge.warn {
   color: var(--warn);
   background: var(--warn-soft);
+  box-shadow: none;
+}
+.badge.good {
+  gap: 5px;
+  color: var(--good);
+  background: var(--good-soft);
   box-shadow: none;
 }
 .status-pill {
@@ -1587,6 +1602,83 @@ button.big-code:hover {
   font-size: 11.5px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+}
+
+/* 本机被连接历史 */
+.host-visits {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.host-visits-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.host-visits-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.visit-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.visits-settings-row .visit-list {
+  max-height: 360px;
+  width: 100%;
+}
+.visit-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--sunken);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.visit-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.visit-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.visit-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.visit-sub {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.visits-empty {
+  margin: 0;
+  padding: 8px 0;
+  font-size: 12.5px;
+  color: var(--text-3);
 }
 
 /* 连接 */

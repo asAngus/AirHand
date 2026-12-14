@@ -364,9 +364,10 @@ async fn run(
                 gate: gate.clone(),
                 code: code.clone(),
                 index: idx,
-                server_addr,
+                server_addr: server_addr.clone(),
             });
             let g = gate.clone();
+            let srv = server_addr;
             let link = sl.link.clone();
             runner_tasks.spawn(async move {
                 airhand_link::host::run(
@@ -376,8 +377,11 @@ async fn run(
                     events,
                     move |inc| {
                         let gate = g.clone();
+                        let srv = srv.clone();
+                        let sid = inc.session_id;
                         async move {
-                            let _ = session::run(inc, gate).await;
+                            let _ = session::run(inc, gate.clone(), srv.clone()).await;
+                            gate.ended(&srv, sid);
                         }
                     },
                     rx,
@@ -471,11 +475,13 @@ impl HostEvents for TrayStatus {
     }
 
     fn ended(&self, session_id: u64) {
+        self.gate.ended(&self.server_addr, session_id);
         self.hub
             .send_modify(|s| s.host.controllers.retain(|c| c.session_id != session_id));
     }
 
     fn offline(&self) {
+        self.gate.end_server(&self.server_addr);
         self.hub.send_modify(|s| {
             if let Some(entry) = s.host.servers.get_mut(self.index) {
                 entry.code = None;

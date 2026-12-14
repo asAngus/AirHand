@@ -1447,6 +1447,9 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(item) = old.get("paired").filter(|i| i.is_array_of_tables()) {
         doc["paired"] = item.clone();
     }
+    if let Some(item) = old.get("visit").filter(|i| i.is_array_of_tables()) {
+        doc["visit"] = item.clone();
+    }
     // 设备写在最后，前面有自己的说明
     if let Some(item) = old.get("device").filter(|i| i.is_array_of_tables()) {
         doc["device"] = item.clone();
@@ -2291,6 +2294,117 @@ fn put_paired(doc: &mut DocumentMut, list: &[Paired]) {
     }
 }
 
+pub const MAX_VISITS: usize = 100;
+
+fn visit_comment() -> String {
+    tr!(
+        "# 本机被连接历史：哪些控制端在什么时候连接过本机（最新在前，最多 100 条）\n",
+        "# Inbound connection history: which controllers connected to this computer and when (newest first, up to 100)\n"
+    )
+}
+
+fn parse_visit_time(item: Option<&Item>) -> Option<i64> {
+    match item {
+        Some(Item::Value(toml_edit::Value::Datetime(d))) => crate::devices::to_millis(d.value()),
+        Some(Item::Value(toml_edit::Value::Integer(i))) => Some(*i.value()),
+        _ => None,
+    }
+}
+
+/// 读取 `config.toml` 里记录的本机被连接历史（最多 [`MAX_VISITS`] 条，按时间降序）
+pub fn visits() -> Vec<crate::status::HostVisit> {
+    let Some(doc) = read_text().and_then(|t| t.parse::<DocumentMut>().ok()) else {
+        return Vec::new();
+    };
+    visits_in(&doc)
+}
+
+fn visits_in(doc: &DocumentMut) -> Vec<crate::status::HostVisit> {
+    let Some(arr) = doc.get("visit").and_then(Item::as_array_of_tables) else {
+        return Vec::new();
+    };
+    let str_of = |t: &toml_edit::Table, k: &str, limit: usize| -> String {
+        t.get(k)
+            .and_then(Item::as_str)
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(limit)
+            .collect()
+    };
+    let mut out: Vec<crate::status::HostVisit> = arr
+        .iter()
+        .filter_map(|t| {
+            let started_at = parse_visit_time(t.get("started_at"))?;
+            Some(crate::status::HostVisit {
+                started_at,
+                ended_at: parse_visit_time(t.get("ended_at")),
+                active: false,
+                name: str_of(t, "name", 128),
+                os: str_of(t, "os", 128),
+                ip: str_of(t, "ip", 64),
+                key: str_of(t, "key", 128).to_ascii_lowercase(),
+                safety: str_of(t, "safety", 32),
+                server: str_of(t, "server", 128),
+                terminal: t.get("terminal").and_then(Item::as_bool) == Some(true),
+                newly_paired: t.get("newly_paired").and_then(Item::as_bool) == Some(true),
+            })
+        })
+        .collect();
+    out.truncate(MAX_VISITS);
+    out
+}
+
+/// 保存本机被连接历史（`[[visit]]`，整个替换）
+pub fn save_visits(list: &[crate::status::HostVisit]) -> Result<()> {
+    edit(|doc| {
+        put_visits(doc, list);
+        Ok(())
+    })
+}
+
+fn put_visits(doc: &mut DocumentMut, list: &[crate::status::HostVisit]) {
+    let mut arr = toml_edit::ArrayOfTables::new();
+    for v in list.iter().take(MAX_VISITS) {
+        let Some(dt) = crate::devices::from_millis(v.started_at) else {
+            continue;
+        };
+        let mut t = toml_edit::Table::new();
+        t["started_at"] = toml_edit::value(dt);
+        if let Some(end_dt) = v.ended_at.and_then(crate::devices::from_millis) {
+            t["ended_at"] = toml_edit::value(end_dt);
+        }
+        let put_str = |tbl: &mut toml_edit::Table, k: &str, val: &str, limit: usize| {
+            let clean: String = val.trim().chars().take(limit).collect();
+            if !clean.is_empty() {
+                tbl[k] = toml_edit::value(clean);
+            }
+        };
+        put_str(&mut t, "name", &v.name, 128);
+        put_str(&mut t, "os", &v.os, 128);
+        put_str(&mut t, "ip", &v.ip, 64);
+        put_str(&mut t, "key", &v.key, 128);
+        put_str(&mut t, "safety", &v.safety, 32);
+        put_str(&mut t, "server", &v.server, 128);
+        if v.terminal {
+            t["terminal"] = toml_edit::value(true);
+        }
+        if v.newly_paired {
+            t["newly_paired"] = toml_edit::value(true);
+        }
+        arr.push(t);
+    }
+    if let Some(first) = arr.get_mut(0) {
+        first
+            .decor_mut()
+            .set_prefix(format!("\n{}", visit_comment()));
+    }
+    doc.remove("visit");
+    if !arr.is_empty() {
+        doc.insert("visit", Item::ArrayOfTables(arr));
+    }
+}
+
 fn host_table(doc: &mut DocumentMut) -> Result<&mut toml_edit::Table> {
     let item = doc.entry("host").or_insert_with(|| {
         let mut t = toml_edit::Table::new();
@@ -2783,6 +2897,40 @@ mod tests {
         assert_eq!(odd.update_channel, Channel::Stable);
     }
 
+    #[test]
+    fn visits_roundtrip_and_survives_regeneration() {
+        let mut doc: DocumentMut = template().parse().unwrap();
+        let list = vec![crate::status::HostVisit {
+            started_at: 1_762_597_230_000,
+            ended_at: Some(1_762_597_830_000),
+            active: true,
+            name: "Admin-Mac".into(),
+            os: "macOS 15.3".into(),
+            ip: "192.168.1.25".into(),
+            key: "ab".repeat(32),
+            safety: "123456".into(),
+            server: "192.168.20.90:4433".into(),
+            terminal: true,
+            newly_paired: true,
+        }];
+        put_visits(&mut doc, &list);
+        let text = doc.to_string();
+        assert!(text.contains(&visit_comment()));
+        let parsed = visits_in(&text.parse().unwrap());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Admin-Mac");
+        assert_eq!(parsed[0].ended_at, Some(1_762_597_830_000));
+        assert!(!parsed[0].active);
+        assert!(parsed[0].terminal);
+        assert!(parsed[0].newly_paired);
+
+        let regen = regenerate(Some(&text)).unwrap();
+        assert_eq!(visits_in(&regen).len(), 1);
+
+        put_visits(&mut doc, &[]);
+        assert!(!doc.to_string().contains("[[visit]]"));
+    }
+
     fn device(code: &str) -> crate::devices::Device {
         crate::devices::Device {
             code: code.into(),
@@ -2796,7 +2944,7 @@ mod tests {
             system_keys: None,
             server: None,
             privacy: false,
-            swap_ctrl_command: false,
+            swap_ctrl_command: None,
             host_key: None,
         }
     }

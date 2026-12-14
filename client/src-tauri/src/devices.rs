@@ -14,7 +14,7 @@
 //! ```
 //!
 //! `mouse` 是上次用的鼠标模式（控制台的"桌面" / "游戏"，没有就是"自动"）。
-//! `swap_ctrl_command = true`：操作这台 Mac 时互换 Ctrl 和 Command；默认关闭。
+//! `swap_ctrl_command = true / false`：跨平台（Mac ⇄ Windows/Linux）时是否互换 Ctrl 和 Command；省略时按平台默认（Mac 连 Windows/Linux 默认开启）。
 //!
 //! `host_key` 是那台电脑的端到端加密公钥（第一次连上时记下，见 `airhand_link::controller` 的"端到端加密"）：
 //! 之后只认它，对不上就警告。是公钥，不用加密。
@@ -82,7 +82,7 @@ pub struct Device {
     #[serde(default)]
     pub privacy: bool,
     #[serde(default)]
-    pub swap_ctrl_command: bool,
+    pub swap_ctrl_command: Option<bool>,
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -207,7 +207,7 @@ fn from_table(t: &Table) -> Option<Device> {
                 .map(Into::into),
             server: (!server.is_empty()).then_some(server),
             privacy: t.get("privacy").and_then(Item::as_bool) == Some(true),
-            swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
+            swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool),
             host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
         })
 }
@@ -304,8 +304,8 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(sk) = d.system_keys.as_deref().and_then(system_keys_mode) {
         t["system_keys"] = toml_edit::value(sk);
     }
-    if d.swap_ctrl_command {
-        t["swap_ctrl_command"] = toml_edit::value(true);
+    if let Some(swap) = d.swap_ctrl_command {
+        t["swap_ctrl_command"] = toml_edit::value(swap);
     }
     if d.privacy {
         t["privacy"] = toml_edit::value(true);
@@ -410,7 +410,7 @@ mod tests {
             system_keys: None,
             server: None,
             privacy: false,
-            swap_ctrl_command: true,
+            swap_ctrl_command: Some(true),
             host_key: Some("ab".repeat(32)),
         }
     }
@@ -445,7 +445,7 @@ mod tests {
             quality: None,
             mouse: None,
             system_keys: None,
-            swap_ctrl_command: false,
+            swap_ctrl_command: None,
             last_used: 0,
             host_key: None,
             ..d.clone()

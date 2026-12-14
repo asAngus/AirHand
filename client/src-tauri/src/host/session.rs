@@ -177,7 +177,7 @@ async fn wait_for_displays(wait: Duration) -> Vec<DisplayInfo> {
     Vec::new()
 }
 
-pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
+pub async fn run(inc: Incoming, gate: Arc<DesktopGate>, server: String) -> Result<()> {
     let session_id = inc.session_id;
     let ip = inc.peer.ip;
     let presence = ending::Slot::default();
@@ -191,7 +191,7 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
         VIDEO_QUEUE,
         audio::QUEUE,
         |admitted, senders| {
-            let identity = (gate.clone(), ip, admitted.clone());
+            let identity = (gate.clone(), server.clone(), ip, admitted.clone());
             if admitted.terminal {
                 return Either::Right(super::terminal::TerminalSession::new(
                     session_id,
@@ -220,6 +220,7 @@ struct Desktop {
     /// 认证完成后暂存，控制端确认了握手（[`Platform::confirmed`]）才发布为活动控制端。
     identity: Option<(
         Arc<DesktopGate>,
+        String,
         std::net::IpAddr,
         airhand_link::host::Admitted,
     )>,
@@ -664,8 +665,8 @@ impl Platform for Desktop {
     /// 控制端确认了握手：是真的在连（重放的握手消息走不到这里），这时才在托盘里显示它、
     /// 打开它在握手里要的防窥模式（断线重连时接着开着，见 [`virtual_display`]）
     fn confirmed(&mut self) {
-        if let Some((gate, ip, admitted)) = self.identity.take() {
-            gate.admitted(self.session_id, ip, &admitted);
+        if let Some((gate, server, ip, admitted)) = self.identity.take() {
+            gate.admitted(self.session_id, &server, ip, &admitted);
         }
         self.presence.confirmed(self.session_id);
         // 这个控制端的手柄（断线重连的：还插着的那几个）从现在起归这个会话

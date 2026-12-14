@@ -556,7 +556,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     )}
                   </>
                 )}
-                {s.hostPlatform === "mac" && (
+                {s.canSwapCtrlCommand && (
                   <>
                     <div className="dd-sep" />
                     <label className="dd-item toggle">

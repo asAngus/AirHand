@@ -255,7 +255,7 @@ export function rememberSession(s: RemoteSession) {
     hostKey: s.hostKey,
     mouse: s.mouseMode,
     server: s.server,
-    swapCtrlCommand: s.swapCtrlCommand,
+    swapCtrlCommand: s.swapCtrlCommandPref,
     systemKeys: s.systemKeysMode === "auto" ? null : s.systemKeysMode,
     privacy: s.privacyWanted,
   };
@@ -289,7 +289,7 @@ function rememberInputSettings(s: RemoteSession) {
       s.code,
       {
         mouse: s.mouseMode,
-        swapCtrlCommand: s.swapCtrlCommand,
+        swapCtrlCommand: s.swapCtrlCommandPref,
         systemKeys: s.systemKeysMode === "auto" ? null : s.systemKeysMode,
       },
       s.server,

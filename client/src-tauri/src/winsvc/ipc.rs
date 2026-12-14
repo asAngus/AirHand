@@ -91,6 +91,8 @@ pub enum ToAgent {
     ClearTempPairingCode,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
+    /// 清空本机被连接历史记录
+    ClearVisits,
     /// 控制台的身份（那个用户的 DPAPI 加密过，见 [`crate::config::controller_identity`]）写进 config.toml
     SaveControllerKey {
         key: String,
@@ -333,6 +335,10 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
         ToAgent::ForgetPaired => {
             let gate = agent.gate.clone();
             let _ = tokio::task::spawn_blocking(move || gate.forget_paired()).await;
+        }
+        ToAgent::ClearVisits => {
+            let gate = agent.gate.clone();
+            let _ = tokio::task::spawn_blocking(move || gate.clear_visits()).await;
         }
         ToAgent::SaveControllerKey { key } => {
             let r =

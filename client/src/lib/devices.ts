@@ -26,7 +26,7 @@ export function remember(
     hostKey?: string | null;
     mouse?: MouseMode | null;
     server?: string | null;
-    swapCtrlCommand?: boolean;
+    swapCtrlCommand?: boolean | null;
     systemKeys?: SystemKeysMode | null;
     privacy?: boolean;
   },
@@ -46,7 +46,7 @@ export function remember(
     quality: seen.quality ?? old?.quality ?? null,
     mouse: seen.mouse ?? old?.mouse ?? null,
     server: srv ?? old?.server ?? null,
-    swapCtrlCommand: seen.swapCtrlCommand ?? old?.swapCtrlCommand ?? false,
+    swapCtrlCommand: seen.swapCtrlCommand !== undefined ? seen.swapCtrlCommand : (old?.swapCtrlCommand ?? null),
     systemKeys: seen.systemKeys !== undefined ? seen.systemKeys : (old?.systemKeys ?? null),
     privacy: seen.privacy ?? old?.privacy ?? false,
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
@@ -113,4 +113,29 @@ export function relativeTime(ms: number, now: number, locale: string): string {
   if (s < 86400) return rtf.format(-Math.floor(s / 3600), "hour");
   if (s < 86400 * 30) return rtf.format(-Math.floor(s / 86400), "day");
   return new Date(ms).toLocaleDateString(locale);
+}
+
+/** 格式化来访记录的本地日期时间 */
+export function formatVisitTime(ms: number, locale: string): string {
+  if (!ms) return "";
+  return new Date(ms).toLocaleString(locale, {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+/** 格式化来访连接时长 */
+export function formatVisitDuration(startedAt: number, endedAt: number, isZh: boolean): string {
+  const sec = Math.max(0, Math.round((endedAt - startedAt) / 1000));
+  if (sec < 60) return isZh ? `${sec} 秒` : `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return isZh ? (remSec > 0 ? `${min} 分 ${remSec} 秒` : `${min} 分钟`) : (remSec > 0 ? `${min}m ${remSec}s` : `${min}m`);
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return isZh ? (remMin > 0 ? `${hr} 小时 ${remMin} 分` : `${hr} 小时`) : (remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`);
 }

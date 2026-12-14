@@ -88,6 +88,9 @@ pub struct HostStatus {
     /// 隐私屏设置/图片版本号（变更时递增，用于同步预览与 Windows 服务通知）
     #[serde(default)]
     pub privacy_rev: u64,
+    /// 本机最近被控制端连接的历史记录（最近连接在前）
+    #[serde(default)]
+    pub visits: Vec<HostVisit>,
 }
 
 impl Default for HostStatus {
@@ -108,6 +111,7 @@ impl Default for HostStatus {
             privacy_custom_image: false,
             auto_privacy: false,
             privacy_rev: 1,
+            visits: Vec::new(),
         }
     }
 }
@@ -123,6 +127,43 @@ pub struct ServiceStatus {
     pub elsewhere: bool,
     /// 开机自动启动
     pub autostart: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostVisit {
+    /// 开始连接时间（Unix 毫秒）
+    pub started_at: i64,
+    /// 断开时间（Unix 毫秒）；当前仍在连接或异常退出未记到时为 `None`
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    /// 本次运行中是否仍处于活跃连接状态（仅内存态，不写进 config.toml）
+    #[serde(default)]
+    pub active: bool,
+    /// 控制端设备名称
+    #[serde(default)]
+    pub name: String,
+    /// 控制端系统版本
+    #[serde(default)]
+    pub os: String,
+    /// 控制端对本机可见的网络地址
+    #[serde(default)]
+    pub ip: String,
+    /// 控制端端到端公钥（64 位十六进制）
+    #[serde(default)]
+    pub key: String,
+    /// 本次会话核对安全码
+    #[serde(default)]
+    pub safety: String,
+    /// 经由的中转服务器地址
+    #[serde(default)]
+    pub server: String,
+    /// 是否为纯终端 / 端口映射会话
+    #[serde(default)]
+    pub terminal: bool,
+    /// 本次连接是否刚完成了首次配对
+    #[serde(default)]
+    pub newly_paired: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +217,7 @@ pub struct HostView {
     pub pairing_locked: bool,
     pub paired: usize,
     pub controllers: Vec<ControllerView>,
+    pub visits: Vec<HostVisit>,
     /// 开机 / 登录时自动启动。`None`：这里没有这一项（Linux、调试构建）
     pub autostart: Option<AutostartView>,
     pub lock_on_end: Option<bool>,
@@ -288,6 +330,7 @@ impl HostView {
                     terminal: c.terminal,
                 })
                 .collect(),
+            visits: h.visits.clone(),
             autostart: autostart(st),
             lock_on_end: h.lock_on_end,
             remote_terminal: h.remote_terminal,

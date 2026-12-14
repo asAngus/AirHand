@@ -51,6 +51,7 @@ import {
   IconWarn,
 } from "./Icons";
 import { Logo } from "./Logo";
+import { HostVisitList } from "./HostVisitList";
 
 const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings }[] = [
   { id: "general", label: "settings.general", icon: IconSettings },
@@ -459,6 +460,30 @@ function HostPage({ host }: { host: HostState }) {
               {t("security.forget")}
             </button>
           </Row>
+        </Group>
+      )}
+      {host && host.runtime === "running" && (
+        <Group title={t("security.visits")} foot={t("security.visitsHint")}>
+          <div className="row">
+            <div className="row-text">
+              <div className="row-title">
+                {t("security.visits")}
+                {(host.visits?.length ?? 0) > 0 && <span className="count">{host.visits?.length}</span>}
+              </div>
+            </div>
+            <div className="row-control">
+              <button
+                className="danger-ghost small"
+                disabled={(host.visits?.length ?? 0) === 0}
+                onClick={() => hostAction({ cmd: "clearVisits" })}
+              >
+                {t("host.visits.clear")}
+              </button>
+            </div>
+          </div>
+          <div className="row stack visits-settings-row">
+            <HostVisitList visits={host.visits ?? []} />
+          </div>
         </Group>
       )}
     </>

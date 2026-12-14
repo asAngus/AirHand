@@ -5,20 +5,45 @@
 //!   [`airhand_link::host::pairing`]；这里只管保存到哪里、托盘里显示什么；
 //! * 更换控制码时配对码也换一个、配对过的控制端全部忘掉（见 [`DesktopGate::reset`]）。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use airhand_link::host::{Admitted, Gate, Pairing, PairingState, PairingStore};
-use airhand_link::secure::{Identity, PairingAttempt, hex};
+use airhand_link::secure::{Admission, Identity, PairingAttempt, hex};
 use airhand_proto::handshake::PublicKey;
 use tracing::{info, warn};
 
 use crate::config;
-use crate::status::StatusHub;
+use crate::status::{HostVisit, StatusHub};
+
+static VISIT_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct VisitLog {
+    next_id: u64,
+    items: Vec<(u64, HostVisit)>,
+    active: HashMap<(String, u64), u64>,
+}
+
+impl VisitLog {
+    fn snapshot(&self) -> Vec<HostVisit> {
+        self.items.iter().map(|(_, v)| v.clone()).collect()
+    }
+}
 
 pub struct DesktopGate {
     identity: Identity,
     pairing: Pairing,
     hub: StatusHub,
+    visits: Arc<Mutex<VisitLog>>,
 }
 
 /// 配对状态写进 config.toml，托盘里显示配对码、暂停了没有、配对过几个
@@ -78,12 +103,26 @@ impl DesktopGate {
         };
         let pairing = Pairing::new(Some(saved.pairing), ConfigStore(hub.clone()));
         let state = pairing.state();
+        let initial_visits = config::visits();
         info!(key = %hex(identity.public()), paired = state.paired.len(), "host identity loaded");
         publish(&hub, &state);
+        let log = VisitLog {
+            next_id: 0,
+            items: initial_visits
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u64 + 1, v.clone()))
+                .collect(),
+            active: HashMap::new(),
+        };
+        let mut log = log;
+        log.next_id = log.items.len() as u64;
+        hub.send_modify(|s| s.host.visits = initial_visits);
         Arc::new(Self {
             identity,
             pairing,
             hub,
+            visits: Arc::new(Mutex::new(log)),
         })
     }
 
@@ -107,13 +146,46 @@ impl DesktopGate {
         self.pairing.forget();
     }
 
+    /// 清空本机被连接历史记录
+    pub fn clear_visits(&self) {
+        {
+            let mut log = self.visits.lock().unwrap_or_else(|e| e.into_inner());
+            log.items.clear();
+            log.active.clear();
+        }
+        self.hub.send_modify(|s| s.host.visits.clear());
+        self.persist_visits();
+    }
+
     /// 更换控制码：配对码也换一个，配对过的控制端全部忘掉
     pub fn reset(&self) {
         self.pairing.reset();
     }
 
     /// 会话已经通过认证并开始：只显示加密握手中确认过的名称。服务器的 Incoming 不发布到列表。
-    pub fn admitted(&self, session_id: u64, ip: std::net::IpAddr, a: &Admitted) {
+    pub fn admitted(&self, session_id: u64, server: &str, ip: std::net::IpAddr, a: &Admitted) {
+        let visit = HostVisit {
+            started_at: now_millis(),
+            ended_at: None,
+            active: true,
+            name: a.name.clone(),
+            os: a.os.clone(),
+            ip: ip.to_string(),
+            key: hex(&a.key),
+            safety: a.safety.clone(),
+            server: server.to_string(),
+            terminal: a.terminal,
+            newly_paired: matches!(a.admission, Admission::Paired),
+        };
+        let snapshot = {
+            let mut log = self.visits.lock().unwrap_or_else(|e| e.into_inner());
+            log.next_id += 1;
+            let vid = log.next_id;
+            log.active.insert((server.to_string(), session_id), vid);
+            log.items.insert(0, (vid, visit));
+            log.items.truncate(config::MAX_VISITS);
+            log.snapshot()
+        };
         self.hub.send_modify(|s| {
             s.host.controllers.push(crate::status::Controller {
                 session_id,
@@ -124,7 +196,70 @@ impl DesktopGate {
                 safety: Some(a.safety.clone()),
                 terminal: a.terminal,
             });
+            s.host.visits = snapshot;
         });
+        self.persist_visits();
+    }
+
+    /// 会话结束：给对应来访记录补上断开时间并写回 config.toml
+    pub fn ended(&self, server: &str, session_id: u64) {
+        let snapshot = {
+            let mut log = self.visits.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(vid) = log.active.remove(&(server.to_string(), session_id)) else {
+                return;
+            };
+            let now = now_millis();
+            if let Some((_, v)) = log.items.iter_mut().find(|(id, _)| *id == vid) {
+                v.active = false;
+                v.ended_at = Some(now.max(v.started_at));
+            }
+            log.snapshot()
+        };
+        self.hub.send_modify(|s| s.host.visits = snapshot);
+        self.persist_visits();
+    }
+
+    /// 中转服务器断线：把该服务器上仍标记活跃的来访记录收尾
+    pub fn end_server(&self, server: &str) {
+        let snapshot = {
+            let mut log = self.visits.lock().unwrap_or_else(|e| e.into_inner());
+            let vids: Vec<u64> = log
+                .active
+                .iter()
+                .filter(|((srv, _), _)| srv == server)
+                .map(|(_, &vid)| vid)
+                .collect();
+            if vids.is_empty() {
+                return;
+            }
+            log.active.retain(|(srv, _), _| srv != server);
+            let now = now_millis();
+            for (id, v) in &mut log.items {
+                if vids.contains(id) {
+                    v.active = false;
+                    v.ended_at = Some(now.max(v.started_at));
+                }
+            }
+            log.snapshot()
+        };
+        self.hub.send_modify(|s| s.host.visits = snapshot);
+        self.persist_visits();
+    }
+
+    fn persist_visits(&self) {
+        let visits = self.visits.clone();
+        let write = move || {
+            let _guard = VISIT_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = visits.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
+            if let Err(e) = config::save_visits(&snapshot) {
+                warn!("can't save host visit history: {e:#}");
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(write);
+        } else {
+            write();
+        }
     }
 }
 
@@ -229,5 +364,51 @@ mod tests {
         gate.reset();
         assert!(!gate.is_known(&key));
         assert_eq!(hub.borrow().host.paired, 0);
+    }
+
+    #[test]
+    fn visits_record_connect_disconnect_and_clear() {
+        use airhand_proto::session::QualitySettings;
+        let hub = crate::status::new_hub();
+        let gate = DesktopGate::load(hub.clone());
+        let key = *Identity::generate().public();
+        let admitted = Admitted {
+            key,
+            name: "Remote-PC".into(),
+            os: "Windows 11".into(),
+            safety: "654321".into(),
+            admission: Admission::Paired,
+            settings: QualitySettings {
+                fps: 30,
+                bitrate_kbps: 4000,
+                max_short: 1080,
+                adaptive: true,
+                codec: airhand_proto::session::Codec::H264,
+                draw_cursor: false,
+            },
+            audio: false,
+            view: Vec::new(),
+            privacy: false,
+            terminal: false,
+        };
+        gate.admitted(7, "192.168.20.90:4433", "10.0.0.5".parse().unwrap(), &admitted);
+        {
+            let st = hub.borrow();
+            assert_eq!(st.host.controllers.len(), 1);
+            assert_eq!(st.host.visits.len(), 1);
+            assert!(st.host.visits[0].active);
+            assert_eq!(st.host.visits[0].name, "Remote-PC");
+            assert_eq!(st.host.visits[0].ip, "10.0.0.5");
+            assert!(st.host.visits[0].newly_paired);
+        }
+        gate.ended("192.168.20.90:4433", 7);
+        {
+            let st = hub.borrow();
+            assert_eq!(st.host.visits.len(), 1);
+            assert!(!st.host.visits[0].active);
+            assert!(st.host.visits[0].ended_at.is_some());
+        }
+        gate.clear_visits();
+        assert!(hub.borrow().host.visits.is_empty());
     }
 }

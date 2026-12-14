@@ -116,6 +116,8 @@ enum PairingCmd {
     ClearTempCode,
     /// 忘掉所有配对过的控制端
     Forget,
+    /// 清空本机被连接历史记录
+    ClearVisits,
 }
 
 impl Hosting {
@@ -204,6 +206,7 @@ impl Hosting {
                     PairingCmd::NewTempCode => gate.new_temp_pairing_code(),
                     PairingCmd::ClearTempCode => gate.clear_temp_pairing_code(),
                     PairingCmd::Forget => gate.forget_paired(),
+                    PairingCmd::ClearVisits => gate.clear_visits(),
                 });
             }
             #[cfg(windows)]
@@ -212,6 +215,7 @@ impl Hosting {
                 PairingCmd::NewTempCode => winsvc::ipc::ToAgent::NewTempPairingCode,
                 PairingCmd::ClearTempCode => winsvc::ipc::ToAgent::ClearTempPairingCode,
                 PairingCmd::Forget => winsvc::ipc::ToAgent::ForgetPaired,
+                PairingCmd::ClearVisits => winsvc::ipc::ToAgent::ClearVisits,
             }),
         }
     }
@@ -517,6 +521,8 @@ enum Action {
     ClearTempPairing,
     /// 忘掉所有配对过的控制端
     ForgetPaired,
+    /// 清空本机被连接历史记录
+    ClearVisits,
     SetLockOnEnd {
         on: bool,
     },
@@ -588,12 +594,17 @@ fn do_action(app: &AppHandle, action: Action) {
                 }
             }
         }
-        Action::NewPairing | Action::NewTempPairing | Action::ClearTempPairing | Action::ForgetPaired => {
+        Action::NewPairing
+        | Action::NewTempPairing
+        | Action::ClearTempPairing
+        | Action::ForgetPaired
+        | Action::ClearVisits => {
             let cmd = match action {
                 Action::NewPairing => PairingCmd::NewCode,
                 Action::NewTempPairing => PairingCmd::NewTempCode,
                 Action::ClearTempPairing => PairingCmd::ClearTempCode,
-                _ => PairingCmd::Forget,
+                Action::ForgetPaired => PairingCmd::Forget,
+                _ => PairingCmd::ClearVisits,
             };
             if let Some(h) = &state.services.lock().unwrap().host {
                 h.pairing(cmd);

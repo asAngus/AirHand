@@ -61,6 +61,7 @@ import { fitSize, viewMaxShort } from "./fit";
 import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
 import { hitTest, layoutTiles, placeDisplays, type Rect } from "./screens";
 import { Popout } from "./popout";
+import { OS } from "./platform";
 import { ViewScroll } from "./scroll-style";
 
 /** waiting = 对方掉线了，等它重新上线（服务器会通知，见 hostOnline） */
@@ -208,7 +209,8 @@ export class RemoteSession implements GamepadTarget {
   /** 画质设置变了：记进我的设备，下次用同样的画质连 */
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
   /** 按设备记住的偏好，只在对方报告 mac 平台时用于输入 */
-  swapCtrlCommand = false;
+  /** 按设备记住的 Ctrl / Command 互换偏好（null 表示跟随平台默认：Mac 连 Windows/Linux 默认开启） */
+  swapCtrlCommandPref: boolean | null = null;
   /** 系统快捷键传递到远端的模式：auto（全屏时）/ always / off */
   systemKeysMode: SystemKeysMode = "auto";
   /** 原生系统快捷键拦截目前是否已激活 */
@@ -366,7 +368,7 @@ export class RemoteSession implements GamepadTarget {
       },
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
-    this.swapCtrlCommand = saved?.swapCtrlCommand ?? false;
+    this.swapCtrlCommandPref = saved?.swapCtrlCommand ?? null;
     this.systemKeysMode = saved?.systemKeys ?? "auto";
     this.unNativeKey =
       api.onNativeKey?.((ev) => {
@@ -413,7 +415,7 @@ export class RemoteSession implements GamepadTarget {
       this.applyCursor();
       this.emit();
     };
-    input.shouldSwapCtrlCommand = () => this.hostPlatform === "mac" && this.swapCtrlCommand;
+    input.shouldSwapCtrlCommand = () => this.swapCtrlCommand;
     // 让对方"释放所有按键"时它也把手柄放回了原位：之后重新发一遍手柄现在的样子（按着不动的也得告诉它）
     input.onReleaseAll = () => {
       if (this.gamepadClaimed) gamepads.resync(this);
@@ -1888,9 +1890,24 @@ export class RemoteSession implements GamepadTarget {
     if (piece) this.enqueue([{ type: "text", text: piece }], true);
   }
 
+  /** 是否支持互换 Ctrl 与 Command（连 Mac 时可选，Mac 连 Windows / Linux 时默认开启并可切换） */
+  get canSwapCtrlCommand(): boolean {
+    return (
+      this.hostPlatform === "mac" ||
+      (OS === "mac" && (this.hostPlatform === "windows" || this.hostPlatform === "linux"))
+    );
+  }
+
+  /** 当前是否启用 Ctrl ⇄ Command 互换（Mac 连 Windows / Linux 默认开启，其余默认关闭） */
+  get swapCtrlCommand(): boolean {
+    if (!this.canSwapCtrlCommand) return false;
+    if (this.swapCtrlCommandPref !== null) return this.swapCtrlCommandPref;
+    return OS === "mac" && (this.hostPlatform === "windows" || this.hostPlatform === "linux");
+  }
+
   setSwapCtrlCommand(enabled: boolean) {
-    if (this.hostPlatform !== "mac" || this.swapCtrlCommand === enabled) return;
-    this.swapCtrlCommand = enabled;
+    if (!this.canSwapCtrlCommand || this.swapCtrlCommand === enabled) return;
+    this.swapCtrlCommandPref = enabled;
     this.onInputSettingsChange?.(this);
     this.emit();
   }

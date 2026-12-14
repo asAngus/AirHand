@@ -594,3 +594,23 @@ test("焦点离开 canvas 或点击外部时立即更新 focused 状态", () => 
   assert.deepEqual(focusEvents, [true, false, true, false]);
   input.dispose();
 });
+
+test("Mac 连 Windows 开启互换时 Command+A/C/V 映射为 Control+A/C/V", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: string[] = [];
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  });
+  input.interactive = true;
+  input.shouldSwapCtrlCommand = () => true;
+
+  for (const key of ["KeyA", "KeyC", "KeyV"]) {
+    fire("keydown", { code: "MetaLeft", metaKey: true });
+    fire("keydown", { code: key, metaKey: true });
+    fire("keyup", { code: key, metaKey: true });
+    fire("keyup", { code: "MetaLeft" });
+    await Promise.resolve();
+    assert.deepEqual(sent.splice(0), ["ControlLeft+", `${key}+`, `${key}-`, "ControlLeft-"]);
+  }
+  input.dispose();
+});

@@ -53,7 +53,7 @@ test("Ctrl / Command 互换只记在选中的设备，重连保留，也能关�
   list = remember(list, seen("731205"), 2);
   list = patchDevice(list, "482913", { swapCtrlCommand: true });
   list = remember(list, seen("482913"), 3);
-  assert.deepEqual(list.map(d => [d.code, d.swapCtrlCommand]), [["482913", true], ["731205", false]]);
+  assert.deepEqual(list.map(d => [d.code, d.swapCtrlCommand]), [["482913", true], ["731205", null]]);
   assert.equal(remember(list, { ...seen("482913"), swapCtrlCommand: false }, 4)[0].swapCtrlCommand, false);
 });
 

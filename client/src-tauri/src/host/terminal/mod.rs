@@ -116,7 +116,7 @@ pub struct TerminalSession {
     session_id: u64,
     out: Outbox,
     /// 控制端确认了握手才在托盘里显示它（同 `Desktop::identity`）
-    identity: Option<(Arc<DesktopGate>, IpAddr, Admitted)>,
+    identity: Option<(Arc<DesktopGate>, String, IpAddr, Admitted)>,
     /// 本机用户关掉了"允许远程终端"：会话结束
     allowed: watch::Receiver<bool>,
     _up: Option<power::StayUp>,
@@ -126,7 +126,7 @@ impl TerminalSession {
     pub fn new(
         session_id: u64,
         out: Outbox,
-        identity: (Arc<DesktopGate>, IpAddr, Admitted),
+        identity: (Arc<DesktopGate>, String, IpAddr, Admitted),
     ) -> Self {
         Self {
             session_id,
@@ -146,8 +146,8 @@ impl Platform for TerminalSession {
     }
 
     fn confirmed(&mut self) {
-        if let Some((gate, ip, admitted)) = self.identity.take() {
-            gate.admitted(self.session_id, ip, &admitted);
+        if let Some((gate, server, ip, admitted)) = self.identity.take() {
+            gate.admitted(self.session_id, &server, ip, &admitted);
         }
     }
 

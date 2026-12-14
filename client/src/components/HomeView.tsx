@@ -42,6 +42,7 @@ import {
   IconTunnel,
   IconWarn,
 } from "./Icons";
+import { HostVisitList } from "./HostVisitList";
 
 /** 这些问题要用户输入配对码（对方的身份变了也是：重新配对才认新的身份） */
 const PAIRING_PROBLEMS = new Set(["pairingRequired", "pairingFailed", "pairingUnavailable", "hostKeyChanged"]);
@@ -125,6 +126,7 @@ function ThisDevice({ host }: { host: HostState | null }) {
       {host && <HostAlerts host={host} />}
       {host && running && <Codes host={host} />}
       {host && running && <Controllers host={host} />}
+      {host && running && <HostVisits host={host} />}
     </section>
   );
 }
@@ -421,6 +423,39 @@ function Controllers({ host }: { host: HostState }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+/** 近期被哪些控制端在何时连接过本机（主页可折叠展开，最新 8 条） */
+function HostVisits({ host }: { host: HostState }) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const visits = host.visits ?? [];
+  if (visits.length === 0) return null;
+  return (
+    <div className="host-visits">
+      <div className="host-visits-head">
+        <button
+          type="button"
+          className="text-btn host-visits-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span>{t("host.visits.title")}</span>
+          <span className="count">{visits.length}</span>
+        </button>
+        {open && (
+          <button
+            type="button"
+            className="text-btn"
+            onClick={() => hostAction({ cmd: "clearVisits" })}
+          >
+            {t("host.visits.clear")}
+          </button>
+        )}
+      </div>
+      {open && <HostVisitList visits={visits} limit={8} />}
     </div>
   );
 }

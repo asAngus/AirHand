@@ -257,6 +257,8 @@ export interface HostState {
   /** 配对过的控制端有几个 */
   paired: number;
   controllers: HostController[];
+  /** 本机最近被控制端连接的历史记录（最新在前） */
+  visits?: HostVisit[];
   /** 开机 / 登录时自动启动。note（macOS）：notInstalled = 先拖进"应用程序"文件夹，needsApproval = 要在系统设置里允许 */
   autostart: { on: boolean; enabled: boolean; note: "notInstalled" | "needsApproval" | null } | null;
   lockOnEnd: boolean | null;
@@ -283,6 +285,20 @@ export interface HostState {
   privacyRev?: number;
 }
 
+export interface HostVisit {
+  startedAt: number;
+  endedAt: number | null;
+  active: boolean;
+  name: string;
+  os: string;
+  ip: string;
+  key: string;
+  safety: string;
+  server: string;
+  terminal: boolean;
+  newlyPaired: boolean;
+}
+
 /** 主窗口里对本机和 Airhand 本身的操作（与 Rust 的 Action 对应，以 cmd 区分） */
 export type HostAction =
   | { cmd: "kickAll" }
@@ -291,6 +307,7 @@ export type HostAction =
   | { cmd: "newTempPairing" }
   | { cmd: "clearTempPairing" }
   | { cmd: "forgetPaired" }
+  | { cmd: "clearVisits" }
   | { cmd: "setLockOnEnd"; on: boolean }
   | { cmd: "setRemoteTerminal"; on: boolean }
   | { cmd: "setPreventSleep"; on: boolean }
@@ -402,8 +419,8 @@ export interface SavedDevice {
   mouse?: MouseMode | null;
   /** 设备所属的中转服务器地址 */
   server?: string | null;
-  /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
-  swapCtrlCommand?: boolean;
+  /** 跨平台（Mac ⇄ Windows/Linux）时是否互换物理 Ctrl 和 Command 键；null/未设置时按平台默认（Mac 连 Windows/Linux 默认开启） */
+  swapCtrlCommand?: boolean | null;
   /** 系统快捷键传递模式："always" | "off"，未设置或 "auto" 表示全屏时传递 */
   systemKeys?: SystemKeysMode | null;
   /** 连这台设备时默认开启隐私屏，默认关闭 */

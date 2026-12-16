@@ -12,8 +12,12 @@ pub(crate) mod mackeys;
 #[cfg(target_os = "macos")]
 mod macos;
 mod thread;
+#[cfg(target_os = "linux")]
+mod wayland;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+mod wlr;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -23,7 +27,7 @@ use airhand_proto::session::{DisplayInfo, InputEvent};
 pub(crate) use macos::{INJECTED, modifier_mask};
 pub use thread::InjectorThread;
 #[cfg(windows)]
-pub(crate) use windows::INJECTED;
+pub(crate) use windows::{INJECTED, usb_ready};
 
 pub struct Injector {
     #[cfg(windows)]

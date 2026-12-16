@@ -4,7 +4,7 @@
 //!   都能连上被控端并管理配置；
 //! * 只有交互登录的用户（和 SYSTEM、管理员）能连接，而且不能另开同名管道冒充被控端（见 [`PIPE_SDDL`]）；
 //!   托盘还会核对管道的所有者是 SYSTEM（或管理员），普通用户的程序抢先开了同名管道也骗不了托盘；
-//! * 被控端 → 托盘：[`AgentStatus`]，连上时发一次，之后有变化就发；
+//! * 被控端 → 托盘：[`AgentStatus`]，连上时发一次，之后有变化就发；终端输出只回答请求它的托盘；
 //! * 托盘 → 被控端：[`ToAgent`]。
 
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::async_runtime::JoinHandle;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, HANDLE};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -37,6 +37,7 @@ use windows::core::HSTRING;
 
 use crate::host::HostCmd;
 use crate::host::gate::DesktopGate;
+use crate::host::terminal::{self, TerminalChunk};
 use crate::status::{HostStatus, ServiceStatus, StatusHub};
 
 /// 管道的访问权限：SYSTEM、管理员和创建者（OW，所有者）完全控制；交互登录的用户（IU）可以读写，
@@ -67,6 +68,15 @@ pub struct AgentStatus {
     /// 所有中转服务器配置（含禁用的）：托盘跟随同步到本进程 [`config::apply_servers`]
     #[serde(default)]
     pub servers: Vec<crate::config::ServerProfile>,
+    #[serde(default)]
+    pub relays: Vec<crate::config::relays::Relay>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum FromAgent {
+    Status(Box<AgentStatus>),
+    Terminal { output: Option<TerminalChunk> },
 }
 
 /// 托盘 → 被控端
@@ -105,6 +115,10 @@ pub enum ToAgent {
     SetTheme {
         theme: crate::theme::Theme,
     },
+    /// 控制端的软件光标偏好，只写进 config.toml，不改变被控端的光标采集。
+    SetSoftwareCursor {
+        on: bool,
+    },
     /// 主窗口的设置里的"结束远程后锁屏"（见 `crate::host::ending`）：写进 config.toml，马上生效
     SetLockOnEnd {
         on: bool,
@@ -112,6 +126,23 @@ pub enum ToAgent {
     /// 托盘菜单里的"允许远程终端"（见 `crate::host::terminal`）：写进 config.toml，马上生效
     SetRemoteTerminal {
         on: bool,
+    },
+    SetViewOnly {
+        on: bool,
+    },
+    ReadTerminal {
+        number: u32,
+        offset: u64,
+    },
+    EndTerminal {
+        number: u32,
+    },
+    /// 虚拟显示器渲染显卡。被控端核对名称并保存后，通过 HostStatus 通知托盘。
+    SetVirtualDisplayGpu {
+        gpu: String,
+    },
+    SetPrivacySettings {
+        change: crate::host::virtual_display::settings::Change,
     },
     /// 托盘菜单、控制台里选的更新通道和要不要自动检查更新（见 `crate::update`）：写进 config.toml。
     /// 检查和安装由托盘做，服务里的被控端只管记下来
@@ -150,6 +181,13 @@ pub enum ToAgent {
     /// 保存自定义隐私屏 PNG 图片（None 为恢复默认）
     SavePrivacyImage {
         png_b64: Option<String>,
+    },
+    SaveRelays {
+        relays: Vec<crate::config::relays::Relay>,
+    },
+    RememberRelay {
+        server: String,
+        fingerprint: [u8; 32],
     },
 }
 
@@ -268,6 +306,7 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
     let mut hub_rx = hub.subscribe();
     let mut auto_rx = agent.autostart.subscribe();
     let mut link_rx = crate::config::watch_links();
+    let mut relay_rx = crate::config::relays::watch();
     let mut last: Option<AgentStatus> = None;
     loop {
         let active_links = link_rx.borrow_and_update().clone();
@@ -291,6 +330,7 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
             autostart: *auto_rx.borrow_and_update(),
             server: Some(primary),
             servers: profiles,
+            relays: relay_rx.borrow_and_update().clone(),
         };
         if last.as_ref() != Some(&status) {
             send_line(&mut w, &status).await?;
@@ -300,10 +340,15 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
             r = hub_rx.changed() => r?,
             r = auto_rx.changed() => r?,
             r = link_rx.changed() => r?,
+            r = relay_rx.changed() => r?,
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
                 match serde_json::from_str::<ToAgent>(&line) {
-                    Ok(msg) => handle(msg, &agent, &hub).await,
+                    Ok(msg) => {
+                        if let Some(reply) = handle(msg, &agent, &hub).await {
+                            send_line(&mut w, &reply).await?;
+                        }
+                    }
                     Err(e) => warn!("invalid message from the tray: {e}"),
                 }
             }
@@ -311,7 +356,7 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
     }
 }
 
-async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
+async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) -> Option<FromAgent> {
     let (cmds, autostart) = (&agent.cmds, &agent.autostart);
     match msg {
         ToAgent::KickAll => {
@@ -366,16 +411,49 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
                 Err(e) => warn!("can't save the theme: {e}"),
             }
         }
+        ToAgent::SetSoftwareCursor { on } => {
+            let r =
+                tokio::task::spawn_blocking(move || crate::config::save_software_cursor(on)).await;
+            match r {
+                Ok(Ok(())) => debug!(on, "software cursor setting saved"),
+                Ok(Err(e)) => warn!("can't save the software cursor setting: {e:#}"),
+                Err(e) => warn!("can't save the software cursor setting: {e}"),
+            }
+        }
         ToAgent::SetLockOnEnd { on } => {
             let hub = hub.clone();
             let _ =
                 tokio::task::spawn_blocking(move || crate::host::set_lock_on_end(&hub, on)).await;
+        }
+        ToAgent::SetViewOnly { on } => {
+            let gate = agent.gate.clone();
+            let _ = tokio::task::spawn_blocking(move || gate.set_view_only(on)).await;
         }
         ToAgent::SetRemoteTerminal { on } => {
             let hub = hub.clone();
             let _ =
                 tokio::task::spawn_blocking(move || crate::host::terminal::save_allowed(&hub, on))
                     .await;
+        }
+        ToAgent::ReadTerminal { number, offset } => {
+            return Some(FromAgent::Terminal {
+                output: terminal::read(number, offset),
+            });
+        }
+        ToAgent::EndTerminal { number } => terminal::host().terminate(number),
+        ToAgent::SetVirtualDisplayGpu { gpu } => {
+            let hub = hub.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::host::virtual_display::gpu::set(&hub, gpu)
+            })
+            .await;
+        }
+        ToAgent::SetPrivacySettings { change } => {
+            let hub = hub.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::host::virtual_display::settings::set(&hub, change)
+            })
+            .await;
         }
         ToAgent::SetUpdate {
             channel,
@@ -429,8 +507,9 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
         }
         ToAgent::SetPrivacyStyle { style } => {
             let hub = hub.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::host::set_privacy_style(&hub, style))
-                .await;
+            let _ =
+                tokio::task::spawn_blocking(move || crate::host::set_privacy_style(&hub, style))
+                    .await;
         }
         ToAgent::SetAutoPrivacy { on } => {
             let hub = hub.clone();
@@ -454,6 +533,27 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
             .await;
             if let Ok(Err(e)) = r {
                 warn!("can't save privacy image: {e:#}");
+            }
+        }
+        ToAgent::SaveRelays { relays } => {
+            if let Err(e) = tokio::task::spawn_blocking(move || crate::config::relays::save(relays))
+                .await
+                .unwrap_or_else(|e| Err(e.into()))
+            {
+                warn!("can't save controller relays: {e:#}");
+            }
+        }
+        ToAgent::RememberRelay {
+            server,
+            fingerprint,
+        } => {
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                crate::config::relays::remember(&server, &fingerprint)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+            {
+                warn!("can't save controller relay certificate: {e:#}");
             }
         }
         ToAgent::SetAutostart { on } => {
@@ -483,6 +583,7 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
             }
         }
     }
+    None
 }
 
 // ───────────────────────────── 托盘一侧 ─────────────────────────────
@@ -490,20 +591,42 @@ async fn handle(msg: ToAgent, agent: &Agent, hub: &StatusHub) {
 /// 托盘到服务里被控端的连接：断了自动重连，状态写进 [`AppStatus`](crate::status::AppStatus)
 pub struct AgentLink {
     tx: mpsc::UnboundedSender<ToAgent>,
+    reads: mpsc::Sender<TerminalRead>,
     task: JoinHandle<()>,
+}
+
+struct TerminalRead {
+    number: u32,
+    offset: u64,
+    reply: oneshot::Sender<Option<TerminalChunk>>,
 }
 
 impl AgentLink {
     /// `on_stopped`：服务运行过、后来停止了（托盘"退出"、卸载、升级）时调用，托盘随之退出
     pub fn start(hub: StatusHub, on_stopped: impl FnOnce() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let task = tauri::async_runtime::spawn(run(hub, rx, on_stopped));
-        Self { tx, task }
+        let (reads, requests) = mpsc::channel(2);
+        let task = tauri::async_runtime::spawn(run(hub, rx, requests, on_stopped));
+        Self { tx, reads, task }
     }
 
     /// 发给被控端（没连上时丢弃）
     pub fn send(&self, msg: ToAgent) {
         let _ = self.tx.send(msg);
+    }
+
+    pub fn read_terminal(
+        &self,
+        number: u32,
+        offset: u64,
+    ) -> oneshot::Receiver<Option<TerminalChunk>> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.reads.try_send(TerminalRead {
+            number,
+            offset,
+            reply,
+        });
+        rx
     }
 }
 
@@ -516,18 +639,27 @@ impl Drop for AgentLink {
 async fn run(
     hub: StatusHub,
     mut rx: mpsc::UnboundedReceiver<ToAgent>,
+    mut reads: mpsc::Receiver<TerminalRead>,
     on_stopped: impl FnOnce() + Send + 'static,
 ) {
     let mut seen_running = false;
-    // 断开期间选的界面语言、外观、更新的设置：连上之后先发，不然就没记进配置文件
+    // 断开期间选的界面语言、外观、软件光标、更新的设置：连上之后先发，不然就没记进配置文件
     let mut lang = None;
     let mut theme = None;
+    let mut software_cursor = None;
     let mut update = None;
     loop {
         match open(HOST_PIPE) {
             Ok(pipe) => {
-                let first = [lang.take(), theme.take(), update.take()];
-                if let Err(e) = talk(pipe, &hub, &mut rx, &mut seen_running, first).await {
+                let first = [
+                    lang.take(),
+                    theme.take(),
+                    software_cursor.take(),
+                    update.take(),
+                ];
+                if let Err(e) =
+                    talk(pipe, &hub, &mut rx, &mut reads, &mut seen_running, first).await
+                {
                     debug!("lost the connection to the host: {e:#}");
                 }
                 hub.send_modify(|s| {
@@ -543,11 +675,12 @@ async fn run(
             }
             Err(_) => {}
         }
-        // 断开期间的命令作废，选的界面语言、外观、更新的设置除外（只留最后一次）
+        // 断开期间的命令作废，上面这些偏好除外（只留最后一次）
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 ToAgent::SetLanguage { .. } => lang = Some(msg),
                 ToAgent::SetTheme { .. } => theme = Some(msg),
+                ToAgent::SetSoftwareCursor { .. } => software_cursor = Some(msg),
                 ToAgent::SetUpdate { .. } => update = Some(msg),
                 _ => {}
             }
@@ -633,19 +766,30 @@ async fn talk(
     pipe: NamedPipeClient,
     hub: &StatusHub,
     rx: &mut mpsc::UnboundedReceiver<ToAgent>,
+    reads: &mut mpsc::Receiver<TerminalRead>,
     seen_running: &mut bool,
-    first: [Option<ToAgent>; 3],
+    first: [Option<ToAgent>; 4],
 ) -> Result<()> {
     let (r, mut w) = tokio::io::split(pipe);
     let mut lines = BufReader::new(r).lines();
     for msg in first.into_iter().flatten() {
         send_line(&mut w, &msg).await?;
     }
+    // 同时只发一个读取请求，断管时丢掉等待中的回复，不把输出混进全局状态。
+    let mut pending: Option<oneshot::Sender<Option<TerminalChunk>>> = None;
     loop {
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
-                let st: AgentStatus = serde_json::from_str(&line)?;
+                let st = match serde_json::from_str::<FromAgent>(&line)? {
+                    FromAgent::Status(st) => *st,
+                    FromAgent::Terminal { output } => {
+                        if let Some(reply) = pending.take() {
+                            let _ = reply.send(output);
+                        }
+                        continue;
+                    }
+                };
                 *seen_running = true;
                 // 控制台跟着被控端用同一个服务器（控制台里改了服务器设置时，被控端换好了才到这里）
                 if !st.servers.is_empty() {
@@ -653,6 +797,7 @@ async fn talk(
                 } else if let Some(server) = &st.server {
                     crate::config::apply_server(server);
                 }
+                crate::config::relays::apply(st.relays);
                 hub.send_modify(|s| {
                     s.host = st.host;
                     s.service = Some(ServiceStatus {
@@ -666,6 +811,12 @@ async fn talk(
             msg = rx.recv() => {
                 let Some(msg) = msg else { return Ok(()) };
                 send_line(&mut w, &msg).await?;
+            }
+            Some(read) = reads.recv(), if pending.is_none() => {
+                if !read.reply.is_closed() {
+                    send_line(&mut w, &ToAgent::ReadTerminal { number: read.number, offset: read.offset }).await?;
+                    pending = Some(read.reply);
+                }
             }
         }
     }
@@ -715,13 +866,78 @@ mod tests {
         hub.send_modify(|s| s.host.code = Some(123_456));
         assert_eq!(next().await.host.code, Some(123_456));
 
-        // 托盘菜单里关掉"结束远程后锁屏"：被控端记下，托盘里跟着变
-        send_line(&mut w, &ToAgent::SetLockOnEnd { on: false })
+        // 设置里打开"结束远程后锁屏"：被控端记下，托盘里跟着变
+        send_line(&mut w, &ToAgent::SetLockOnEnd { on: true })
             .await
             .unwrap();
-        assert_eq!(next().await.host.lock_on_end, Some(false));
-        assert!(!crate::host::ending::lock_on_end());
-        crate::host::ending::set_lock_on_end(true);
+        assert_eq!(next().await.host.lock_on_end, Some(true));
+        assert!(crate::host::ending::lock_on_end());
+        crate::host::ending::set_lock_on_end(false);
+
+        // 托盘和服务只交换策略、方式、有没有图片和保存结果，状态中没有图片内容。
+        use crate::config::PrivacyPolicy;
+        use crate::host::virtual_display::settings::Change;
+        let privacy = status::PrivacySettings {
+            policy: Some(PrivacyPolicy::Manual),
+            saver: Some(true),
+            saver_usb: Some(false),
+            ..Default::default()
+        };
+        hub.send_modify(|s| s.host.privacy_settings = Some(privacy));
+        assert_eq!(next().await.host.privacy_settings, Some(privacy));
+        send_line(
+            &mut w,
+            &ToAgent::SetPrivacySettings {
+                change: Change::Image(Some("invalid".into())),
+            },
+        )
+        .await
+        .unwrap();
+        let saved = next().await.host.privacy_settings.unwrap();
+        assert!(saved.failed && !saved.image);
+        assert_eq!(saved.revision, 1);
+        for on in [true, false] {
+            send_line(
+                &mut w,
+                &ToAgent::SetPrivacySettings {
+                    change: Change::SaverUsb(on),
+                },
+            )
+            .await
+            .unwrap();
+            let saved = next().await.host.privacy_settings.unwrap();
+            assert!(!saved.failed);
+            assert_eq!(saved.saver_usb, Some(on));
+            assert_eq!(saved.saver, privacy.saver);
+            assert_eq!(saved.policy, privacy.policy);
+        }
+        for policy in [PrivacyPolicy::Automatic, PrivacyPolicy::Manual] {
+            send_line(
+                &mut w,
+                &ToAgent::SetPrivacySettings {
+                    change: Change::Policy(policy),
+                },
+            )
+            .await
+            .unwrap();
+            let saved = next().await.host.privacy_settings.unwrap();
+            assert!(!saved.failed);
+            assert_eq!(saved.policy, Some(policy));
+            assert_eq!(saved.saver, privacy.saver);
+        }
+
+        // 模拟装好了虚拟显示器。管道里发来的任意字符串不能写进配置；切回自动也要通知托盘。
+        hub.send_modify(|s| s.host.virtual_display_gpu = Some(String::new()));
+        assert_eq!(next().await.host.virtual_display_gpu.as_deref(), Some(""));
+        for gpu in ["not a GPU\n[host]", "default", ""] {
+            send_line(&mut w, &ToAgent::SetVirtualDisplayGpu { gpu: gpu.into() })
+                .await
+                .unwrap();
+            if gpu == "default" || gpu.is_empty() {
+                assert_eq!(next().await.host.virtual_display_gpu.as_deref(), Some(gpu));
+                assert_eq!(crate::host::virtual_display::gpu::preference(), gpu);
+            }
+        }
 
         send_line(&mut w, &ToAgent::NewCode).await.unwrap();
         let cmd = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())
@@ -757,5 +973,88 @@ mod tests {
         assert_eq!(changed.fingerprint, "ab".repeat(32));
         assert_eq!(current(), changed);
         crate::config::apply_server(&before);
+        assert_eq!(next().await.server.as_ref(), Some(&before));
+
+        // 附加服务器只影响控制端，不能改变被控端的注册链接，也不能覆盖已记住的证书。
+        let primary = crate::config::watch_link();
+        let mut relay = crate::config::relays::Relay {
+            server: "secondary.example.org:4433".into(),
+            name: "Secondary".into(),
+            fingerprint: String::new(),
+            remembered: None,
+        };
+        send_line(
+            &mut w,
+            &ToAgent::SaveRelays {
+                relays: vec![relay.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(next().await.relays, vec![relay.clone()]);
+        send_line(
+            &mut w,
+            &ToAgent::RememberRelay {
+                server: relay.server.clone(),
+                fingerprint: [0xcd; 32],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(next().await.relays[0].remembered, Some("cd".repeat(32)));
+        relay.name = "Renamed".into();
+        send_line(
+            &mut w,
+            &ToAgent::SaveRelays {
+                relays: vec![relay],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(next().await.relays[0].remembered, Some("cd".repeat(32)));
+        send_line(
+            &mut w,
+            &ToAgent::SaveRelays {
+                relays: first.relays.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(next().await.relays, first.relays);
+        assert!(!primary.has_changed().unwrap());
+
+        // 另一个托盘只拿到状态；读取终端的回复只给请求者，不会当作新状态。
+        let pipe = open_pipe(&name, false).unwrap();
+        let tray = status::new_hub();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let (reads, mut requests) = mpsc::channel(1);
+        let mut seen = false;
+        let link = talk(
+            pipe,
+            &tray,
+            &mut rx,
+            &mut requests,
+            &mut seen,
+            Default::default(),
+        );
+        let check = async {
+            let (reply, answer) = oneshot::channel();
+            reads
+                .send(TerminalRead {
+                    number: 0,
+                    offset: 0,
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert!(answer.await.unwrap().is_none());
+            assert_eq!(tray.borrow().host.code, Some(123_456));
+            hub.send_modify(|s| s.host.code = Some(654_321));
+            assert_eq!(next().await.host.code, Some(654_321));
+        };
+        tokio::select! {
+            result = link => panic!("tray exited early: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), check) => result.unwrap(),
+        }
     }
 }

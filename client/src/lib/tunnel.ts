@@ -1,6 +1,6 @@
 // 端口映射会话：不传画面、不开伪终端，利用加密会话通道在本机监听 TCP 端口并转发到对方电脑（或对方内网）的目标端口。
 import {
-  api,
+  type SessionTarget,
   toProblem,
   type Command,
   type Platform,
@@ -10,6 +10,7 @@ import {
   type SessionEvent,
   type TunnelRuleStatus,
 } from "./api";
+import { store } from "./store";
 import { ConnectionAttempt } from "./connection-attempt";
 import type { SessionState } from "./session";
 
@@ -37,15 +38,16 @@ export interface TunnelDesiredRule {
 let nextId = 1;
 let nextRuleKey = 1;
 
-function storageKey(code: string, server: string | null): string {
-  return `airhand.tunnels.${server ?? "default"}::${code}`;
+function storageKey(code: string, server: string): string {
+  return `airhand.tunnels.${server}::${code}`;
 }
 
 export class TunnelSession {
   readonly kind = "tunnel" as const;
   readonly id = `p${nextId++}`;
   readonly code: string;
-  server: string | null = null;
+  readonly server: string;
+  private readonly link: SessionTarget["link"];
   state: SessionState = "connecting";
   closedReason: Problem | null = null;
   sid: number | null = null;
@@ -77,15 +79,16 @@ export class TunnelSession {
   private syncQueued = false;
 
   constructor(
+    target: SessionTarget,
     code: string,
-    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "server">,
+    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey">,
     pairing?: string | null,
-    server?: string | null,
     rememberPairing?: boolean,
   ) {
     this.code = code;
     this.codeNum = Number(code.replace(/\D/g, ""));
-    this.server = server ?? saved?.server ?? null;
+    this.server = target.server;
+    this.link = target.link;
     this.rememberPairing = rememberPairing ?? !!saved;
     if (saved) {
       this.resume = saved.resume;
@@ -160,13 +163,14 @@ export class TunnelSession {
     this.attemptAt = performance.now();
     let info;
     try {
-      info = await api.connect(
+      info = await this.link.connect(
         this.code,
         {
           resume: this.resume,
           hostKey: this.hostKey,
           pairing: this.pairing,
           server: this.server,
+          route: store.get().route,
           settings: { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: "h264" },
           audio: false,
           terminal: true,
@@ -192,7 +196,6 @@ export class TunnelSession {
     this.pairing = null;
     this.connectedOnce = true;
     this.sid = info.sid;
-    if (info.server) this.server = info.server;
     this.hostName = info.hostName;
     this.hostOs = info.hostOs;
     this.retries = 0;
@@ -325,13 +328,24 @@ export class TunnelSession {
         this.emit();
         break;
       case "closed":
-        this.scheduleRetry(ev.retry ? ev.reason : { kind: "kicked" });
+        this.attempt.invalidate();
+        if (ev.retry) {
+          this.scheduleRetry(ev.reason);
+        } else {
+          clearTimeout(this.retryTimer);
+          this.sid = null;
+          this.liveRules = [];
+          this.closedReason = ev.reason;
+          if (ev.reason.kind === "codeChanged" || ev.reason.kind === "kicked") this.resume = null;
+          this.state = "closed";
+          this.emit();
+        }
         break;
     }
   }
 
   private command(c: Command) {
-    if (!this.disposed) api.command(c);
+    void this.link.command(c).catch(() => {});
   }
 
   /** 添加一条端口映射规则并立即绑定监听 */
@@ -383,11 +397,11 @@ export class TunnelSession {
     if (!rule) return;
     this.desired = this.desired.filter((r) => r.key !== key);
     this.saveRules();
-    if (rule.runtimeId !== null && this.sid !== null && api.tunnelRemove) {
+    if (rule.runtimeId !== null && this.sid !== null && this.link.tunnelRemove) {
       const sid = this.sid;
       const id = rule.runtimeId;
       this.liveRules = this.liveRules.filter((r) => r.id !== id);
-      await api.tunnelRemove(sid, id).catch(() => {});
+      await this.link.tunnelRemove(sid, id).catch(() => {});
     }
     this.emit();
     await this.syncRules();
@@ -403,7 +417,7 @@ export class TunnelSession {
       do {
         this.syncQueued = false;
         const sid = this.sid;
-        if (this.disposed || this.state !== "live" || sid === null || !api.tunnelAdd || !api.tunnelRemove) {
+        if (this.disposed || this.state !== "live" || sid === null || !this.link.tunnelAdd || !this.link.tunnelRemove) {
           break;
         }
         for (const r of this.desired) {
@@ -411,11 +425,11 @@ export class TunnelSession {
           if (!r.enabled && r.runtimeId !== null) {
             const id = r.runtimeId;
             r.runtimeId = null;
-            await api.tunnelRemove(sid, id).catch(() => {});
+            await this.link.tunnelRemove(sid, id).catch(() => {});
             this.liveRules = this.liveRules.filter((lr) => lr.id !== id);
           } else if (r.enabled && r.runtimeId === null && r.bindError === null) {
             try {
-              const status = await api.tunnelAdd(sid, {
+              const status = await this.link.tunnelAdd(sid, {
                 localHost: r.localHost,
                 localPort: r.localPort,
                 remoteHost: r.remoteHost,
@@ -451,9 +465,11 @@ export class TunnelSession {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.attempt.invalidate();
+    this.state = "closed";
     clearTimeout(this.retryTimer);
     if (this.sid !== null) {
-      api.command({ cmd: "disconnect", sid: this.sid });
+      this.command({ cmd: "disconnect", sid: this.sid });
     }
     this.sid = null;
     this.listeners.clear();

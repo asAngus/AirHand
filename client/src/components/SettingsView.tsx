@@ -1,6 +1,6 @@
 // 设置：齿轮按钮打开，占满窗口（不是弹出层），左边是各部分，右边是内容。Esc 或"返回"回到原来的页面。
 //
-// * 通用：外观（跟随系统 / 浅色 / 深色）、语言、本机名称；
+// * 通用：外观（跟随系统 / 浅色 / 深色）、全屏悬浮条位置、语言、本机名称；
 // * 本机（桌面版）：被控端的选项（开机自动启动、结束远程后锁屏、允许远程终端……）、控制码和配对码的更换、忘掉配对过的设备。
 //   以前这些都在托盘菜单里；
 // * 服务器：连接状态、地址和证书指纹（桌面版可以改）；
@@ -12,6 +12,8 @@ import {
   toProblem,
   type HostState,
   type PrivacyStyle,
+  type PrivacyChange,
+  type Relay,
   type ServerProfile,
   type ServerProfileView,
   type ServersConfig,
@@ -31,7 +33,7 @@ import {
   serializeServersToml,
   validServer,
 } from "../lib/server-config";
-import { serverStatus, store, useStore, type SettingsSection } from "../lib/store";
+import { selectedRelay, serverStatus, store, useStore, type SettingsSection } from "../lib/store";
 import { THEMES, setThemePref, useResolvedTheme, useThemePref, type ThemePref } from "../lib/theme";
 import {
   IconArrowLeft,
@@ -52,6 +54,9 @@ import {
 } from "./Icons";
 import { Logo } from "./Logo";
 import { HostVisitList } from "./HostVisitList";
+import { PairingCode } from "./PairingCode";
+import { ToolbarPositionPicker } from "./SessionToolbar";
+import { RoutePreference } from "./Route";
 
 const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings }[] = [
   { id: "general", label: "settings.general", icon: IconSettings },
@@ -77,7 +82,8 @@ export function SettingsView() {
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const el = document.activeElement;
-      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return;
+      if (e.isComposing || e.keyCode === 229 || el instanceof HTMLTextAreaElement) return;
+      if (el instanceof HTMLInputElement && !["checkbox", "radio"].includes(el.type)) return;
       if (document.querySelector("dialog[open], .popover")) return;
       store.closeSettings();
     };
@@ -106,8 +112,8 @@ export function SettingsView() {
           </button>
         ))}
       </nav>
-      <div className="settings-body">
-        <div className="settings-page" key={section}>
+      <div className="settings-body" key={section}>
+        <div className="settings-page">
           {section === "general" && <GeneralPage />}
           {section === "host" && host && <HostPage host={host} />}
           {section === "server" && <ServerPage />}
@@ -151,6 +157,7 @@ function ToggleRow({
   desc,
   checked,
   disabled,
+  waitForHost = false,
   onChange,
   children,
 }: {
@@ -158,6 +165,8 @@ function ToggleRow({
   desc?: ReactNode;
   checked: boolean;
   disabled?: boolean;
+  /** 权限设置不能在被控服务确认前显示为已生效。 */
+  waitForHost?: boolean;
   onChange: (on: boolean) => void;
   children?: ReactNode;
 }) {
@@ -177,17 +186,19 @@ function ToggleRow({
         <label className="row-title" htmlFor={id}>
           {title}
         </label>
-        {desc && <div className="row-desc">{desc}</div>}
+        {desc && <div className="row-desc" id={`${id}-hint`}>{desc}</div>}
         {children}
       </div>
       <div className="row-control">
         <input
           id={id}
           type="checkbox"
+          {...{ switch: "" }}
           role="switch"
+          aria-describedby={desc ? `${id}-hint` : undefined}
           className="switch"
-          checked={pending ?? checked}
-          disabled={disabled}
+          checked={waitForHost ? checked : pending ?? checked}
+          disabled={disabled || (waitForHost && pending !== null)}
           onChange={(e) => {
             setPending(e.target.checked);
             onChange(e.target.checked);
@@ -236,6 +247,9 @@ function GeneralPage() {
         <div className="row stack">
           <ThemePicker />
         </div>
+        <Row title={t("toolbar.position")} desc={t("toolbar.hint")}>
+          <ToolbarPositionPicker />
+        </Row>
       </Group>
       <Group title={t("settings.language")}>
         <Row title="Language / 语言">
@@ -270,13 +284,8 @@ function ThemePicker() {
         {THEMES.map((p) => {
           const Icon = THEME_ICONS[p];
           return (
-            <button
-              key={p}
-              role="radio"
-              aria-checked={pref === p}
-              className={`theme-option ${pref === p ? "active" : ""}`}
-              onClick={() => choose(p)}
-            >
+            <label key={p} className={`theme-option ${pref === p ? "active" : ""}`}>
+              <input type="radio" className="visually-hidden" name="theme" value={p} checked={pref === p} onChange={() => choose(p)} />
               <span className={`theme-preview ${p}`} aria-hidden>
                 <span className="tp-bar" />
                 <span className="tp-card" />
@@ -286,7 +295,7 @@ function ThemePicker() {
                 <Icon size={15} />
                 {t(`theme.${p}`)}
               </span>
-            </button>
+            </label>
           );
         })}
       </div>
@@ -325,7 +334,17 @@ function HostPage({ host }: { host: HostState }) {
   const t = useT();
   const awdl = host.pauseAwdl;
   const autostart = host.autostart;
+  const waylandHint = useId();
   const running = host.runtime === "running";
+  // macOS 的登录项也能在系统设置里改。只在进入本页、切回本页时查，不在后台轮询。
+  useEffect(() => {
+    if (OS !== "mac") return;
+    const refresh = () => hostAction({ cmd: "refreshAutostart" });
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, []);
+
   const autostartTitle = OS === "win" && !host.userInstall ? t("autostart.service") : t("autostart.user");
   const autostartHint =
     autostart?.note === "notInstalled"
@@ -357,8 +376,17 @@ function HostPage({ host }: { host: HostState }) {
         </Group>
       )}
 
-      {(host.lockOnEnd !== null || host.remoteTerminal !== null || host.preventSleep !== null || awdl) && (
+      {(host.viewOnly != null || host.lockOnEnd !== null || host.remoteTerminal !== null || host.waylandMode || host.virtualDisplayGpu != null || host.privacySettings || host.preventSleep !== null || awdl) && (
         <Group title={t("settings.remote")}>
+          {host.viewOnly != null && (
+            <ToggleRow
+              title={t("host.viewOnly")}
+              desc={t("host.viewOnlyHint")}
+              checked={host.viewOnly}
+              waitForHost
+              onChange={(on) => hostAction({ cmd: "setViewOnly", on })}
+            />
+          )}
           {host.lockOnEnd !== null && (
             <ToggleRow
               title={t("lockOnEnd.title")}
@@ -370,11 +398,31 @@ function HostPage({ host }: { host: HostState }) {
           {host.remoteTerminal !== null && (
             <ToggleRow
               title={t("remoteTerminal.title")}
-              desc={t("remoteTerminal.hint")}
-              checked={host.remoteTerminal}
+              desc={t(host.viewOnly ? "remoteTerminal.viewOnly" : "remoteTerminal.hint")}
+              checked={!host.viewOnly && host.remoteTerminal}
+              disabled={!!host.viewOnly}
               onChange={(on) => hostAction({ cmd: "setRemoteTerminal", on })}
             />
           )}
+          {host.waylandMode && (
+            <Row title={t("wayland.title")} desc={<span id={waylandHint}>{t("wayland.hint")}</span>} stack>
+              <div className="segmented wrap" role="group" aria-label={t("wayland.title")} aria-describedby={waylandHint}>
+                {(["portal", "remember", "wlr"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={host.waylandMode === mode ? "active" : ""}
+                    aria-pressed={host.waylandMode === mode}
+                    onClick={() => hostAction({ cmd: "setWaylandMode", mode })}
+                  >
+                    {t(`wayland.${mode}`)}
+                  </button>
+                ))}
+              </div>
+            </Row>
+          )}
+          {host.privacySettings && <PrivacyRows value={host.privacySettings} vdd={host.virtualDisplayGpu != null} />}
+          {host.virtualDisplayGpu != null && <VirtualDisplayGpuRow value={host.virtualDisplayGpu} />}
           {host.preventSleep !== null && (
             <ToggleRow
               title={t("preventSleep.title")}
@@ -412,7 +460,9 @@ function HostPage({ host }: { host: HostState }) {
         </Group>
       )}
 
-      {running && (
+      {running && host.privacySettings?.policy !== "disabled" && (
+        OS === "mac" || (host.privacySettings?.saver && !host.privacySettings.image)
+      ) && (
         <PrivacyHostSection host={host} />
       )}
 
@@ -426,18 +476,14 @@ function HostPage({ host }: { host: HostState }) {
             </button>
           </Row>
           <Row title={t("host.pairing")} desc={t("security.pairingHint")}>
-            {host.pairing && !host.pairingLocked && (
-              <span className="row-value mono">{`${host.pairing.slice(0, 3)} ${host.pairing.slice(3)}`}</span>
-            )}
+            {host.pairing && !host.pairingLocked && <PairingCode value={host.pairing} />}
             <button className="ghost-btn small" onClick={() => hostAction({ cmd: "newPairing" })}>
               <IconRefresh size={14} />
               {t("common.change")}
             </button>
           </Row>
           <Row title={t("host.tempPairing")} desc={t("security.tempPairingHint")}>
-            {host.tempPairing && !host.pairingLocked && (
-              <span className="row-value mono">{`${host.tempPairing.slice(0, 3)} ${host.tempPairing.slice(3)}`}</span>
-            )}
+            {host.tempPairing && !host.pairingLocked && <PairingCode value={host.tempPairing} />}
             <button className="ghost-btn small" onClick={() => hostAction({ cmd: "newTempPairing" })}>
               <IconRefresh size={14} />
               {host.tempPairing ? t("common.change") : t("host.generateTempPairing")}
@@ -490,33 +536,11 @@ function HostPage({ host }: { host: HostState }) {
   );
 }
 
-async function fileToPrivacyPngB64(file: File): Promise<string> {
-  const bitmap = await createImageBitmap(file);
-  try {
-    const maxEdge = 2560;
-    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("2D canvas unavailable");
-    ctx.drawImage(bitmap, 0, 0, width, height);
-    const dataUrl = canvas.toDataURL("image/png");
-    const comma = dataUrl.indexOf(",");
-    return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-  } finally {
-    bitmap.close();
-  }
-}
-
 function PrivacyHostSection({ host }: { host: HostState }) {
   const t = useT();
   const style: PrivacyStyle = host.privacyStyle ?? "wallpaper";
   const rev = host.privacyRev ?? 1;
   const custom = !!host.privacyCustomImage;
-  const auto = !!host.autoPrivacy;
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -543,7 +567,7 @@ function PrivacyHostSection({ host }: { host: HostState }) {
     setBusy(true);
     setErr(null);
     try {
-      const b64 = await fileToPrivacyPngB64(file);
+      const b64 = await privacyImage(file);
       await api.host.setPrivacyImage(b64);
     } catch (ex) {
       setErr(problemText(toProblem(ex)));
@@ -567,12 +591,6 @@ function PrivacyHostSection({ host }: { host: HostState }) {
 
   return (
     <Group title={t("privacySettings.group")} foot={t("privacySettings.foot")}>
-      <ToggleRow
-        title={t("privacySettings.autoTitle")}
-        desc={t("privacySettings.autoHint")}
-        checked={auto}
-        onChange={(on) => hostAction({ cmd: "setAutoPrivacy", on })}
-      />
       <Row title={t("privacySettings.styleTitle")} desc={t("privacySettings.styleHint")}>
         <div className="segmented" role="group" aria-label={t("privacySettings.styleTitle")}>
           <button
@@ -611,7 +629,7 @@ function PrivacyHostSection({ host }: { host: HostState }) {
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/bmp,image/*"
+                accept="image/png,image/jpeg,image/webp"
                 hidden
                 onChange={onFile}
               />
@@ -636,64 +654,290 @@ function PrivacyHostSection({ host }: { host: HostState }) {
   );
 }
 
+/** WebView 在当前用户下解码、缩小并去掉元数据。只把 RGBA8 PNG 交给被控端，不传路径。 */
+async function privacyImage(file: File): Promise<string> {
+  const limit = 32 * 1024 * 1024;
+  if (file.size > limit || !["image/png", "image/jpeg", "image/webp"].includes(file.type)) throw new Error();
+  const bitmap = await createImageBitmap(file);
+  const canvas = document.createElement("canvas");
+  try {
+    const { width, height } = bitmap;
+    const scale = Math.min(1, 3840 / Math.max(width, height), Math.sqrt((3840 * 2160) / (width * height)));
+    canvas.width = Math.max(1, Math.floor(width * scale));
+    canvas.height = Math.max(1, Math.floor(height * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error();
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  } finally {
+    bitmap.close();
+  }
+  const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+  if (!png || png.size > limit) throw new Error();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve((reader.result as string).split(",")[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(png);
+  });
+}
+
+function PrivacyRows({ value, vdd }: { value: NonNullable<HostState["privacySettings"]>; vdd: boolean }) {
+  const t = useT();
+  const id = useId();
+  const picker = useRef<HTMLInputElement>(null);
+  const [pending, setPending] = useState<number | null>(null);
+  const [reading, setReading] = useState(false);
+  const [message, setMessage] = useState<MsgKey | null>(null);
+  const busy = reading || pending !== null;
+  const showMethod = value.saver != null && value.policy !== "disabled";
+  useEffect(() => {
+    if (pending === null) return;
+    if (value.revision !== pending) {
+      setPending(null);
+      setMessage(value.failed ? "privacySettings.saveFailed" : "privacySettings.saved");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPending(null);
+      setMessage("privacySettings.saveFailed");
+    }, 15000);
+    return () => clearTimeout(timer);
+  }, [pending, value.revision, value.failed]);
+  const save = (change: PrivacyChange) => {
+    setMessage(null);
+    setPending(value.revision);
+    void api.host!.run({ cmd: "setPrivacySettings", change }).catch(() => {
+      setPending(null);
+      setMessage("privacySettings.saveFailed");
+    });
+  };
+  const choose = async (file: File) => {
+    setReading(true);
+    setMessage(null);
+    try {
+      save({ image: await privacyImage(file) });
+    } catch {
+      setMessage("privacySettings.invalid");
+    } finally {
+      setReading(false);
+    }
+  };
+  return (
+    <div className="row stack" aria-busy={busy}>
+      {value.policy != null && (
+        <fieldset className="privacy-options" aria-describedby={`${id}-policy-hint`}>
+          <legend className="row-title">{t("privacy.toggle")}</legend>
+          <div className="row-desc" id={`${id}-policy-hint`}>{t("privacySettings.policyHint")}</div>
+          <div className="row-control privacy-choices">
+            {(["disabled", "manual", "automatic"] as const).map((policy) => (
+              <label key={policy} htmlFor={`${id}-${policy}`}>
+                <input
+                  id={`${id}-${policy}`} type="radio" name="privacy_policy" value={policy}
+                  checked={value.policy === policy} aria-disabled={busy}
+                  onChange={() => { if (!busy) save({ policy }); }}
+                />
+                {t(`privacySettings.${policy}`)}
+              </label>
+            ))}
+          </div>
+          {value.policy === "automatic" && <div className="row-desc">{t("privacySettings.automaticHint")}</div>}
+        </fieldset>
+      )}
+      {showMethod && (
+        <fieldset className="privacy-options" aria-describedby={`${id}-hint`}>
+          <legend className="row-title">{t("privacySettings.title")}</legend>
+          <div className="row-desc" id={`${id}-hint`}>
+            {t(value.saver ? "privacySettings.saverHint" : vdd ? "privacySettings.isolateHint" : "privacySettings.noDriver")}
+          </div>
+          <div className="row-control privacy-choices">
+            {[true, false].map((saver) => (
+              <label key={String(saver)} htmlFor={`${id}-${saver}`}>
+                <input
+                  id={`${id}-${saver}`} type="radio" name="privacy_saver" checked={value.saver === saver}
+                  aria-disabled={busy} onChange={() => { if (!busy) save({ saver }); }}
+                />
+                {t(saver ? "privacySettings.saver" : "privacySettings.isolate")}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      )}
+      {showMethod && value.saver && value.saverUsb != null && (
+        <div className="privacy-choices">
+          <label htmlFor={`${id}-saver-usb`}>
+            <input
+              id={`${id}-saver-usb`} type="checkbox" name="privacy_saver_usb"
+              checked={value.saverUsb} aria-describedby={`${id}-usb-hint`} aria-disabled={busy}
+              onChange={(e) => { if (!busy) save({ saverUsb: e.target.checked }); }}
+            />
+            {t("privacySettings.saverUsb")}
+          </label>
+          <div className="row-desc" id={`${id}-usb-hint`}>{t("privacySettings.saverUsbHint")}</div>
+        </div>
+      )}
+      {showMethod && value.saver && (
+        <div className="row-control privacy-choices">
+          <span className="row-desc">{t(value.image ? "privacySettings.custom" : "privacySettings.fallback")}</span>
+          <input
+            ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void choose(file);
+            }}
+          />
+          <button type="button" className="ghost-btn small" disabled={busy} onClick={() => picker.current?.click()}>
+            {t("privacySettings.choose")}
+          </button>
+          {value.image && (
+            <button type="button" className="ghost-btn small" disabled={busy} onClick={() => save({ image: null })}>
+              {t("privacySettings.clear")}
+            </button>
+          )}
+        </div>
+      )}
+      <div className="row-desc" role="status">
+        {busy ? t("privacySettings.saving") : message ? t(message) : showMethod && t("privacySettings.next")}
+      </div>
+    </div>
+  );
+}
+
+/** 选项来自本机 DXGI，已保存的值以被控端回报的为准（为所有用户安装时由服务写配置）。 */
+function VirtualDisplayGpuRow({ value }: { value: string }) {
+  const t = useT();
+  const id = useId();
+  const [list, setList] = useState<string[] | "failed" | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const saving = useRef<string | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+  useEffect(() => {
+    if (list !== null) return;
+    let current = true;
+    void api.host!.virtualDisplayGpus().then(
+      (names) => {
+        if (current) setList(names);
+      },
+      () => {
+        if (current) setList("failed");
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [list]);
+
+  // 方向键连续选择时不禁用下拉框（会丢焦点）。上次保存确认后只发最后一次选择。
+  useEffect(() => {
+    if (pending === null) return;
+    if (saving.current === value) saving.current = null;
+    if (saving.current === null) {
+      if (pending === value) {
+        setPending(null);
+        return;
+      }
+      saving.current = pending;
+      hostAction({ cmd: "setVirtualDisplayGpu", gpu: pending });
+    }
+    const timer = window.setTimeout(() => {
+      saving.current = null;
+      setPending(null);
+      setSaveFailed(true);
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [pending, value]);
+
+  // 手写配置可能大小写不同；显卡拔掉时也保留原选择，不能误显示为“自动”。
+  const names = Array.isArray(list) ? list : [];
+  const selected = pending ?? value;
+  const key = selected.trim().toLowerCase();
+  const match = ["", "default", ...names].find((name) => name.trim().toLowerCase() === key);
+  let warning: MsgKey | null = null;
+  if (saveFailed) warning = "displayGpu.saveFailed";
+  else if (list === "failed") warning = "displayGpu.loadFailed";
+  else if (list && match === undefined) warning = "displayGpu.missing";
+  return (
+    <div className="row stack">
+      <div className="row-text">
+        <label className="row-title" htmlFor={id}>
+          {t("displayGpu.title")}
+        </label>
+        <div className="row-desc" id={`${id}-hint`}>
+          {t("displayGpu.hint")}
+        </div>
+        <div id={`${id}-status`} role="status">
+          {warning && (
+            <div className="row-status warn">
+              <IconWarn size={14} />
+              {t(warning)}
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="row-control">
+        <select
+          className="display-gpu"
+          id={id}
+          name="virtual_display_gpu"
+          aria-describedby={`${id}-hint ${id}-status`}
+          value={match ?? selected}
+          disabled={list === null}
+          aria-busy={pending !== null}
+          onChange={(e) => {
+            setSaveFailed(false);
+            setPending(e.target.value);
+          }}
+        >
+          <option value="">{t("displayGpu.auto")}</option>
+          <option value="default">{t("displayGpu.default")}</option>
+          {match === undefined && <option value={selected} disabled>{selected}</option>}
+          {names.map((name) => (
+            <option key={name} value={name}>{name}</option>
+          ))}
+        </select>
+        <button
+          type="button"
+          className="ghost-btn small"
+          aria-label={t("displayGpu.refresh")}
+          title={t("displayGpu.refresh")}
+          disabled={list === null || pending !== null}
+          onClick={() => {
+            setList(null);
+            setSaveFailed(false);
+          }}
+        >
+          {list === null || pending !== null ? <span className="spinner tiny" /> : <IconRefresh size={15} />}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ───────────────────────── 服务器 ─────────────────────────
 
 function ServerPage() {
   const t = useT();
-  const status = useStore(serverStatus);
-  const server = useStore((s) => s.server);
-  const problem = useStore((s) => s.serverProblem);
-  const switching = useStore((s) => s.switchingServer);
+  const relay = useStore(selectedRelay);
+  const status = serverStatus(relay);
   const app = useStore((s) => s.app);
-  if (api.serverSettings) {
-    return <MultiServerPage />;
-  }
-  // 网页版只读展示单服务端
-  const state = switching && server.state === "disconnected" ? "connecting" : server.state;
-  const tone = status === "connected" ? "good" : status === "connecting" ? "warn" : "bad";
   return (
     <>
       <h1 className="page-title">{t("settings.server")}</h1>
-      <Group
-        title={t("server.title")}
-        foot={
-          <>
-            {t("server.hint")}
-            {api.kind === "web" && <span className="block">{t("server.webHint")}</span>}
-          </>
-        }
-      >
-        <Row
-          title={t(`server.${state}`)}
-          desc={
-            problem && status !== "connected" ? (
-              <>
-                {problemText(problem)}
-                <span className="block">{t(server.state === "connecting" ? "server.retrying" : "server.retryLater")}</span>
-              </>
-            ) : undefined
-          }
-        >
-          <span className={`status-pill ${tone} ${server.state === "connecting" ? "trying" : ""}`}>
-            <span className="dot" />
-            {t(`server.short.${status}`)}
-          </span>
-        </Row>
-        {app && (
-          <Row
-            title={t("server.address")}
-            desc={
-              <>
-                <span className="mono">{app.server}</span>
-                {!app.pinned && (
-                  <span className="badge warn" title={t("server.unpinnedHint")}>
-                    {t("server.unpinned")}
-                  </span>
-                )}
-              </>
-            }
-          />
-        )}
+      {api.serverSettings ? <MultiServerPage /> : (
+        <Group title={t("server.title")} foot={t("server.webHint")}>
+          <Row title={t(`server.${relay.status.state}`)} desc={<>
+            <span className="mono">{relay.server}</span>
+            {app && !app.pinned && <span className="badge warn" title={t("server.unpinnedHint")}>{t("server.unpinned")}</span>}
+            {relay.problem && <span className="block field-error">{problemText(relay.problem)}</span>}
+          </>}>
+            <span className={`status-pill ${status === "connected" ? "good" : status === "connecting" ? "warn" : "bad"}`}>
+              <span className="dot" />{t(`server.short.${status}`)}
+            </span>
+          </Row>
+        </Group>
+      )}
+      <Group foot={t("route.apply")}>
+        <RoutePreference />
       </Group>
     </>
   );
@@ -705,17 +949,25 @@ function MultiServerPage() {
   const settings = api.serverSettings!;
   const endpoints = useStore((s) => s.servers);
   const app = useStore((s) => s.app);
-  const switching = useStore((s) => s.switchingServer);
+  const sessions = useStore((s) => s.sessions);
+  const selected = useStore((s) => s.selectedServer);
+  const [relays, setRelays] = useState<Relay[]>([]);
+  const [editingRelay, setEditingRelay] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<string | null>(null);
   const [cfg, setCfg] = useState<ServersConfig | null>(null);
   const [editingId, setEditingId] = useState<string | "new" | null>(null);
   const [transferMode, setTransferMode] = useState<"import" | "export" | null>(null);
-  const [busy, setBusy] = useState(false);
+  const busy = useStore((s) => s.draft.busy || s.savingServers);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
-    settings.getAll().then(
-      (c) => live && setCfg(c),
+    Promise.all([settings.getAll(), settings.get()]).then(
+      ([c, extra]) => {
+        if (!live) return;
+        setCfg(c);
+        setRelays(extra.relays);
+      },
       (e) => live && setError(problemText(toProblem(e))),
     );
     return () => {
@@ -723,44 +975,50 @@ function MultiServerPage() {
     };
   }, [settings]);
 
-  const applyProfiles = async (nextList: ServerProfile[]) => {
-    setBusy(true);
+  const save = async (apply: () => Promise<void>) => {
+    if (store.get().savingServers || store.get().draft.busy) return false;
+    store.setSavingServers(true);
     setError(null);
     try {
-      const updated = await settings.setAll(nextList);
-      setCfg(updated);
-      store.serverSwitched();
-      const primary = updated.profiles.find((p) => p.enabled) ?? updated.profiles[0];
-      if (app && primary) {
-        store.setApp({ ...app, server: primary.server, pinned: primary.fingerprint !== "" });
-      }
+      await apply();
       return true;
     } catch (e) {
       setError(problemText(toProblem(e)));
       return false;
     } finally {
-      setBusy(false);
+      store.setSavingServers(false);
     }
   };
 
-  const resetTrust = async (server: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const updated = await settings.forgetTrust(server);
-      setCfg(updated);
-      store.serverSwitched();
-    } catch (e) {
-      setError(problemText(toProblem(e)));
-    } finally {
-      setBusy(false);
-    }
+  const refresh = async (updated: ServersConfig) => {
+    setCfg(updated);
+    const config = await settings.get();
+    if (app) store.configureServers(app, config);
+    if (api.serversStatus) store.setServers(await api.serversStatus());
   };
+
+  const applyProfiles = (next: ServerProfile[]) => save(async () => {
+    if (next.some((p) => relays.some((r) => r.server.toLowerCase() === p.server.toLowerCase()))) {
+      throw { kind: "failed", detail: t("server.duplicate") };
+    }
+    await refresh(await settings.setAll(next));
+  });
+
+  const resetTrust = async (server: string) => {
+    await save(async () => refresh(await settings.forgetTrust(server)));
+  };
+
+  const applyRelays = (next: Relay[], select?: string) => save(async () => {
+    const config = await settings.setRelays(next);
+    setRelays(config.relays);
+    if (app) store.configureServers(app, config, select);
+    setEditingRelay(null);
+    setRemoving(null);
+  });
 
   if (!cfg) {
     return (
       <>
-        <h1 className="page-title">{t("settings.server")}</h1>
         {error ? (
           <div className="alert bad" role="alert">
             <IconWarn size={16} />
@@ -777,18 +1035,23 @@ function MultiServerPage() {
 
   const profiles = cfg.profiles;
   const enabledCount = profiles.filter((p) => p.enabled).length;
+  const relayAddresses = relays.map((r) => r.server);
+  const profileAddresses = profiles.map((p) => p.server);
+  const inUse = sessions.some((s) => profileAddresses.includes(s.server));
+  const editing = editingId !== null || editingRelay !== null || transferMode !== null || removing !== null;
+  const selectButton = (server: string) => server === selected ? (
+    <span className="badge">{t("server.selected")}</span>
+  ) : (
+    <button className="ghost-btn small" disabled={busy || editing}
+      onClick={() => store.selectServer(server)}>{t("server.select")}</button>
+  );
 
   return (
     <>
-      <h1 className="page-title">{t("settings.server")}</h1>
-      <Group title={t("server.title")} foot={t("server.multiApplyHint")}>
+      <Group title={t("server.hostServers")} foot={t("server.multiApplyHint")}>
         {profiles.map((p) => {
-          const ep = endpoints.find((e) => e.server === p.server || e.id === p.id);
-          const st = !p.enabled
-            ? "disabled"
-            : switching && ep?.state.state === "disconnected"
-              ? "connecting"
-              : (ep?.state.state ?? "connecting");
+          const ep = endpoints.find((e) => e.server === p.server);
+          const st = !p.enabled ? "disabled" : ep?.status.state ?? "connecting";
           const tone = st === "connected" ? "good" : st === "connecting" ? "warn" : st === "disconnected" ? "bad" : "muted";
           const isEditing = editingId === p.id;
           return isEditing ? (
@@ -796,7 +1059,7 @@ function MultiServerPage() {
               <ServerProfileForm
                 initial={p}
                 cfg={cfg}
-                otherAddresses={profiles.filter((x) => x.id !== p.id).map((x) => x.server)}
+                otherAddresses={[...profileAddresses.filter((a) => a !== p.server), ...relayAddresses]}
                 onCancel={() => setEditingId(null)}
                 onForgetTrust={resetTrust}
                 onSave={async (draft) => {
@@ -825,13 +1088,13 @@ function MultiServerPage() {
                     </span>
                   )}
                 </div>
-                {p.enabled && ep?.state.state === "disconnected" && !switching && (
+                {p.enabled && ep?.problem && (
                   <div className="row-desc error-text">
-                    {problemText(ep.state.reason)}
-                    {!p.fingerprint && ep.state.reason.kind === "certMismatch" && (
+                    {problemText(ep.problem)}
+                    {!p.fingerprint && ep.problem.kind === "certMismatch" && (
                       <>
                         {" "}
-                        <button type="button" className="text-btn" disabled={busy} onClick={() => void resetTrust(p.server)}>
+                        <button type="button" className="text-btn" disabled={busy || inUse || editing} onClick={() => void resetTrust(p.server)}>
                           {t("server.resetTrust")}
                         </button>
                       </>
@@ -840,9 +1103,10 @@ function MultiServerPage() {
                 )}
               </div>
               <div className="row-control server-row-actions">
+                {p.enabled && endpoints.length > 1 && selectButton(p.server)}
                 <button
                   className="ghost-btn small"
-                  disabled={busy}
+                  disabled={busy || inUse || editing}
                   onClick={() => {
                     setTransferMode(null);
                     setEditingId(p.id);
@@ -853,7 +1117,7 @@ function MultiServerPage() {
                 {profiles.length > 1 && (
                   <button
                     className="danger-ghost small"
-                    disabled={busy || (p.enabled && enabledCount <= 1)}
+                    disabled={busy || inUse || editing || (p.enabled && enabledCount <= 1)}
                     title={p.enabled && enabledCount <= 1 ? t("server.needOneEnabled") : undefined}
                     onClick={() => void applyProfiles(profiles.filter((x) => x.id !== p.id))}
                   >
@@ -866,7 +1130,7 @@ function MultiServerPage() {
                   className="switch"
                   aria-label={t("server.enabled")}
                   checked={p.enabled}
-                  disabled={busy || (p.enabled && enabledCount <= 1)}
+                  disabled={busy || inUse || editing || (p.enabled && enabledCount <= 1)}
                   title={p.enabled && enabledCount <= 1 ? t("server.needOneEnabled") : undefined}
                   onChange={(e) => {
                     const next = profiles.map((x) => (x.id === p.id ? { ...x, enabled: e.target.checked } : x));
@@ -877,12 +1141,13 @@ function MultiServerPage() {
             </div>
           );
         })}
+        {inUse && <p className="row-desc">{t("server.hostInUse")}</p>}
         {editingId === "new" ? (
           <div className="row stack">
             <ServerProfileForm
               initial={null}
               cfg={cfg}
-              otherAddresses={profiles.map((x) => x.server)}
+              otherAddresses={[...profileAddresses, ...relayAddresses]}
               onCancel={() => setEditingId(null)}
               onSave={async (draft) => {
                 if (await applyProfiles([...profiles, draft])) setEditingId(null);
@@ -893,7 +1158,7 @@ function MultiServerPage() {
           <div className="row server-toolbar">
             <button
               className="ghost-btn small"
-              disabled={busy || profiles.length >= 16}
+              disabled={busy || inUse || editing || profiles.length >= 16}
               onClick={() => {
                 setTransferMode(null);
                 setEditingId("new");
@@ -904,7 +1169,7 @@ function MultiServerPage() {
             <div className="server-toolbar-right">
               <button
                 className={`ghost-btn small ${transferMode === "import" ? "active" : ""}`}
-                disabled={busy}
+                disabled={busy || inUse || editingRelay !== null}
                 onClick={() => {
                   setEditingId(null);
                   setTransferMode((m) => (m === "import" ? null : "import"));
@@ -914,7 +1179,7 @@ function MultiServerPage() {
               </button>
               <button
                 className={`ghost-btn small ${transferMode === "export" ? "active" : ""}`}
-                disabled={busy}
+                disabled={busy || editingRelay !== null}
                 onClick={() => {
                   setEditingId(null);
                   setTransferMode((m) => (m === "export" ? null : "export"));
@@ -948,6 +1213,50 @@ function MultiServerPage() {
           </div>
         )}
       </Group>
+      <Group title={t("server.controllerServers")} foot={t("server.multiHint")}>
+        {relays.map((r) => {
+          const ep = endpoints.find((e) => e.server === r.server);
+          const active = sessions.some((s) => s.server === r.server);
+          return (
+            <Row key={r.server} title={r.name || r.server} desc={<>
+              {r.name && <span className="mono">{r.server}</span>}
+              {ep?.link && <span className="block">{t(`server.${ep.status.state}`)}</span>}
+              {ep?.problem && <span className="block field-error">{problemText(ep.problem)}</span>}
+              {active && <span className="block">{t("server.inUse")}</span>}
+            </>}>
+              {selectButton(r.server)}
+              <button className="ghost-btn small" disabled={busy || active || editing}
+                onClick={() => setEditingRelay(r.server)}>{t("server.edit")}</button>
+              <button className="danger-ghost small" disabled={busy || active || editing}
+                onClick={() => setRemoving(r.server)}>{t("server.remove")}</button>
+            </Row>
+          );
+        })}
+        {removing !== null ? (
+          <div className="row">
+            <span role="alert">{t("server.removeHint", { server: removing })}</span>
+            <button className="ghost-btn small" disabled={busy} onClick={() => setRemoving(null)}>{t("confirm.cancel")}</button>
+            <button className="danger-btn small" disabled={busy}
+              onClick={() => void applyRelays(relays.filter((r) => r.server !== removing))}>{t("server.remove")}</button>
+          </div>
+        ) : editingRelay !== null ? (
+          <div className="row stack">
+            <ServerProfileForm initial={relays.find((r) => r.server === editingRelay) ?? null}
+              cfg={cfg} otherAddresses={[...profileAddresses, ...relayAddresses.filter((a) => a !== editingRelay)]}
+              onCancel={() => setEditingRelay(null)}
+              onSave={async ({ server, name, fingerprint }) => {
+                const entry = { server, name, fingerprint };
+                const next = editingRelay ? relays.map((r) => r.server === editingRelay ? entry : r) : [...relays, entry];
+                await applyRelays(next, !editingRelay || selected === editingRelay ? server : undefined);
+              }} />
+          </div>
+        ) : (
+          <div className="row">
+            <button className="ghost-btn small" disabled={busy || editing || relays.length >= 16}
+              onClick={() => setEditingRelay("")}>+ {t("server.add")}</button>
+          </div>
+        )}
+      </Group>
       {error && (
         <div className="alert bad" role="alert">
           <IconWarn size={16} />
@@ -966,7 +1275,7 @@ function ServerProfileForm({
   onForgetTrust,
   onSave,
 }: {
-  initial: ServerProfileView | null;
+  initial: ServerProfileView | Relay | null;
   cfg: ServersConfig;
   otherAddresses: string[];
   onCancel: () => void;
@@ -984,7 +1293,7 @@ function ServerProfileForm({
 
   const cleanAddr = address.trim();
   const addressOk = validServer(cleanAddr);
-  const duplicate = cleanAddr !== "" && otherAddresses.includes(cleanAddr);
+  const duplicate = cleanAddr !== "" && otherAddresses.some((a) => a.toLowerCase() === cleanAddr.toLowerCase());
   const fp = normalizeFingerprint(fingerprint);
   const cleanName = name.trim() || cleanAddr;
   const unchanged =
@@ -998,11 +1307,11 @@ function ServerProfileForm({
     setBusy(true);
     try {
       await onSave({
-        id: initial?.id ?? `srv-${Date.now().toString(36)}`,
+        id: initial && "id" in initial ? initial.id : `srv-${Date.now().toString(36)}`,
         name: cleanName,
         server: cleanAddr,
         fingerprint: fp,
-        enabled: initial?.enabled ?? true,
+        enabled: initial && "enabled" in initial ? initial.enabled : true,
       });
     } finally {
       setBusy(false);
@@ -1012,6 +1321,8 @@ function ServerProfileForm({
   return (
     <form
       className="form"
+      aria-label={t(initial ? "server.edit" : "server.add")}
+      method="post"
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -1025,6 +1336,7 @@ function ServerProfileForm({
         </label>
         <input
           id={nameId}
+          maxLength={60}
           className="text-input"
           value={name}
           placeholder={t("server.namePlaceholder")}
@@ -1040,6 +1352,9 @@ function ServerProfileForm({
         </label>
         <input
           id={addressId}
+          required
+          maxLength={512}
+          aria-invalid={!!cleanAddr && (!addressOk || duplicate)}
           className={`text-input mono ${cleanAddr && (!addressOk || duplicate) ? "invalid" : ""}`}
           value={address}
           placeholder={cfg.defaultServer}
@@ -1062,6 +1377,7 @@ function ServerProfileForm({
         </label>
         <textarea
           id={fpId}
+          aria-invalid={fp === null}
           className={`text-input mono ${fp === null ? "invalid" : ""}`}
           rows={2}
           value={fingerprint}

@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.automirrored.outlined.ScreenShare
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,7 +49,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -103,6 +103,7 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val st by HostState.flow.collectAsState()
+    val settings by app.settings.flow.collectAsState()
     var confirmStop by remember { mutableStateOf(false) }
     var confirmNewCode by remember { mutableStateOf(false) }
     var confirmKick by remember { mutableStateOf(false) }
@@ -124,9 +125,13 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
         projection.launch(mpm.createScreenCaptureIntent())
     }
     // 先要通知和录音（声音共享）权限，不管给不给都接着请求录屏
-    val runtime = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+    val startPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         perms.refresh()
-        askProjection()
+        if (!st.running) askProjection()
+    }
+    // 单独授权不是开始共享，不要接着弹录屏确认，也不要打断正在运行的共享。
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        perms.refresh()
     }
     fun start() {
         HostState.update { it.copy(stoppedReason = null) }
@@ -134,20 +139,12 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
             if (Build.VERSION.SDK_INT >= 33 && !perms.notifications) add(Manifest.permission.POST_NOTIFICATIONS)
             if (Build.VERSION.SDK_INT >= 29 && !perms.audio) add(Manifest.permission.RECORD_AUDIO)
         }
-        if (needed.isNotEmpty()) runtime.launch(needed.toTypedArray()) else askProjection()
+        if (needed.isNotEmpty()) startPermissions.launch(needed.toTypedArray()) else askProjection()
     }
 
-    Column(
-        modifier
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = 24.dp),
-    ) {
-        Text(
-            stringResource(R.string.share_title),
-            style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.padding(start = 20.dp, top = 20.dp, bottom = 12.dp),
-        )
-
+    SharePage(modifier, running = st.running, onStop = {
+        if (st.viewers.isEmpty()) HostService.stop(ctx) else confirmStop = true
+    }) {
         if (!st.running) {
             Card(
                 Modifier
@@ -189,6 +186,7 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
             SharingCard(
                 code = st.code,
                 server = st.server,
+                onNewCode = { confirmNewCode = true },
                 onCopy = {
                     st.code?.let { app.clipboard.write(Code.format(it)) }
                     scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
@@ -246,7 +244,8 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                                     Text(v.name.ifBlank { stringResource(R.string.unknown_device) }, style = MaterialTheme.typography.bodyLarge)
                                     // 安全码：对方显示的是同一个，不一样就是中间有人
                                     Text(
-                                        "${v.ip} · " + stringResource(R.string.session_safety, v.safety),
+                                        (if (v.viewOnly) stringResource(R.string.view_only) + " · " else "") +
+                                            "${v.ip} · " + stringResource(R.string.session_safety, v.safety),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -261,23 +260,18 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
-            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedButton(onClick = { confirmNewCode = true }, modifier = Modifier.weight(1f).height(48.dp), enabled = st.server == ServerState.Connected) {
-                    Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.share_new_code_button), maxLines = 1)
-                }
-                Button(
-                    onClick = { if (st.viewers.isEmpty()) HostService.stop(ctx) else confirmStop = true },
-                    modifier = Modifier.weight(1f).height(48.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) {
-                    Text(stringResource(R.string.share_stop))
-                }
-            }
         }
 
+        Card(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        ) {
+            Toggle(Icons.Outlined.Visibility, stringResource(R.string.share_view_only),
+                stringResource(R.string.share_view_only_hint), settings.hostViewOnly) { on ->
+                app.updateSettings { it.copy(hostViewOnly = on) }
+            }
+        }
         SectionTitle(stringResource(R.string.permissions))
         Card(
             Modifier
@@ -287,7 +281,7 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         ) {
             Column(Modifier.padding(vertical = 4.dp)) {
-                PermissionRow(
+                if (!settings.hostViewOnly) PermissionRow(
                     icon = Icons.Outlined.TouchApp,
                     title = stringResource(R.string.perm_control),
                     desc = stringResource(R.string.perm_control_desc),
@@ -302,7 +296,7 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                         desc = stringResource(R.string.perm_audio_desc),
                         granted = perms.audio,
                         action = stringResource(R.string.allow),
-                        onAction = { runtime.launch(arrayOf(Manifest.permission.RECORD_AUDIO)) },
+                        onAction = { permission.launch(Manifest.permission.RECORD_AUDIO) },
                         problem = st.audioProblem.takeIf { st.running },
                     )
                 }
@@ -313,7 +307,7 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                         desc = stringResource(R.string.perm_notifications_desc),
                         granted = perms.notifications,
                         action = stringResource(R.string.allow),
-                        onAction = { runtime.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) },
+                        onAction = { permission.launch(Manifest.permission.POST_NOTIFICATIONS) },
                     )
                 }
                 PermissionRow(
@@ -384,6 +378,25 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
     }
 }
 
+/** 停止共享始终可见，不必滚过控制码、配对码和连接列表。 */
+@Composable
+private fun SharePage(modifier: Modifier, running: Boolean, onStop: () -> Unit, content: @Composable () -> Unit) {
+    Column(modifier) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.share_title), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            if (running) {
+                Button(onClick = onStop, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                    Text(stringResource(R.string.share_stop))
+                }
+            }
+        }
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) { content() }
+    }
+}
+
 /**
  * 配对码：第一次连接本机的设备除了控制码还要输入它（配对之后记住那台设备，以后只要控制码）。
  * 有人多次输错时配对暂停，换一个配对码才恢复（规则在 Rust 的 airhand_link::host::pairing）
@@ -444,7 +457,7 @@ private fun PairingCard(
 }
 
 @Composable
-private fun SharingCard(code: String?, server: ServerState, onCopy: () -> Unit, onShare: () -> Unit) {
+private fun SharingCard(code: String?, server: ServerState, onCopy: () -> Unit, onShare: () -> Unit, onNewCode: () -> Unit) {
     val ctx = LocalContext.current
     Card(
         Modifier
@@ -488,6 +501,11 @@ private fun SharingCard(code: String?, server: ServerState, onCopy: () -> Unit, 
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.share))
                 }
+            }
+            TextButton(onClick = onNewCode, enabled = server == ServerState.Connected) {
+                Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.share_new_code_button))
             }
         }
     }

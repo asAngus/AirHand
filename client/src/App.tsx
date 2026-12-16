@@ -12,7 +12,8 @@ import { api } from "./lib/api";
 import { supportedDecoders } from "./lib/codec";
 import { setLang, useLang } from "./lib/i18n";
 import { markPlatform } from "./lib/platform";
-import { isDesktop, store, useStore } from "./lib/store";
+import { isDesktop, observeServer, store, useStore } from "./lib/store";
+import { watchVisibility } from "./lib/visibility";
 
 markPlatform();
 
@@ -31,12 +32,13 @@ export function App() {
 
 /**
  * 标签页的快捷键（桌面版；网页版里浏览器自己要用这些键）。
- * 正在看一台连着的电脑时一律不处理：键盘归对方（远程画面有焦点时按键根本到不了这里）。
+ * 正在控制对方时键盘归对方；仅观看时保留本机的标签页快捷键。
  */
 function shortcut(e: KeyboardEvent): boolean {
   if (api.kind !== "desktop" || !e.ctrlKey || e.altKey || e.metaKey) return false;
   const st = store.get();
-  if (st.confirm || st.sessions.find((s) => s.id === st.view)?.state === "live") return false;
+  const active = st.sessions.find((s) => s.id === st.view);
+  if (st.confirm || (active?.state === "live" && !(isDesktop(active) && active.viewOnly))) return false;
   const key = e.key.toLowerCase();
   if (e.key === "Tab" || e.key === "PageDown" || e.key === "PageUp") {
     store.cycle(e.shiftKey || e.key === "PageUp" ? -1 : 1);
@@ -61,13 +63,18 @@ function Main() {
   const immersive = useStore((s) => s.immersive);
 
   useEffect(() => {
+    const unVisibility = watchVisibility(document, store.setConsoleHidden, api.frame?.visibilityWindow());
     const unLang = api.onLangChanged(setLang);
-    void api.appInfo().then((info) => {
-      store.setApp(info);
+    let live = true;
+    void Promise.all([api.appInfo(), api.serverSettings?.get().catch((e) => {
+      console.warn("can't load relay servers", e);
+      return undefined;
+    })]).then(([info, cfg]) => {
+      if (!live) return;
+      store.configureServers(info, cfg);
       setLang(info.lang);
     });
-    void api.serverStatus().then(store.setServer);
-    void api.serversStatus?.().then(store.setServers);
+    const unServer = observeServer(api);
     // 本机的被控端（桌面版）：主页上的控制码、谁在控制本机，设置里本机的选项
     const unHost = api.host?.onChanged(store.setHost);
     void api.host?.state().then(store.setHost);
@@ -76,12 +83,17 @@ function Main() {
     void api.updates?.status().then(store.setUpdate);
     void loadDevices();
     void supportedDecoders().then(store.setDecoders);
-    const unStatus = api.onServerStatus(store.setServer);
-    const unServers = api.onServersStatus?.(store.setServers);
-    const unOnline = api.onHostOnline(store.hostOnline);
     // 关闭窗口（标题栏的关闭按钮、任务栏、Alt+F4、macOS 的红灯）：有会话时先确认
     const unClose = api.frame?.onCloseRequested(allowClose);
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      const { view, confirm } = store.get();
+      if (api.kind === "web" && (view === "home" || view === "settings" || view === "grid")) return;
+      if (view === "home" && !confirm && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+        const search = document.querySelector<HTMLInputElement>(".device-search input");
+        search?.focus();
+        search?.select();
+      }
       // 屏蔽 WebView 自带的刷新/查找/打印等快捷键，避免误触
       if (e.key === "F5" || ((e.ctrlKey || e.metaKey) && ["r", "p", "f", "g", "j", "u"].includes(e.key.toLowerCase()))) {
         e.preventDefault();
@@ -91,6 +103,7 @@ function Main() {
     };
     window.addEventListener("keydown", onKey);
     const noMenu = (e: MouseEvent) => {
+      if (api.kind === "web" && ["home", "settings"].includes(store.get().view)) return;
       if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) e.preventDefault();
     };
     window.addEventListener("contextmenu", noMenu);
@@ -109,9 +122,9 @@ function Main() {
     document.addEventListener("fullscreenchange", onFullscreenChange);
     const unWinFs = api.onWindowFullscreenExit(exitImmersive);
     return () => {
-      unStatus();
-      unServers?.();
-      unOnline();
+      unVisibility();
+      live = false;
+      unServer();
       unLang();
       unHost?.();
       unUpdate?.();

@@ -12,7 +12,9 @@
 // 全屏和主窗口一样（actions.ts 的 applyFullscreen）：网页全屏 + 键盘锁定（Win、Alt+Tab 等发给对方）+ 窗口全屏；
 // macOS 桌面版只有窗口全屏（弹出窗口用的是系统全屏）。
 import { api } from "./api";
+import { pageFullscreen } from "./keyboard-lock";
 import { OS } from "./platform";
+import { watchVisibility } from "./visibility";
 
 /** 等弹出窗口的空白页准备好最多这么久 */
 const READY_TIMEOUT_MS = 5000;
@@ -26,8 +28,6 @@ const FULLSCREEN_SETTLE_MS = 1500;
 
 // macOS 桌面版只用窗口全屏（见 actions.ts 的 WEB_FULLSCREEN）
 const WEB_FULLSCREEN = !(api.kind === "desktop" && OS === "mac");
-
-type KeyboardLock = { lock?: (codes?: string[]) => Promise<void>; unlock?: () => void };
 
 let seq = 0;
 /** 开着的弹出窗口：主窗口关掉、刷新时一起关（网页版；桌面版控制台关掉时 Rust 那边也会关） */
@@ -56,6 +56,7 @@ export class Popout {
   ready = false;
   closed = false;
   fullscreen = false;
+  hidden = false;
 
   /** 准备好了：可以往里面放 canvas 了 */
   onReady: (() => void) | null = null;
@@ -63,6 +64,8 @@ export class Popout {
   onClosed: (() => void) | null = null;
   /** 画面的显示区域变了（窗口大小、全屏、所在显示器的缩放） */
   onResize: (() => void) | null = null;
+  /** 最小化或还原，不等于关闭。 */
+  onVisibilityChange: (() => void) | null = null;
   /** 全屏变了（界面刷新） */
   onChange: (() => void) | null = null;
   /** 是否允许进入全屏时调用浏览器的 Keyboard Lock API */
@@ -88,13 +91,18 @@ export class Popout {
    * 打开一个弹出窗口（要在用户操作里调用：浏览器只在点击这类操作里让开新窗口）。打不开（被拦住了）时为 null。
    * 返回时还没准备好，准备好了调用 onReady
    */
-  static open(title: string): Popout | null {
-    const label = `popout-${Date.now().toString(36)}-${(seq++).toString(36)}`;
-    // 桌面版：位置大小由 Rust 定（放到控制台不在的那个显示器上）；网页版：和主窗口差不多大
-    const features =
+  static open(title: string, app?: { width: number; height: number }): Popout | null {
+    const label = `popout-${app ? "app-" : ""}${Date.now().toString(36)}-${(seq++).toString(36)}`;
+    let features =
       api.kind === "desktop"
         ? "popup"
         : `popup,width=${Math.round(window.outerWidth * 0.8)},height=${Math.round(window.outerHeight * 0.8)}`;
+    // 应用优先按原始像素打开，过大时等比缩到工作区内。之后用户可以自由移动、缩放。
+    if (app && app.width > 0 && app.height > 0) {
+      const scale = Math.min(1 / (window.devicePixelRatio || 1),
+        screen.availWidth * 0.9 / app.width, screen.availHeight * 0.85 / app.height);
+      features = `popup,width=${Math.max(260, Math.round(app.width * scale))},height=${Math.max(160, Math.round(app.height * scale))}`;
+    }
     let win: Window | null = null;
     try {
       win = window.open(`about:blank#${label}`, label, features);
@@ -162,6 +170,11 @@ export class Popout {
     doc.body.appendChild(this.root);
 
     const signal = this.abort.signal;
+    const unVisibility = watchVisibility(doc, (hidden) => {
+      this.hidden = hidden;
+      this.onVisibilityChange?.();
+    }, api.frame?.visibilityWindow(this.label));
+    signal.addEventListener("abort", unVisibility, { once: true });
     // 显示区域变了：用这个窗口自己的 ResizeObserver（观察的是它的网页）
     const Observer = (win as unknown as typeof globalThis).ResizeObserver;
     const observer = new Observer(() => this.onResize?.());
@@ -254,16 +267,7 @@ export class Popout {
     if (!this.ready || this.closed) return;
     this.fsAt = performance.now();
     this.applyFullscreenFlag(on);
-    const doc = this.doc;
-    const keyboard = (this.win.navigator as Navigator & { keyboard?: KeyboardLock }).keyboard;
-    if (WEB_FULLSCREEN && on) {
-      // 先进入网页全屏（键盘锁定的前提），再让窗口全屏
-      if (!doc.fullscreenElement) await doc.documentElement.requestFullscreen?.().catch(() => {});
-      if (this.canKeyboardLock?.() ?? true) await keyboard?.lock?.().catch(() => {});
-    } else if (WEB_FULLSCREEN) {
-      keyboard?.unlock?.();
-      if (doc.fullscreenElement) await doc.exitFullscreen().catch(() => {});
-    }
+    if (WEB_FULLSCREEN) await pageFullscreen(this.doc).setImmersive(on);
     if (this.closed) return;
     await api.popouts?.setFullscreen(this.label, on).catch(() => {});
     this.fsAt = performance.now();

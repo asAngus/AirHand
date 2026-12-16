@@ -27,7 +27,7 @@ const MAX_CLIPBOARD_IMAGE = 16 << 20;
 const CLIPBOARD_POLL_MS = 1000;
 
 type ClipPending =
-  | { text: string; revision: number }
+  | { text: string; revision: number; source: Clip }
   | { image: Uint8Array; hash: string; revision: number };
 
 function imageHash(bytes: Uint8Array): string {
@@ -89,6 +89,7 @@ class WebConsole extends ConsoleLink implements Backend {
     const clip: Clip = { sid: null, enabled: clipboard, synced: this.clipSeen, syncedImage: this.clipImageSeen ?? null };
     this.clips.add(clip);
     const events = (ev: SessionEvent) => {
+      if (ev.type === "viewOnly" && (ev.on || ev.locked)) this.pauseClipboard(clip);
       if (ev.type === "clipboard") return this.remoteClipboard(clip, ev.text);
       if (ev.type === "clipboardImage") {
         void this.remoteClipboardImage(clip, ev, onEvent);
@@ -159,8 +160,8 @@ class WebConsole extends ConsoleLink implements Backend {
     }
   }
 
-  private writeClipboard(text: string): Promise<void> {
-    this.clipToWrite = { text, revision: ++this.clipRevision };
+  private writeClipboard(text: string, source: Clip): Promise<void> {
+    this.clipToWrite = { text, revision: ++this.clipRevision, source };
     return this.flushClipboard().then(() => {});
   }
 
@@ -213,7 +214,7 @@ class WebConsole extends ConsoleLink implements Backend {
   private remoteClipboard(clip: Clip, text: string) {
     if (!clip.enabled) return;
     clip.synced = text;
-    void this.writeClipboard(text);
+    void this.writeClipboard(text, clip);
   }
 
   /** 被控端复制了图片：先拉取 PNG 并尝试写入浏览器剪贴板；受限浏览器无法静默写入时交给界面提示复制/下载 */
@@ -287,18 +288,24 @@ class WebConsole extends ConsoleLink implements Backend {
     }
   }
 
+  private pauseClipboard(clip: Clip) {
+    clip.enabled = false;
+    clip.synced = null;
+    if (this.clipToWrite && "source" in this.clipToWrite && this.clipToWrite.source === clip) this.clipToWrite = null;
+  }
+
   private async clipboardSync(sid: number, enabled: boolean) {
     const clip = [...this.clips].find((c) => c.sid === sid);
     if (!clip) return;
-    clip.enabled = enabled;
-    if (enabled) {
-      // 用户刚打开同步：这时可以请求读剪贴板的权限。现有内容不发送，只同步之后的变化
-      const revision = this.clipRevision;
-      const text = await this.readClipboard(true);
-      if (revision === this.clipRevision && this.clipToWrite === null && text !== null) {
-        clip.synced = text;
-        this.clipSeen = text;
-      }
+    if (!enabled) return this.pauseClipboard(clip);
+    clip.enabled = true;
+    clip.synced = null;
+    // 不补发关闭期间复制的内容，包括恢复控制时暂时没有读取权限的情况。
+    const revision = this.clipRevision;
+    const text = await this.readClipboard(true);
+    if (clip.enabled && revision === this.clipRevision && this.clipToWrite === null && text !== null) {
+      clip.synced = text;
+      this.clipSeen = text;
     }
   }
 

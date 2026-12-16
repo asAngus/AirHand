@@ -47,7 +47,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -369,7 +369,7 @@ where
         budget: Arc::new(Semaphore::new(OUTBOX_BYTES)),
     };
 
-    let writer = async move {
+    let writer = async {
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
         loop {
@@ -497,12 +497,12 @@ where
         loop {
             let msg = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
                 Err(_) => bail!("the console stopped responding"),
-                Ok(None) => return Ok(()),
+                Ok(None) => return Ok(false),
                 Ok(Some(Ok(m))) => m,
                 // 多半是标签页被关掉、网络断了（没有正常的关闭握手），和正常关闭一样处理
                 Ok(Some(Err(e))) => {
                     debug!("receiving from the console failed: {e}");
-                    return Ok(());
+                    return Ok(false);
                 }
             };
             match msg {
@@ -518,24 +518,29 @@ where
                         }
                     } else if let Some((req, data)) = parse_file(&b) {
                         console.local.reply(req, Reply::Data(data));
-                    } else if let Some((sid, png)) = parse_image(&b) {
-                        if let Ok((svc, svc_sid)) = console.resolve_sid(sid) {
-                            let _ = svc.offer_image(svc_sid, png);
-                        }
+                    } else if let Some((sid, png)) = parse_image(&b)
+                        && let Ok((svc, svc_sid)) = console.resolve_sid(sid)
+                    {
+                        let _ = svc.offer_image(svc_sid, png);
                     }
                 }
-                WsMessage::Close => return Ok(()),
+                WsMessage::Close => return Ok(true),
                 WsMessage::Ping => {}
             }
         }
     };
 
-    tokio::select! {
-        r = reader => r,
-        () = writer => Ok(()),
-        _ = overflow.notified() => Err(anyhow!("the console isn't receiving anymore")),
+    let received_close = tokio::select! {
+        r = reader => r?,
+        () = writer => return Ok(()),
+        _ = overflow.notified() => bail!("the console isn't receiving anymore"),
+    };
+    if received_close {
+        // WebSocket 收到 Close 后需要把确认帧发出去，直接丢弃连接会让浏览器报告异常断开。
+        let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
     }
     // console 在这里释放：中止进行中的 connect，断开所有会话和到中转服务器的连接
+    Ok(())
 }
 
 struct Queued {
@@ -810,7 +815,10 @@ impl Console {
             .ok_or(Problem::NoSession)
     }
 
-    fn pick_server(&self, requested: Option<&str>) -> Result<(String, Arc<ControllerService>), Problem> {
+    fn pick_server(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<(String, Arc<ControllerService>), Problem> {
         let req = requested.map(str::trim).filter(|s| !s.is_empty());
         if let Some(target) = req {
             return self
@@ -868,12 +876,16 @@ impl Console {
                     Ok(s) => s,
                     Err(e) => return self.out.reply(req.id, Err(e)),
                 };
-                // 终端会话不同步剪贴板（终端里的复制、粘贴由控制台自己处理）
+                // 只有普通远程桌面需要本机剪贴板。
                 let frontend = match self.clipboard {
-                    Some(new) if !opts.terminal => Frontend::Desktop {
-                        clipboard: new(),
-                        sync: clipboard,
-                    },
+                    Some(new)
+                        if !opts.terminal && !opts.application && opts.extension.is_none() =>
+                    {
+                        Frontend::Desktop {
+                            clipboard: new(),
+                            sync: clipboard,
+                        }
+                    }
                     _ => Frontend::Browser,
                 };
                 let (out, sids, next_sid, remote) = (
@@ -1315,6 +1327,7 @@ mod tests {
     fn parse_requests() {
         let r: Request = serde_json::from_value(json!({
             "id": 7, "cmd": "connect", "code": "123 456", "ch": 3, "audio": true, "clipboard": true,
+            "route": "preferDirect",
             "settings": { "fps": 60, "bitrateKbps": 8000, "maxShort": 1080, "adaptive": true, "codec": "av1" }
         }))
         .unwrap();
@@ -1331,6 +1344,10 @@ mod tests {
         };
         assert_eq!((code.as_str(), ch, clipboard), ("123 456", 3, true));
         assert_eq!(
+            opts.route,
+            airhand_proto::handshake::RoutePolicy::PreferDirect
+        );
+        assert_eq!(
             (opts.resume, opts.host_key, opts.pairing),
             (None, None, None)
         );
@@ -1343,6 +1360,7 @@ mod tests {
                 adaptive: true,
                 codec: Codec::AV1,
                 draw_cursor: false,
+                video_paused: false,
             }
         );
         assert!(opts.audio);
@@ -1512,6 +1530,7 @@ mod tests {
             Poll::Ready(Ok(()))
         }
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            let _ = self.tx.send(WsMessage::Close);
             Poll::Ready(Ok(()))
         }
     }
@@ -1584,6 +1603,12 @@ mod tests {
         assert_eq!(replies[4], json!({ "type": "reply", "id": 5, "ok": null }));
         to_service.send(WsMessage::Close).unwrap();
         served.await.unwrap().unwrap();
+        // 已发出的状态更新可能还在队列里，最后一条必须是关闭确认。
+        let mut last = None;
+        while let Some(message) = from_service.recv().await {
+            last = Some(message);
+        }
+        assert!(matches!(last, Some(WsMessage::Close)));
     }
 
     /// [`Setup::session`]：每次 `connect` 拿一个，连不上时（这里：还没连上服务器）马上放开

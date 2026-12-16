@@ -59,15 +59,20 @@ impl SessionTunnels {
                 if let Some(tx) = tx
                     && tx.try_send(data).is_err()
                 {
-                    warn!(session_id = self.session_id, id, "tunnel write queue overflow/closed");
+                    warn!(
+                        session_id = self.session_id,
+                        id, "tunnel write queue overflow/closed"
+                    );
                     self.remove_conn(id);
                 }
             }
             TunnelRequest::Ack { id, bytes } => {
                 if let Some(c) = self.conns.lock().unwrap().get(&id) {
-                    let _ = c.credit.fetch_update(Ordering::Release, Ordering::Acquire, |cur| {
-                        Some(cur.saturating_add(bytes).min(WINDOW))
-                    });
+                    let _ = c
+                        .credit
+                        .fetch_update(Ordering::Release, Ordering::Acquire, |cur| {
+                            Some(cur.saturating_add(bytes).min(WINDOW))
+                        });
                     c.credit_notify.notify_one();
                 }
             }
@@ -142,15 +147,7 @@ impl SessionTunnels {
 
                 let handle = tokio::spawn(async move {
                     run_conn(
-                        session_id,
-                        id,
-                        host_clone,
-                        port,
-                        out,
-                        closed,
-                        conns_ref,
-                        rx,
-                        credit_r,
+                        session_id, id, host_clone, port, out, closed, conns_ref, rx, credit_r,
                         notify_r,
                     )
                     .await;
@@ -355,9 +352,9 @@ fn map_connect_error(e: &std::io::Error) -> TunnelError {
     match e.kind() {
         ErrorKind::ConnectionRefused => TunnelError::Refused,
         ErrorKind::TimedOut => TunnelError::TimedOut,
-        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::AddrNotAvailable => {
-            TunnelError::Unreachable
-        }
+        ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::AddrNotAvailable => TunnelError::Unreachable,
         _ => TunnelError::Io,
     }
 }

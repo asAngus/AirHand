@@ -1,11 +1,14 @@
 //! 被控端服务：保持与服务器的连接（自动重连、取回原控制码），并为每个控制端请求启动会话。
 
+#[cfg(windows)]
+mod application;
 pub(crate) mod audio;
 pub mod capture;
 pub(crate) mod clock;
 mod cursor;
 #[cfg(windows)]
 pub(crate) mod desktop;
+mod device_action;
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod dock;
 pub mod encoder;
@@ -23,7 +26,11 @@ mod power;
 pub(crate) mod sck;
 mod session;
 pub(crate) mod terminal;
+#[cfg(windows)]
+mod user_process;
 pub mod virtual_display;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
 
@@ -67,7 +74,7 @@ pub(crate) fn dpi_aware<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// 被控端缺少的系统权限：`(屏幕与系统录音, 辅助功能)`，true = 缺少。目前只有 macOS 需要用户授权。
+/// 整个被控端缺少的系统权限：`(屏幕与系统录音, 辅助功能)`，true = 缺少。Wayland 的授权是每会话独立的。
 pub(crate) fn missing_permissions() -> (bool, bool) {
     #[cfg(target_os = "macos")]
     {
@@ -242,13 +249,26 @@ impl HostService {
         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
         let prevent_sleep = cfg!(target_os = "macos").then(power::prevent_sleep);
         let remote_terminal = Some(terminal::allowed());
+        #[cfg(windows)]
+        let virtual_display_gpu =
+            virtual_display::available().then(virtual_display::gpu::preference);
+        #[cfg(not(windows))]
+        let virtual_display_gpu = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        let privacy_settings = Some(virtual_display::settings::current());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let privacy_settings = None;
         hub.send_if_modified(|s| {
             let changed = s.host.lock_on_end != lock_on_end
                 || s.host.prevent_sleep != prevent_sleep
-                || s.host.remote_terminal != remote_terminal;
+                || s.host.remote_terminal != remote_terminal
+                || s.host.virtual_display_gpu != virtual_display_gpu
+                || s.host.privacy_settings != privacy_settings;
             s.host.lock_on_end = lock_on_end;
             s.host.prevent_sleep = prevent_sleep;
             s.host.remote_terminal = remote_terminal;
+            s.host.virtual_display_gpu = virtual_display_gpu;
+            s.host.privacy_settings = privacy_settings;
             changed
         });
         refresh_privacy_status(&hub);
@@ -296,6 +316,7 @@ impl Drop for HostService {
     fn drop(&mut self) {
         // 中止任务会依次释放会话、QUIC 连接（自动向服务器发送关闭帧）
         self.task.abort();
+        terminal::kill_all();
     }
 }
 
@@ -334,6 +355,8 @@ async fn run(
     // 上次意外退出时虚拟显示器还启用着、防窥撤下的本机显示器还没放回来：先恢复，再接会话
     let _ = tokio::task::spawn_blocking(virtual_display::recover).await;
     let mut links = config::watch_links();
+    let host_terms = terminal::host();
+    let mut terminals = host_terms.subscribe();
     loop {
         let active = links.borrow_and_update().clone();
         let initial_servers: Vec<HostServerStatus> = active
@@ -396,6 +419,16 @@ async fn run(
                     if runner_tasks.is_empty() {
                         break;
                     }
+                }
+                Ok(()) = terminals.changed() => {
+                    let list = host_terms.list();
+                    hub.send_if_modified(|s| {
+                        if s.host.terminals == list {
+                            return false;
+                        }
+                        s.host.terminals = list;
+                        true
+                    });
                 }
                 Some(cmd) = cmds.recv() => {
                     for (_, _, tx) in &cmd_txs {
@@ -498,7 +531,7 @@ impl HostEvents for TrayStatus {
     }
 
     fn kicked(&self, cmd: HostCmd) {
-        // 断线后留着等控制端接回来的终端也结束（开着的随会话结束）
+        // 包括已经断开的终端
         terminal::kill_all();
         // 更换控制码：配对码也换一个，配对过的控制端全部忘掉（被断开的人不能拿着旧的配对连回来）
         if cmd == HostCmd::NewCode {
@@ -542,7 +575,10 @@ mod tests {
             secret: [1; 16],
         };
         events.registered(first, true).await;
-        assert_eq!(next_start.current_for("relay.example.com:4433"), Some(first));
+        assert_eq!(
+            next_start.current_for("relay.example.com:4433"),
+            Some(first)
+        );
         assert_eq!(hub.borrow().host.code, Some(123_456));
 
         // 断开所有控制端之后服务器换了密钥
@@ -551,7 +587,10 @@ mod tests {
             ..first
         };
         events.registered(rekeyed, true).await;
-        assert_eq!(next_start.current_for("relay.example.com:4433"), Some(rekeyed));
+        assert_eq!(
+            next_start.current_for("relay.example.com:4433"),
+            Some(rekeyed)
+        );
 
         // 更换控制码：先放弃旧的（这时停下的话，再启动时领一个新的，不会取回旧的），再领到新的
         events.released().await;
@@ -561,6 +600,9 @@ mod tests {
             secret: [3; 16],
         };
         events.registered(second, true).await;
-        assert_eq!(next_start.current_for("relay.example.com:4433"), Some(second));
+        assert_eq!(
+            next_start.current_for("relay.example.com:4433"),
+            Some(second)
+        );
     }
 }

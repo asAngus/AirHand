@@ -166,13 +166,23 @@ impl Guard {
 }
 
 #[cfg(target_os = "macos")]
+fn instance_name() -> String {
+    let uid = unsafe { libc::getuid() };
+    #[cfg(test)]
+    return format!(
+        "app.airhand.single-instance.test.{uid}.{}",
+        std::process::id()
+    );
+    #[cfg(not(test))]
+    format!("app.airhand.single-instance.{uid}")
+}
+
+#[cfg(target_os = "macos")]
 pub fn acquire(_activate: bool) -> Option<Guard> {
     use objc2_core_foundation::{CFMessagePort, CFString};
 
     // 每个用户一个实例（不同用户的 bootstrap 命名空间本来就是分开的，带上 uid 更保险）
-    let name = CFString::from_str(&format!("app.airhand.single-instance.{}", unsafe {
-        libc::getuid()
-    }));
+    let name = CFString::from_str(&instance_name());
     let running = || CFMessagePort::new_remote(None, Some(&name)).is_some();
     if running() {
         return None;
@@ -225,10 +235,13 @@ impl Guard {
 mod tests {
     #[test]
     fn only_one_instance() {
-        let first = super::acquire(false)
-            .expect("第一个实例应该能运行（是不是已经有 Airhand 在运行？）");
+        let first =
+            super::acquire(false).expect("第一个实例应该能运行（是不是已经有 Airhand 在运行？）");
         assert!(super::acquire(false).is_none(), "第二个实例不应该运行");
         drop(first);
-        assert!(super::acquire(false).is_some(), "第一个实例退出后应该可以再运行");
+        assert!(
+            super::acquire(false).is_some(),
+            "第一个实例退出后应该可以再运行"
+        );
     }
 }

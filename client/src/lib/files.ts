@@ -6,7 +6,7 @@
 // * 被控端复制的文件（clipboardFiles 事件，只有网页版）：用户点"下载"时才一个个取下来（download）。
 //   Chromium 写进用户选的文件夹 / 文件（showDirectoryPicker / showSaveFilePicker，边取边写），
 //   别的浏览器在内存里拼成文件（几个文件、文件夹时打成 ZIP，不压缩）再交给浏览器下载。
-import type { Backend, FileEntry, FileError } from "./api";
+import type { FileEntry, FileError, SessionLink } from "./api";
 
 /** FileError 在线上的编号（二进制的文件内容里的错误，见 console.rs） */
 export const FILE_ERRORS: FileError[] = [
@@ -230,7 +230,7 @@ interface Wanted {
 let nextFile = 1;
 
 /** 列出整棵树（文件夹里的链接这里表示不了，跳过） */
-async function plan(api: Backend, sid: number, clip: number, items: FileEntry[]): Promise<Wanted[]> {
+async function plan(api: SessionLink, sid: number, clip: number, items: FileEntry[]): Promise<Wanted[]> {
   const out: Wanted[] = [];
   for (const item of items) {
     if (item.kind === "file") out.push({ path: item.path, kind: "file", size: item.size, mtime: item.mtime });
@@ -245,8 +245,10 @@ async function plan(api: Backend, sid: number, clip: number, items: FileEntry[])
 }
 
 /** 取一个文件，一块一块交给 sink */
+type FileReaderLink = Pick<SessionLink, "remoteRead" | "remoteClose">;
+
 async function fetchFile(
-  api: Backend,
+  api: FileReaderLink,
   sid: number,
   clip: number,
   w: Wanted,
@@ -278,7 +280,7 @@ type Picker = {
  * 用户取消了选择框时什么也不做（返回 false）
  */
 export async function download(
-  api: Backend,
+  api: SessionLink,
   sid: number,
   clip: number,
   items: FileEntry[],
@@ -356,7 +358,7 @@ export async function download(
 
 /** 一次拉取单个远程文件完整字节（例如剪贴板图片） */
 export async function readAllBytes(
-  api: Pick<Backend, "remoteRead" | "remoteClose">,
+  api: FileReaderLink,
   sid: number,
   clip: number,
   name: string,
@@ -365,7 +367,7 @@ export async function readAllBytes(
   const out = new Uint8Array(size);
   let offset = 0;
   await fetchFile(
-    api as Backend,
+    api,
     sid,
     clip,
     { path: [name], kind: "file", size, mtime: null },

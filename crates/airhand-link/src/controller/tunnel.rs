@@ -89,7 +89,10 @@ pub struct SessionTunnels {
 }
 
 impl SessionTunnels {
-    pub fn new(tx: queue::Sender, events: mpsc::UnboundedSender<Vec<TunnelRuleStatus>>) -> Arc<Self> {
+    pub fn new(
+        tx: queue::Sender,
+        events: mpsc::UnboundedSender<Vec<TunnelRuleStatus>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             next_rule_id: AtomicU32::new(1),
             next_conn_id: AtomicU32::new(1),
@@ -244,9 +247,11 @@ impl SessionTunnels {
             }
             TunnelEvent::Ack { id, bytes } => {
                 if let Some(c) = self.conns.lock().unwrap().get(&id) {
-                    let _ = c.credit.fetch_update(Ordering::Release, Ordering::Acquire, |cur| {
-                        Some(cur.saturating_add(bytes).min(WINDOW))
-                    });
+                    let _ = c
+                        .credit
+                        .fetch_update(Ordering::Release, Ordering::Acquire, |cur| {
+                            Some(cur.saturating_add(bytes).min(WINDOW))
+                        });
                     c.credit_notify.notify_one();
                 }
             }
@@ -263,13 +268,15 @@ impl SessionTunnels {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let rules: Vec<Arc<RuleEntry>> = self.rules.lock().unwrap().drain().map(|(_, r)| r).collect();
+        let rules: Vec<Arc<RuleEntry>> =
+            self.rules.lock().unwrap().drain().map(|(_, r)| r).collect();
         for r in rules {
             if let Some(h) = r.listener_task.lock().unwrap().take() {
                 h.abort();
             }
         }
-        let conns: Vec<ControllerConn> = self.conns.lock().unwrap().drain().map(|(_, c)| c).collect();
+        let conns: Vec<ControllerConn> =
+            self.conns.lock().unwrap().drain().map(|(_, c)| c).collect();
         for c in conns {
             c.task.abort();
         }
@@ -303,16 +310,8 @@ impl SessionTunnels {
                 let credit_c = credit.clone();
                 let notify_c = credit_notify.clone();
                 let handle = tokio::spawn(async move {
-                    this.run_conn(
-                        conn_id,
-                        entry_c,
-                        socket,
-                        open_rx,
-                        rx,
-                        credit_c,
-                        notify_c,
-                    )
-                    .await;
+                    this.run_conn(conn_id, entry_c, socket, open_rx, rx, credit_c, notify_c)
+                        .await;
                 });
                 conns.insert(
                     conn_id,

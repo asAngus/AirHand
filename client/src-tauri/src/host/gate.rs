@@ -6,8 +6,9 @@
 //! * 更换控制码时配对码也换一个、配对过的控制端全部忘掉（见 [`DesktopGate::reset`]）。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 use airhand_link::host::{Admitted, Gate, Pairing, PairingState, PairingStore};
 use airhand_link::secure::{Admission, Identity, PairingAttempt, hex};
@@ -38,6 +39,9 @@ impl VisitLog {
         self.items.iter().map(|(_, v)| v.clone()).collect()
     }
 }
+
+static VIEW_ONLY: LazyLock<watch::Sender<bool>> =
+    LazyLock::new(|| watch::Sender::new(config::settings().host_view_only));
 
 pub struct DesktopGate {
     identity: Identity,
@@ -87,6 +91,7 @@ fn publish_temp(hub: &StatusHub, temp_code: Option<&str>) {
 impl DesktopGate {
     /// 读出 config.toml 里的身份、配对码、配对过的控制端；没有的生成并保存（写不进去的只在这次运行里有效）
     pub fn load(hub: StatusHub) -> Arc<Self> {
+        hub.send_modify(|s| s.host.view_only = Some(*VIEW_ONLY.borrow()));
         let saved = config::host_security();
         let identity = match saved.key {
             Some(k) => Identity::from_private(k),
@@ -162,6 +167,34 @@ impl DesktopGate {
         self.pairing.reset();
     }
 
+    pub fn set_view_only(&self, on: bool) {
+        match config::save_host_view_only(on) {
+            Ok(()) => {
+                VIEW_ONLY.send_replace(on);
+                if on {
+                    // 也结束断线后保留、没有活动会话的终端。
+                    super::terminal::kill_all();
+                }
+            }
+            Err(e) => warn!("can't change view-only access: {e:#}"),
+        }
+        self.hub
+            .send_modify(|s| s.host.view_only = Some(*VIEW_ONLY.borrow()));
+    }
+
+    pub fn mode_changed(&self, session_id: u64, view_only: bool) {
+        self.hub.send_modify(|s| {
+            if let Some(c) = s
+                .host
+                .controllers
+                .iter_mut()
+                .find(|c| c.session_id == session_id)
+            {
+                c.view_only = view_only;
+            }
+        });
+    }
+
     /// 会话已经通过认证并开始：只显示加密握手中确认过的名称。服务器的 Incoming 不发布到列表。
     pub fn admitted(&self, session_id: u64, server: &str, ip: std::net::IpAddr, a: &Admitted) {
         let visit = HostVisit {
@@ -174,7 +207,7 @@ impl DesktopGate {
             key: hex(&a.key),
             safety: a.safety.clone(),
             server: server.to_string(),
-            terminal: a.terminal,
+            terminal: a.mode == airhand_proto::handshake::SessionMode::Terminal,
             newly_paired: matches!(a.admission, Admission::Paired),
         };
         let snapshot = {
@@ -194,7 +227,10 @@ impl DesktopGate {
                     ip,
                 },
                 safety: Some(a.safety.clone()),
-                terminal: a.terminal,
+                terminal: a.mode == airhand_proto::handshake::SessionMode::Terminal,
+                application: a.mode == airhand_proto::handshake::SessionMode::Application,
+                extension: matches!(a.mode, airhand_proto::handshake::SessionMode::Extension(_)),
+                view_only: a.mode == airhand_proto::handshake::SessionMode::ViewOnly,
             });
             s.host.visits = snapshot;
         });
@@ -264,6 +300,10 @@ impl DesktopGate {
 }
 
 impl Gate for DesktopGate {
+    fn view_only(&self) -> watch::Receiver<bool> {
+        VIEW_ONLY.subscribe()
+    }
+
     fn identity(&self) -> Identity {
         self.identity.clone()
     }
@@ -279,6 +319,15 @@ impl Gate for DesktopGate {
     /// 远程终端：本机用户没关掉就提供（见 `host::terminal`）
     fn terminal(&self) -> bool {
         super::terminal::allowed()
+    }
+
+    fn extension(&self) -> bool {
+        super::virtual_display::available()
+    }
+
+    #[cfg(windows)]
+    fn application(&self) -> bool {
+        super::capture::window::supported()
     }
 }
 
@@ -354,7 +403,11 @@ mod tests {
         let hub = crate::status::new_hub();
         let gate = DesktopGate::load(hub.clone());
         let key = *Identity::generate().public();
-        assert!(gate.begin_pairing().unwrap().complete(key, "PC", false, true));
+        assert!(
+            gate.begin_pairing()
+                .unwrap()
+                .complete(key, "PC", false, true)
+        );
         assert!(gate.is_known(&key));
         assert_eq!(hub.borrow().host.paired, 1);
         gate.new_temp_pairing_code();
@@ -385,13 +438,19 @@ mod tests {
                 adaptive: true,
                 codec: airhand_proto::session::Codec::H264,
                 draw_cursor: false,
+                video_paused: false,
             },
             audio: false,
             view: Vec::new(),
             privacy: false,
-            terminal: false,
+            mode: airhand_proto::handshake::SessionMode::Desktop,
         };
-        gate.admitted(7, "192.168.20.90:4433", "10.0.0.5".parse().unwrap(), &admitted);
+        gate.admitted(
+            7,
+            "192.168.20.90:4433",
+            "10.0.0.5".parse().unwrap(),
+            &admitted,
+        );
         {
             let st = hub.borrow();
             assert_eq!(st.host.controllers.len(), 1);

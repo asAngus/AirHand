@@ -13,7 +13,7 @@ declare const self: DedicatedWorkerGlobalScope;
 
 export type ToViewWorker =
   | { t: "init"; id: number; canvas: OffscreenCanvas; port: MessagePort }
-  | { t: "canvas"; stream: number; canvas: OffscreenCanvas }
+  | { t: "canvas"; stream: number; canvas: OffscreenCanvas; firstSeq?: number }
   | { t: "sync"; on: boolean }
   | { t: "audio"; port: MessagePort | null }
   | { t: "mic"; port: MessagePort | null }
@@ -23,7 +23,7 @@ export type ToViewWorker =
   | { t: "dispose" };
 
 export type FromViewWorker =
-  | { t: "size"; id: number; stream: number; w: number; h: number }
+  | { t: "size"; id: number; stream: number; w: number; h: number; firstSeq?: number }
   | { t: "undecodable"; id: number; codec: Codec }
   | { t: "recovered"; id: number }
   | { t: "stats"; id: number; decodeMs: number; sync: AvSyncStats };
@@ -35,6 +35,7 @@ export type PortFromView = { t: "keyframe"; stream: number } | { t: "mic"; pkt: 
 interface Screen {
   video: VideoPlayer;
   seen: boolean;
+  firstSeq?: number;
 }
 
 const STATS_MS = 1000;
@@ -60,7 +61,7 @@ function updateSync() {
   if (extra !== null) audio.setExtraDelay(extra);
 }
 
-function addCanvas(stream: number, canvas: OffscreenCanvas) {
+function addCanvas(stream: number, canvas: OffscreenCanvas, firstSeq?: number) {
   screens.get(stream)?.video.dispose();
   const video = new VideoPlayer({
     canvas,
@@ -69,9 +70,9 @@ function addCanvas(stream: number, canvas: OffscreenCanvas) {
     requestKeyframe: () => mediaPort?.postMessage({ t: "keyframe", stream } satisfies PortFromView),
     unsupported: (codec) => postMain({ t: "undecodable", id: viewId, codec }),
     recovered: () => postMain({ t: "recovered", id: viewId }),
-    resized: (w, h) => postMain({ t: "size", id: viewId, stream, w, h }),
+    resized: (w, h) => postMain({ t: "size", id: viewId, stream, w, h, firstSeq }),
   });
-  screens.set(stream, { video, seen: false });
+  screens.set(stream, { video, seen: false, firstSeq });
 }
 
 function resetAll() {
@@ -93,6 +94,8 @@ function onPacket(buf: ArrayBuffer) {
       const h = media.videoHeader(dv);
       const screen = screens.get(stream);
       if (h && screen) {
+        // 换应用时旧窗口的帧可能仍在路上。按 32 位循环序号比较，和共享解码路径一致。
+        if (screen.firstSeq !== undefined && ((h.seq - screen.firstSeq) | 0) < 0) break;
         screen.seen = true;
         screen.video.push(h, media.payload(pkt, dv));
       }
@@ -119,7 +122,8 @@ self.onmessage = (e: MessageEvent<ToViewWorker>) => {
       addCanvas(0, m.canvas);
       return;
     case "canvas":
-      addCanvas(m.stream, m.canvas);
+      addCanvas(m.stream, m.canvas, m.firstSeq);
+      if (m.firstSeq !== undefined) mediaPort?.postMessage({ t: "keyframe", stream: m.stream } satisfies PortFromView);
       return;
     case "sync":
       sync.enabled = m.on;

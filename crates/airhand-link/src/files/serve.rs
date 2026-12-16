@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tracing::debug;
 
-use super::{Inner, Provider};
+use super::{Inner, Provider, matches_offered_root};
 use crate::lanes::open_lane;
 
 /// 最多留着这么多个本端的公告（最新的和之前的：对方可能还在从之前的那个复制）
@@ -76,28 +76,35 @@ pub(super) struct Request {
     pub until: u64,
 }
 
-fn insert_offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>, items: Vec<FileEntry>) -> u32 {
-    let clip = {
-        let mut l = inner.local.lock().unwrap();
-        l.next_clip = l.next_clip.wrapping_add(1).max(1);
-        let clip = l.next_clip;
-        l.offers.push_back(Arc::new(Offer {
-            clip,
-            provider,
-            items,
-            relay_ok: OnceLock::new(),
-            trees: Mutex::default(),
-        }));
-        while l.offers.len() > KEEP_OFFERS {
-            l.offers.pop_front();
-        }
-        clip
-    };
+fn insert_offer(
+    inner: &Arc<Inner>,
+    provider: Arc<dyn Provider>,
+    items: Vec<FileEntry>,
+) -> Option<u32> {
+    let mut l = inner.local.lock().unwrap();
+    if inner.is_closed() {
+        return None;
+    }
+    l.next_clip = l.next_clip.wrapping_add(1).max(1);
+    let clip = l.next_clip;
+    l.offers.push_back(Arc::new(Offer {
+        clip,
+        provider,
+        items,
+        relay_ok: OnceLock::new(),
+        trees: Mutex::default(),
+    }));
+    while l.offers.len() > KEEP_OFFERS {
+        l.offers.pop_front();
+    }
     inner.pending.send_replace(Some(clip));
-    clip
+    Some(clip)
 }
 
-pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u32> {
+pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>, png: bool) -> Option<u32> {
+    if inner.is_closed() {
+        return None;
+    }
     let mut items = provider.items();
     items.truncate(MAX_OFFER);
     // 公告是一条大块通道上的消息：太长的（成千上万个很长的名字）去掉后面的
@@ -108,9 +115,9 @@ pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u
     if items.is_empty() {
         return None;
     }
-    let clip = insert_offer(inner, provider, items.clone());
+    let clip = insert_offer(inner, provider, items.clone())?;
     debug!(clip, items = items.len(), "offering clipboard files");
-    inner.send(FileMsg::Offer { clip, items });
+    inner.send(FileMsg::Offer { clip, items, png });
     Some(clip)
 }
 
@@ -123,7 +130,7 @@ pub(super) fn offer_bytes(inner: &Arc<Inner>, name: &str, data: Bytes) -> Option
     }
     let provider = Arc::new(super::local::MemoryFile::new(name, data));
     let items = provider.items();
-    let clip = insert_offer(inner, provider, items);
+    let clip = insert_offer(inner, provider, items)?;
     debug!(clip, size, "offering clipboard bytes");
     Some((clip, size))
 }
@@ -139,8 +146,13 @@ pub(super) fn withdraw(inner: &Arc<Inner>) {
     inner.pending.send_replace(None);
 }
 
-/// 公告 `clip` 里的东西（最新的和之前的）；路径不合规矩、第一段不是公告里的一项的不行
-fn find(inner: &Inner, clip: u32, path: &[String]) -> Result<Arc<Offer>, FileError> {
+/// 在仍保留的公告里找允许这次列目录或读文件的顶层项。
+fn find(
+    inner: &Inner,
+    clip: u32,
+    path: &[String],
+    kind: FileKind,
+) -> Result<Arc<Offer>, FileError> {
     if !valid_path(path) {
         return Err(FileError::Invalid);
     }
@@ -150,7 +162,11 @@ fn find(inner: &Inner, clip: u32, path: &[String]) -> Result<Arc<Offer>, FileErr
         .iter()
         .find(|o| o.clip == clip)
         .ok_or(FileError::Expired)?;
-    if !offer.items.iter().any(|i| i.path.first() == path.first()) {
+    if !offer
+        .items
+        .iter()
+        .any(|i| matches_offered_root(i, path, kind))
+    {
         return Err(FileError::NotFound);
     }
     Ok(offer.clone())
@@ -164,7 +180,7 @@ pub(super) fn list(
     recursive: bool,
     cursor: u32,
 ) {
-    let offer = match find(inner, clip, &path) {
+    let offer = match find(inner, clip, &path, FileKind::Dir) {
         Ok(o) => o,
         Err(e) => return inner.send(listing_error(req, e)),
     };
@@ -176,6 +192,16 @@ pub(super) fn list(
                 .await
                 .unwrap_or(Err(FileError::Io))
         };
+        if !inner
+            .local
+            .lock()
+            .unwrap()
+            .offers
+            .iter()
+            .any(|o| o.clip == clip)
+        {
+            return;
+        }
         let msg = match tree {
             Ok(all) => page(req, &all, cursor as usize),
             Err(e) => listing_error(req, e),
@@ -318,7 +344,7 @@ pub(super) fn fetch(inner: &Arc<Inner>, req: Request) {
                 return Err(FileError::Busy);
             }
         }
-        let offer = find(inner, req.clip, &req.path)?;
+        let offer = find(inner, req.clip, &req.path, FileKind::File)?;
         if req.offset > req.size {
             return Err(FileError::Invalid);
         }
@@ -326,6 +352,9 @@ pub(super) fn fetch(inner: &Arc<Inner>, req: Request) {
         let (cancel, cancel_rx) = watch::channel(false);
         // 拿着锁开任务、登记：任务结束时才删得掉自己（很快就结束的任务不会留下一个删不掉的登记）
         let mut l = inner.local.lock().unwrap();
+        if !l.offers.iter().any(|o| o.clip == req.clip) {
+            return Err(FileError::Expired);
+        }
         let task = inner
             .rt
             .spawn(serve_one(inner.clone(), offer, req, credit_rx, cancel_rx));

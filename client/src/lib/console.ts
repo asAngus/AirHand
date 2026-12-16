@@ -38,7 +38,7 @@ import ViewWorker from "./view-worker?worker";
 /** 会话的画面在 Worker 里，它告诉主线程的 */
 export interface ViewOutput {
   /** 第 stream 路画面的大小（像素）变了 */
-  size(stream: number, w: number, h: number): void;
+  size(stream: number, w: number, h: number, firstSeq?: number): void;
   /** 光标包（见 media.ts） */
   cursor(pkt: Uint8Array): void;
   /** 本机实际解不了这种格式 */
@@ -63,7 +63,7 @@ export interface MediaView {
   /** 请被控端给每一路画面编一个关键帧（例如刚切回这个会话）。和解码出错时 Worker 自己要的一起限流 */
   requestKeyframe(): void;
   /** 第 stream 路画面（多屏）画在 canvas 上：要看这一路之前交过去（之后主线程不能再画它） */
-  addCanvas(stream: number, canvas: HTMLCanvasElement): void;
+  addCanvas(stream: number, canvas: HTMLCanvasElement, firstSeq?: number): void;
   /** 第 stream 路画面怎么显示：显示区域（设备像素；null = 1:1 显示）、画面增强的强度（见 enhance.ts） */
   setLayout(stream: number, area: Area | null, enhance: EnhanceLevel): void;
   /** 会话关掉了 */
@@ -114,6 +114,9 @@ const MAX_PENDING = 128;
 export class ConsoleLink {
   private readonly url: () => Promise<string>;
   private readonly worker: Worker;
+  private readonly pingTimer: ReturnType<typeof setInterval>;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private disposed = false;
   private connected = false;
   private retries = 0;
   private nextId = 1;
@@ -142,14 +145,28 @@ export class ConsoleLink {
     this.worker = new ConsoleWorker();
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => this.onWorker(e.data);
     void this.open();
-    setInterval(() => void this.ping(), PING_MS);
+    this.pingTimer = setInterval(() => void this.ping(), PING_MS);
+  }
+
+  /** 不再使用的附加服务器：停止重试，释放 Worker 和它的 WebSocket。 */
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    clearInterval(this.pingTimer);
+    clearTimeout(this.retryTimer);
+    this.statusListeners.clear();
+    this.serversListeners.clear();
+    this.onlineListeners.clear();
+    this.worker.terminate();
+    this.onClose();
   }
 
   // ───────────────────────── 连接 ─────────────────────────
 
   private async open() {
     try {
-      this.post({ t: "open", url: await this.url() });
+      const url = await this.url();
+      if (!this.disposed) this.post({ t: "open", url });
     } catch (e) {
       console.warn("can't get the console's address", e);
       this.reopen();
@@ -157,9 +174,10 @@ export class ConsoleLink {
   }
 
   private reopen() {
+    if (this.disposed) return;
     const delay = Math.min(500 * 2 ** this.retries, RECONNECT_MAX_MS);
     this.retries++;
-    setTimeout(() => void this.open(), delay);
+    this.retryTimer = setTimeout(() => void this.open(), delay);
   }
 
   private onClose() {
@@ -246,6 +264,7 @@ export class ConsoleLink {
   // ───────────────────────── 收到的 ─────────────────────────
 
   private onWorker(m: FromWorker) {
+    if (this.disposed) return;
     switch (m.t) {
       case "open": {
         this.connected = true;
@@ -265,7 +284,7 @@ export class ConsoleLink {
         this.views.get(m.id)?.cursor(m.pkt);
         return;
       case "size":
-        this.views.get(m.id)?.size(m.stream, m.w, m.h);
+        this.views.get(m.id)?.size(m.stream, m.w, m.h, m.firstSeq);
         return;
       case "undecodable":
         this.views.get(m.id)?.undecodable(m.codec);
@@ -434,9 +453,9 @@ export class ConsoleLink {
         audioClock: (hostUs, localMs, appliedMs) =>
           postView({ t: "clock", hostUs, at: performance.timeOrigin + localMs, appliedMs }),
         requestKeyframe: () => postView({ t: "keyframe" }),
-        addCanvas: (stream, c) => {
+        addCanvas: (stream, c, firstSeq) => {
           const off = c.transferControlToOffscreen();
-          postView({ t: "canvas", stream, canvas: off }, [off]);
+          postView({ t: "canvas", stream, canvas: off, firstSeq }, [off]);
         },
         setLayout: (stream, area, enhance) => postView({ t: "layout", stream, area, enhance }),
         dispose: () => {
@@ -458,9 +477,9 @@ export class ConsoleLink {
       audioClock: (hostUs, localMs, appliedMs) =>
         this.post({ t: "clock", id, hostUs, at: performance.timeOrigin + localMs, appliedMs }),
       requestKeyframe: () => this.post({ t: "keyframe", id }),
-      addCanvas: (stream, c) => {
-        const off = c.transferControlToOffscreen();
-        this.post({ t: "canvas", id, stream, canvas: off }, [off]);
+      addCanvas: (stream, canvas, firstSeq) => {
+        const offscreen = canvas.transferControlToOffscreen();
+        this.post({ t: "canvas", id, stream, canvas: offscreen, firstSeq }, [offscreen]);
       },
       setLayout: (stream, area, enhance) => this.post({ t: "layout", id, stream, area, enhance }),
       dispose: () => {

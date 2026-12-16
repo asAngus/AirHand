@@ -18,7 +18,7 @@ use airhand_proto::framing::{self, PREFIX};
 use airhand_proto::handshake::{
     self, Confirm, ControllerIntro, HandshakeError, HandshakeFinish, HandshakeInit, HandshakeReply,
     HostVerdict, MAX_MSG, NONCE_LEN, PAKE_CONTROLLER, PAKE_HOST, Pattern, PublicKey, Refusal,
-    SEAL_OVERHEAD,
+    SEAL_OVERHEAD, SessionMode,
 };
 use airhand_proto::minicbor::{self, Encode};
 use airhand_proto::session::{QualitySettings, StreamView};
@@ -703,8 +703,9 @@ impl Initiator {
                     .finish(t_pake)
                     .map_err(|_| anyhow!("bad temporary pairing message from the host"))?;
                 t_hs.set_psk(3, &t_psk)?;
-                t_hs.read_message(t_noise, &mut payload)
-                    .map_err(|_| anyhow!("the host's temporary handshake message failed authentication"))?;
+                t_hs.read_message(t_noise, &mut payload).map_err(|_| {
+                    anyhow!("the host's temporary handshake message failed authentication")
+                })?;
                 Some(t_hs)
             } else {
                 None
@@ -762,7 +763,13 @@ impl Initiator {
             match opener.open(&mut v1) {
                 Ok(()) => (v1, secured1, opener, sealer1),
                 Err(first_err) => {
-                    if let Some((secured2, LaneKeys { opener: mut op2, sealer: se2 })) = temp_keys
+                    if let Some((
+                        secured2,
+                        LaneKeys {
+                            opener: mut op2,
+                            sealer: se2,
+                        },
+                    )) = temp_keys
                     {
                         op2.open(&mut verdict)?;
                         (verdict, secured2, op2, se2)
@@ -786,6 +793,10 @@ impl Initiator {
             Some(Refusal::TerminalUnavailable) => {
                 return Err(Problem::TerminalUnavailable.into());
             }
+            Some(Refusal::ApplicationUnavailable) => {
+                return Err(Problem::ApplicationUnavailable.into());
+            }
+            Some(Refusal::ExtensionUnavailable) => return Err(Problem::ExtensionUnavailable.into()),
             Some(r) => bail!("the host refused the connection ({r:?})"),
         }
         // 确认（见 airhand_proto::handshake 的"确认"）：被控端解开它才算本机进来了，重放的握手消息走不到这一步
@@ -844,9 +855,21 @@ pub trait Gate: Send + Sync + 'static {
     }
     /// 这个控制端配对过
     fn is_known(&self, key: &PublicKey) -> bool;
+    /// 本机只允许观看。普通桌面按观看权限接入，其他能操作本机的会话不能接入。
+    fn view_only(&self) -> tokio::sync::watch::Receiver<bool> {
+        tokio::sync::watch::channel(false).1
+    }
     /// 本机提供远程终端（平台支持、本机用户允许）：不提供时拒绝终端会话（见 `airhand_proto::terminal`）。
     /// 默认不提供
     fn terminal(&self) -> bool {
+        false
+    }
+    /// 必须有独立窗口采集路径，不能退回显示器采集。
+    fn application(&self) -> bool {
+        false
+    }
+    /// 只能由能创建独立虚拟显示器的被控端接受。
+    fn extension(&self) -> bool {
         false
     }
 }
@@ -986,27 +1009,26 @@ where
     msg.truncate(m);
     reply.noise = Some(msg);
 
-    let mut temp_hs = if let (Some(t_psk), Some(t_init_noise)) =
-        (&temp_psk, init.temp_noise.as_deref())
-    {
-        let mut t_hs = snow::Builder::new(noise(pattern)?)
-            .local_private_key(me.private())?
-            .prologue(&prologue)?
-            .build_responder()?;
-        t_hs.set_psk(3, t_psk)?;
-        let mut t_payload = noise_buf();
-        if t_hs.read_message(t_init_noise, &mut t_payload).is_err() {
-            fail(send, HandshakeError::Malformed).await;
-            bail!("the controller's temporary handshake message failed authentication");
-        }
-        let mut t_msg = noise_buf();
-        let tm = t_hs.write_message(&[], &mut t_msg)?;
-        t_msg.truncate(tm);
-        reply.temp_noise = Some(t_msg);
-        Some(t_hs)
-    } else {
-        None
-    };
+    let mut temp_hs =
+        if let (Some(t_psk), Some(t_init_noise)) = (&temp_psk, init.temp_noise.as_deref()) {
+            let mut t_hs = snow::Builder::new(noise(pattern)?)
+                .local_private_key(me.private())?
+                .prologue(&prologue)?
+                .build_responder()?;
+            t_hs.set_psk(3, t_psk)?;
+            let mut t_payload = noise_buf();
+            if t_hs.read_message(t_init_noise, &mut t_payload).is_err() {
+                fail(send, HandshakeError::Malformed).await;
+                bail!("the controller's temporary handshake message failed authentication");
+            }
+            let mut t_msg = noise_buf();
+            let tm = t_hs.write_message(&[], &mut t_msg)?;
+            t_msg.truncate(tm);
+            reply.temp_noise = Some(t_msg);
+            Some(t_hs)
+        } else {
+            None
+        };
 
     let (n, stream) = if pattern == Pattern::Known {
         (n, None)
@@ -1036,7 +1058,7 @@ where
         }
     };
     anyhow::ensure!(hs.is_handshake_finished(), "the handshake didn't finish");
-    let intro: ControllerIntro = match framing::decode_known(&payload[..n]) {
+    let mut intro: ControllerIntro = match framing::decode_known(&payload[..n]) {
         Ok(i) => i,
         Err(e) => {
             fail(send, HandshakeError::Malformed).await;
@@ -1058,7 +1080,10 @@ where
     };
     let refused = if !compatible {
         Some(Refusal::Incompatible)
-    } else if admission.is_none() {
+    } else if admission.is_none()
+        || (matches!(intro.mode, SessionMode::DeviceAction(_)) && pattern != Pattern::Known)
+    {
+        // 设备操作要求双方都已经记住对方，不能顺带配对或重新信任另一台设备。
         Some(Refusal::PairingRequired)
     } else {
         None
@@ -1080,8 +1105,20 @@ where
         );
     }
     // 终端会话：本机不提供就不让进来。配对照样记下了（配对码是对的），连桌面不用再输一次
-    let refused =
-        refused.or((intro.terminal && !p.gate.terminal()).then_some(Refusal::TerminalUnavailable));
+    let locked = *p.gate.view_only().borrow();
+    if locked && intro.mode == SessionMode::Desktop {
+        intro.mode = SessionMode::ViewOnly;
+    }
+    let refused = refused.or_else(|| match intro.mode {
+        SessionMode::Terminal if locked || !p.gate.terminal() => Some(Refusal::TerminalUnavailable),
+        SessionMode::Application if locked || !p.gate.application() => {
+            Some(Refusal::ApplicationUnavailable)
+        }
+        SessionMode::Extension(size) if locked || !size.valid() || !p.gate.extension() => {
+            Some(Refusal::ExtensionUnavailable)
+        }
+        _ => None,
+    });
     let verdict = HostVerdict {
         version: SESSION_VERSION,
         refused,
@@ -1132,7 +1169,8 @@ pub fn controller_intro(
         audio,
         view,
         privacy,
-        terminal: false,
+        mode: SessionMode::Desktop,
+        route: None,
         ephemeral: false,
     }
 }
@@ -1151,6 +1189,8 @@ mod tests {
         failures: AtomicU32,
         known: Mutex<HashSet<PublicKey>>,
         terminal: std::sync::atomic::AtomicBool,
+        extension: std::sync::atomic::AtomicBool,
+        view_only: tokio::sync::watch::Sender<bool>,
     }
 
     impl TestGate {
@@ -1162,11 +1202,17 @@ mod tests {
                 failures: AtomicU32::new(0),
                 known: Mutex::default(),
                 terminal: Default::default(),
+                extension: Default::default(),
+                view_only: tokio::sync::watch::Sender::new(false),
             }
         }
     }
 
     impl Gate for TestGate {
+        fn view_only(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.view_only.subscribe()
+        }
+
         fn identity(&self) -> Identity {
             self.me.clone()
         }
@@ -1184,6 +1230,9 @@ mod tests {
         fn terminal(&self) -> bool {
             self.terminal.load(Ordering::Relaxed)
         }
+        fn extension(&self) -> bool {
+            self.extension.load(Ordering::Relaxed)
+        }
     }
 
     struct TestAttempt<'a> {
@@ -1199,7 +1248,13 @@ mod tests {
         fn temp_code(&self) -> Option<&str> {
             self.temp_code.as_deref()
         }
-        fn complete(mut self: Box<Self>, key: PublicKey, _: &str, used_temp: bool, remember: bool) -> bool {
+        fn complete(
+            mut self: Box<Self>,
+            key: PublicKey,
+            _: &str,
+            used_temp: bool,
+            remember: bool,
+        ) -> bool {
             if used_temp && self.gate.temp_code.lock().unwrap().take().is_none() {
                 return false;
             }
@@ -1310,7 +1365,7 @@ mod tests {
         let gate = TestGate::new(Some("123456"));
         let me = Identity::generate();
         let terminal = || ControllerIntro {
-            terminal: true,
+            mode: SessionMode::Terminal,
             ..test_intro()
         };
         let (c, h) = run_with(&gate, &me, None, Some("123456"), terminal()).await;
@@ -1320,11 +1375,125 @@ mod tests {
         assert_eq!(gate.failures.load(Ordering::Relaxed), 0);
         // 桌面会话照常
         let (c, h) = run(&gate, &me, None, None).await;
-        assert!(c.is_ok() && !h.unwrap().intro.terminal);
+        assert!(c.is_ok() && h.unwrap().intro.mode == SessionMode::Desktop);
         gate.terminal.store(true, Ordering::Relaxed);
         let (c, h) = run_with(&gate, &me, None, None, terminal()).await;
         assert!(c.is_ok());
-        assert!(h.unwrap().intro.terminal);
+        assert_eq!(h.unwrap().intro.mode, SessionMode::Terminal);
+        let app = ControllerIntro {
+            mode: SessionMode::Application,
+            ..test_intro()
+        };
+        let (c, h) = run_with(&gate, &me, None, None, app).await;
+        assert!(h.is_err());
+        assert_eq!(problem(c), Problem::ApplicationUnavailable);
+    }
+
+    #[tokio::test]
+    async fn extension_requires_support_and_a_bounded_resolution() {
+        use airhand_proto::handshake::ExtensionResolution;
+        let gate = TestGate::new(Some("482913"));
+        let me = Identity::generate();
+        let extend = |width, height| ControllerIntro {
+            mode: SessionMode::Extension(ExtensionResolution { width, height }),
+            ..test_intro()
+        };
+        let intro = extend(1179, 2556);
+        let (c, h) = run_with(&gate, &me, None, Some("482913"), intro.clone()).await;
+        assert_eq!(problem(c), Problem::ExtensionUnavailable);
+        assert!(h.is_err());
+        gate.extension.store(true, Ordering::Relaxed);
+        for bad in [extend(0, 1080), extend(8192, 8192), extend(u32::MAX, 1080)] {
+            let (c, h) = run_with(&gate, &me, None, None, bad).await;
+            assert_eq!(problem(c), Problem::ExtensionUnavailable);
+            assert!(h.is_err());
+        }
+        let (c, h) = run_with(&gate, &me, None, None, intro.clone()).await;
+        assert!(c.is_ok());
+        assert_eq!(h.unwrap().intro, intro);
+    }
+
+    #[tokio::test]
+    async fn device_actions_require_mutual_prior_pairing() {
+        let gate = TestGate::new(Some("123456"));
+        let me = Identity::generate();
+        let key = Some(*gate.me.public());
+        let intro = || ControllerIntro {
+            mode: SessionMode::DeviceAction(handshake::DeviceAction::Restart),
+            ..test_intro()
+        };
+        for (host, pairing) in [(key, None), (None, Some("123456"))] {
+            let (c, h) = run_with(&gate, &me, host, pairing, intro()).await;
+            assert_eq!(problem(c), Problem::PairingRequired);
+            assert!(h.is_err() && !gate.is_known(me.public()));
+        }
+        gate.known.lock().unwrap().insert(*me.public());
+        let (c, _) = run_with(&gate, &me, None, None, intro()).await;
+        assert_eq!(problem(c), Problem::PairingRequired);
+        let (c, h) = run_with(&gate, &me, key, None, intro()).await;
+        assert!(c.is_ok());
+        assert_eq!(h.unwrap().intro.mode, intro().mode);
+    }
+
+    #[tokio::test]
+    async fn host_view_only_downgrades_desktop_and_overrides_other_permissions() {
+        let gate = TestGate::new(Some("123456"));
+        let me = Identity::generate();
+        gate.view_only.send_replace(true);
+        gate.terminal.store(true, Ordering::Relaxed);
+        gate.extension.store(true, Ordering::Relaxed);
+        let (c, h) = run(&gate, &me, None, Some("123456")).await;
+        assert!(c.is_ok());
+        assert_eq!(h.unwrap().intro.mode, SessionMode::ViewOnly);
+        let key = Some(*gate.me.public());
+        for (mode, expected) in [
+            (SessionMode::Terminal, Problem::TerminalUnavailable),
+            (SessionMode::Application, Problem::ApplicationUnavailable),
+            (
+                SessionMode::Extension(handshake::ExtensionResolution {
+                    width: 1920,
+                    height: 1080,
+                }),
+                Problem::ExtensionUnavailable,
+            ),
+        ] {
+            let (c, h) = run_with(
+                &gate,
+                &me,
+                key,
+                None,
+                ControllerIntro {
+                    mode,
+                    ..test_intro()
+                },
+            )
+            .await;
+            assert_eq!(problem(c), expected);
+            assert!(h.is_err());
+        }
+        let (_, h) = run(&gate, &me, key, None).await;
+        assert_eq!(h.unwrap().intro.mode, SessionMode::ViewOnly);
+        gate.view_only.send_replace(false);
+        let (_, h) = run(&gate, &me, key, None).await;
+        assert_eq!(h.unwrap().intro.mode, SessionMode::Desktop);
+    }
+
+    #[tokio::test]
+    async fn view_only_requires_pairing_and_survives_reconnect() {
+        let gate = TestGate::new(Some("482913"));
+        let me = Identity::generate();
+        let viewer = || ControllerIntro {
+            mode: SessionMode::ViewOnly,
+            ..test_intro()
+        };
+        let (c, h) = run_with(&gate, &me, None, None, viewer()).await;
+        assert_eq!(problem(c), Problem::PairingRequired);
+        assert!(h.is_err());
+        let (c, h) = run_with(&gate, &me, None, Some("482913"), viewer()).await;
+        assert_eq!(h.unwrap().intro.mode, SessionMode::ViewOnly);
+        let (c, h) = run_with(&gate, &me, Some(c.unwrap().secured.peer), None, viewer()).await;
+        assert!(c.is_ok());
+        assert_eq!(h.unwrap().intro.mode, SessionMode::ViewOnly);
     }
 
     #[tokio::test]

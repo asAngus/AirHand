@@ -151,7 +151,13 @@ pub fn load() -> Vec<Device> {
         warn!("config.toml isn't valid TOML, can't read the saved devices");
         return Vec::new();
     };
-    let list = entries(&doc).into_iter().filter_map(open).collect();
+    let mut list: Vec<_> = entries(&doc).into_iter().filter_map(open).collect();
+    let primary = crate::config::configured_server(&doc);
+    for d in &mut list {
+        if d.server.as_deref().is_none_or(str::is_empty) && !primary.is_empty() {
+            d.server = Some(primary.to_owned());
+        }
+    }
     normalize(list)
 }
 
@@ -178,38 +184,38 @@ fn from_table(t: &Table) -> Option<Device> {
         return None;
     }
     let alias = str_of("alias");
-        let server = str_of("server");
-        Some(Device {
-            code,
-            alias: (!alias.is_empty()).then_some(alias),
-            name: str_of("name"),
-            os: str_of("os"),
-            resume: t
-                .get("resume")
-                .and_then(Item::as_str)
-                .and_then(|s| STANDARD.decode(s.trim()).ok())
-                .and_then(|b| ResumeToken::try_from(b.as_slice()).ok()),
-            last_used: match t.get("last_used") {
-                Some(Item::Value(Value::Datetime(d))) => to_millis(d.value()).unwrap_or(0),
-                Some(Item::Value(Value::Integer(i))) => *i.value(),
-                _ => 0,
-            },
-            quality: t.get("quality").and_then(quality_from),
-            mouse: t
-                .get("mouse")
-                .and_then(Item::as_str)
-                .and_then(mouse_mode)
-                .map(Into::into),
-            system_keys: t
-                .get("system_keys")
-                .and_then(Item::as_str)
-                .and_then(system_keys_mode)
-                .map(Into::into),
-            server: (!server.is_empty()).then_some(server),
-            privacy: t.get("privacy").and_then(Item::as_bool) == Some(true),
-            swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool),
-            host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
-        })
+    let server = str_of("server");
+    Some(Device {
+        code,
+        alias: (!alias.is_empty()).then_some(alias),
+        name: str_of("name"),
+        os: str_of("os"),
+        resume: t
+            .get("resume")
+            .and_then(Item::as_str)
+            .and_then(|s| STANDARD.decode(s.trim()).ok())
+            .and_then(|b| ResumeToken::try_from(b.as_slice()).ok()),
+        last_used: match t.get("last_used") {
+            Some(Item::Value(Value::Datetime(d))) => to_millis(d.value()).unwrap_or(0),
+            Some(Item::Value(Value::Integer(i))) => *i.value(),
+            _ => 0,
+        },
+        quality: t.get("quality").and_then(quality_from),
+        mouse: t
+            .get("mouse")
+            .and_then(Item::as_str)
+            .and_then(mouse_mode)
+            .map(Into::into),
+        system_keys: t
+            .get("system_keys")
+            .and_then(Item::as_str)
+            .and_then(system_keys_mode)
+            .map(Into::into),
+        server: (!server.is_empty()).then_some(server),
+        privacy: t.get("privacy").and_then(Item::as_bool) == Some(true),
+        swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool),
+        host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
+    })
 }
 
 fn quality_from(item: &Item) -> Option<QualitySettings> {
@@ -227,6 +233,7 @@ fn quality_from(item: &Item) -> Option<QualitySettings> {
         codec,
         // 画不画光标跟着鼠标模式走（上面的 `mouse`），不算画质
         draw_cursor: false,
+        video_paused: false,
     })
 }
 
@@ -311,6 +318,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
         t["privacy"] = toml_edit::value(true);
     }
     if let Some(s) = d.server.as_deref().map(clip).filter(|s| !s.is_empty()) {
+        if s.len() > 512 || s.chars().any(char::is_control) {
+            return None;
+        }
         t["server"] = toml_edit::value(s);
     }
     if let Some(r) = &d.resume {
@@ -405,14 +415,26 @@ mod tests {
                 adaptive: true,
                 codec: Codec::H265,
                 draw_cursor: false,
+                video_paused: false,
             }),
             mouse: Some("game".into()),
             system_keys: None,
-            server: None,
+            server: Some("a:4433".into()),
             privacy: false,
             swap_ctrl_command: Some(true),
             host_key: Some("ab".repeat(32)),
         }
+    }
+
+    #[test]
+    fn same_code_on_two_servers_keeps_both_devices() {
+        let a = device("123456", 1);
+        let b = Device {
+            server: Some("b:4433".into()),
+            last_used: 2,
+            ..a.clone()
+        };
+        assert_eq!(normalize(vec![a.clone(), b.clone(), a.clone()]), vec![b, a]);
     }
 
     #[test]

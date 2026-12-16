@@ -72,8 +72,8 @@ use objc2_core_graphics::{
 };
 use tracing::{info, warn};
 
-use super::HUB;
 use super::curtain::{self, Curtain};
+use super::{HUB, displays_changed as bump};
 use crate::host::{macos, power};
 
 /// 有会话的时候多久看一次盖子、显示器、电源
@@ -234,6 +234,17 @@ impl Default for Shape {
 }
 
 impl Shape {
+    /// 扩展屏传来的是像素而不是 Retina 点数，竖屏和奇数尺寸也不取整。
+    fn extension(size: airhand_proto::handshake::ExtensionResolution) -> Self {
+        let per_mm = 110.0 / 25.4;
+        Self {
+            width: size.width,
+            height: size.height,
+            hidpi: false,
+            mm: (size.width as f64 / per_mm, size.height as f64 / per_mm),
+        }
+    }
+
     /// 和一块显示器一样：`points` 是它的大小（点），`pixels` 是像素，`mm` 是物理尺寸
     fn of(points: (f64, f64), pixels: (u32, u32), mm: (f64, f64)) -> Self {
         let even = |v: f64| ((v.round() as u32) & !1).max(2);
@@ -595,6 +606,7 @@ fn follow_mode(vd: &VirtualDisplay, watch: &mut ModeWatch) {
 /// 虚拟显示器（预备着，或者补着屏）
 struct Filling {
     display: VirtualDisplay,
+    custom: bool,
     _running: power::Running,
 }
 
@@ -606,10 +618,6 @@ pub(super) fn spawn() {
         warn!("can't start the virtual display manager: {e}");
         HUB.wants.lock().unwrap().running = false;
     }
-}
-
-fn bump() {
-    HUB.displays.send_modify(|g| *g = g.wrapping_add(1));
 }
 
 /// 接着的显示器里能用的（不算虚拟显示器 `ours`；合着盖子时不算内建的）
@@ -671,7 +679,7 @@ fn run() {
     let mut mode_watch: Option<ModeWatch> = None;
     loop {
         let now = Instant::now();
-        let (sessions, ready, stopping, privacy) = {
+        let (sessions, ready, stopping, privacy, extend, size) = {
             let mut w = HUB.wants.lock().unwrap();
             // "辅助功能"权限可能在会话中途给了、收回了
             let can = curtain::usable();
@@ -680,7 +688,14 @@ fn run() {
                 super::publish(&w);
             }
             let privacy = w.privacy(now) && !w.stopping;
-            (w.sessions(now), w.ready, w.stopping, privacy)
+            (
+                w.sessions(now),
+                w.ready,
+                w.stopping,
+                privacy,
+                w.extending() && !w.stopping && !privacy,
+                w.extension_size,
+            )
         };
         follow_privacy(&mut curtain, privacy, now);
         let ours = filling.as_ref().map(|f| f.display.id);
@@ -715,7 +730,7 @@ fn run() {
             .any(|&id| Some(id) != ours && !CGDisplayIsBuiltin(id));
         // 预备（见模块说明）：开着盖子的笔记本、接着电源、没接别的显示器
         let standby = match builtin {
-            Some(b) if lid_state == Some(false) && ac.0 && !external => Some(b),
+            Some(b) if !extend && lid_state == Some(false) && ac.0 && !external => Some(b),
             _ => None,
         };
         let fill = usable.is_empty();
@@ -746,8 +761,30 @@ fn run() {
         // 不建）
         let wanted = can_create
             && !stopping
-            && ((sessions && (fill || standby.is_some()))
+            && (extend
+                || (sessions && (fill || standby.is_some()))
                 || (ready && (standby.is_some() || (fill && filling.is_some()))));
+        // 预备屏可能已镜像着内建屏。不能在镜像组里原地改模式；有本机屏时才可撤掉重建。
+        let custom = size.filter(|_| extend && !fill);
+        let shape = custom.map_or(shape, Shape::extension);
+        if wanted
+            && !fill
+            && filling.as_ref().is_some_and(|f| {
+                (custom.is_some() || f.custom) && f.display.shape.mode() != shape.mode()
+            })
+        {
+            filling = None;
+            mode_watch = None;
+            // 旧屏和新屏使用同一个身份，等 WindowServer 处理完撤屏再建。
+            retry_at = Some(now + WATCH);
+            bump();
+        } else if wanted
+            && !fill
+            && let Some(f) = &mut filling
+        {
+            // 尺寸恰好相同，直接复用。交回预备策略后不要再跟着本机分辨率重建镜像。
+            f.custom = custom.is_some();
+        }
         match (&filling, wanted) {
             // 照着现在看到的本机显示器建；读不到的话（没见过这样的，兜底）照着最近看到的，什么都没见过才是 1080p：
             // 有画面总比合上盖子之后黑屏强（见模块说明）
@@ -773,6 +810,7 @@ fn run() {
                         }
                         filling = Some(Filling {
                             display: vd,
+                            custom: custom.is_some(),
                             _running: power::keep_running(),
                         });
                         retry_at = None;
@@ -780,6 +818,9 @@ fn run() {
                     }
                     Err(e) => {
                         warn!("{e:#}");
+                        if extend {
+                            super::fail_extension();
+                        }
                         retry_at = Some(now + RETRY);
                     }
                 }
@@ -793,6 +834,11 @@ fn run() {
                     filling = None;
                     bump();
                 }
+            }
+            // 扩展屏复用预备好的虚拟显示器，拿出镜像才是独立桌面；关闭后恢复下面的预备策略
+            (Some(f), true) if extend && CGDisplayMirrorsDisplay(f.display.id) != 0 => {
+                mirror(f.display.id, 0);
+                bump();
             }
             // 开着盖子预备着，它却没在镜像（打开盖子时系统一般自己放回去；合着盖子时才建的就没有）：过一会儿放回去
             (Some(f), true) => match standby {
@@ -993,6 +1039,16 @@ mod tests {
             assert_eq!(w.next.is_some(), i < MODE_CHECKS, "第 {i} 次");
             at += SETTLE;
         }
+    }
+
+    #[test]
+    fn extension_uses_the_controllers_pixels_not_retina_points() {
+        let shape = Shape::extension(airhand_proto::handshake::ExtensionResolution {
+            width: 1179,
+            height: 2556,
+        });
+        assert_eq!(shape.pixels(), (1179, 2556));
+        assert_eq!(shape.mode().points, shape.pixels());
     }
 
     /// 照着本机的显示器：Retina 屏用 HiDPI（点），普通屏用像素；读不出物理尺寸时按 110 PPI 估

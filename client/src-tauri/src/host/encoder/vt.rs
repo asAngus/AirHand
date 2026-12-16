@@ -3,13 +3,13 @@
 //! * 实时模式、低延迟码率控制（H.264）、无 B 帧、超长 GOP（只在需要时插入关键帧）；
 //! * 画面的两种来路：ScreenCaptureKit 已经缩放好的 NV12（GPU 零拷贝，`CVPixelBuffer` 原样交给编码器，见
 //!   `capture/sck.rs`）；内存里的 BGRA 直接转换进编码器自己缓冲池里的 NV12 缓冲（IOSurface），没有多余拷贝；
-//! * 编码器是异步的：提交一帧后等它完成（`CompleteFrames`），变成"一进一出"的同步调用；
+//! * 编码器是异步的：提交一帧后等它完成，变成"一进一出"的同步调用；
 //! * 输出是 AVCC / HVCC（长度前缀），转换成控制端使用的 Annex-B，关键帧前面带上参数集。
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use airhand_proto::session::{Codec, EncoderInfo};
 use anyhow::{Result, anyhow, bail};
@@ -105,7 +105,13 @@ pub fn has_hardware(codec: Codec) -> bool {
 
 type Output = Option<Result<Option<EncodedFrame>, String>>;
 
-/// 编码完成的回调（在 VideoToolbox 的线程上调用）。`refcon` 指向编码器里的 `Mutex<Output>`。
+struct OutputSlot {
+    codec: Codec,
+    result: Mutex<Output>,
+    ready: Condvar,
+}
+
+/// 编码完成的回调（在 VideoToolbox 的线程上调用）。`refcon` 指向编码器里的 `OutputSlot`。
 unsafe extern "C-unwind" fn on_output(
     refcon: *mut c_void,
     _frame: *mut c_void,
@@ -113,23 +119,24 @@ unsafe extern "C-unwind" fn on_output(
     _flags: VTEncodeInfoFlags,
     sample: *mut CMSampleBuffer,
 ) {
-    let slot = unsafe { &*(refcon as *const (Mutex<Output>, Codec)) };
+    let slot = unsafe { &*(refcon as *const OutputSlot) };
     let r = if status != 0 {
         Err(format!("encoding failed: OSStatus {status}"))
     } else {
         match unsafe { sample.as_ref() } {
             // 编码器丢弃了这一帧
             None => Ok(None),
-            Some(sb) => to_annexb(sb, slot.1).map(Some),
+            Some(sb) => to_annexb(sb, slot.codec).map(Some),
         }
     };
-    *slot.0.lock().unwrap() = Some(r);
+    *slot.result.lock().unwrap() = Some(r);
+    slot.ready.notify_one();
 }
 
 pub struct VtEncoder {
     session: CFRetained<VTCompressionSession>,
     /// 回调写入结果的地方（地址必须固定：交给了 VideoToolbox）
-    out: Box<(Mutex<Output>, Codec)>,
+    out: Box<OutputSlot>,
     info: EncoderInfo,
     kbps: u32,
     epoch: Instant,
@@ -153,7 +160,11 @@ impl VtEncoder {
         if codec == Codec::AV1 {
             bail!("VideoToolbox can't encode AV1");
         }
-        let out = Box::new((Mutex::new(None), codec));
+        let out = Box::new(OutputSlot {
+            codec,
+            result: Mutex::new(None),
+            ready: Condvar::new(),
+        });
         let source = {
             let nv12 = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
             let (width, height) = (CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32));
@@ -424,7 +435,7 @@ impl VtEncoder {
                 &[yes],
             ))
         });
-        *self.out.0.lock().unwrap() = None;
+        *self.out.result.lock().unwrap() = None;
         let status = unsafe {
             self.session.encode_frame(
                 pb,
@@ -438,12 +449,25 @@ impl VtEncoder {
         if status != 0 {
             bail!("VTCompressionSessionEncodeFrame: OSStatus {status}");
         }
-        // 等这一帧编码完（回调在返回之前一定会被调用）
-        let status = unsafe { self.session.complete_frames(kCMTimeInvalid) };
-        if status != 0 {
-            bail!("VTCompressionSessionCompleteFrames: OSStatus {status}");
+        // Intel Mac 的 H.264 编码器在逐帧 CompleteFrames 时会连续输出 IDR。
+        // 先等正常回调，超时再强制输出。强制输出时须释放锁，让回调能写入结果。
+        let mut result = self.out.result.lock().unwrap();
+        if cfg!(target_arch = "x86_64") && self.info.codec == Codec::H264 {
+            (result, _) = self
+                .out
+                .ready
+                .wait_timeout_while(result, Duration::from_millis(30), |r| r.is_none())
+                .unwrap();
         }
-        match self.out.0.lock().unwrap().take() {
+        if result.is_none() {
+            drop(result);
+            let status = unsafe { self.session.complete_frames(kCMTimeInvalid) };
+            if status != 0 {
+                bail!("VTCompressionSessionCompleteFrames: OSStatus {status}");
+            }
+            result = self.out.result.lock().unwrap();
+        }
+        match result.take() {
             Some(Ok(f)) => Ok(f),
             Some(Err(e)) => Err(anyhow!(e)),
             None => Ok(None),

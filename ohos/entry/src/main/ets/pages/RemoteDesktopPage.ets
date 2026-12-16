@@ -13,6 +13,7 @@ import {
   QUALITY_PRESETS,
 } from '../model/Types';
 import { InputBuilder, mapOhosKeyCodeToW3c, RemoteInputEvent } from '../utils/InputProtocol';
+import { PinyinCandidate, PinyinComposition } from '../utils/Pinyin';
 
 interface VideoFrameRect {
   left: number;
@@ -26,7 +27,7 @@ interface NormalizedPoint {
   y: number;
 }
 
-type PadInputMode = 'abc' | 'ABC' | '123';
+type PadInputMode = 'abc' | 'ABC' | '123' | '拼音';
 type PadLayout = 't9' | 'qwerty';
 type VideoScaleMode = 'fill' | 'fit' | 'cover';
 
@@ -121,6 +122,9 @@ struct RemoteDesktopPage {
   @State padOpen: boolean = false;
   @State padLayout: PadLayout = 't9';
   @State padMode: PadInputMode = 'abc';
+  @State pinyin: PinyinComposition = new PinyinComposition();
+  @State candidatePage: number = 0;
+  private returnToChinese: boolean = false;
   @State padX: number = -1;
   @State padY: number = -1;
   private padDragStartX: number = 0;
@@ -173,7 +177,11 @@ struct RemoteDesktopPage {
   aboutToAppear(): void {
     this.session = this.ctl.getSession();
     this.unsub = this.ctl.subscribe(() => {
-      this.session = this.ctl.getSession();
+      const next = this.ctl.getSession();
+      if (next?.phase !== 'live' || next.sid !== this.session?.sid || next.handle !== this.session?.handle) {
+        this.cancelPadInput();
+      }
+      this.session = next;
       this.syncSurfaceRect();
     });
     try {
@@ -187,8 +195,12 @@ struct RemoteDesktopPage {
     this.applyLandscapeOrientation();
   }
 
+  onPageHide(): void {
+    this.cancelPadInput();
+  }
+
   aboutToDisappear(): void {
-    this.clearPendingKey(false);
+    this.cancelPadInput();
     this.cancelLongTimer();
     if (this.gDragging) {
       this.gDragging = false;
@@ -389,15 +401,16 @@ struct RemoteDesktopPage {
     if (this.padLayout === 'qwerty') {
       return Math.min(430, Math.max(336, this.getFullViewWidth() - 24));
     }
-    return 240;
+    return 242;
   }
 
   private getPadHeight(): number {
-    return this.padLayout === 'qwerty' ? 218 : 240;
+    if (this.padLayout === 'qwerty') return this.padMode === '拼音' ? 258 : 222;
+    return this.padMode === '拼音' ? 274 : 242;
   }
 
   private openFloatingPad(): void {
-    if (this.imeActive) {
+    if (this.imeActive || this.imeAttached) {
       this.closeIme();
     }
     this.toolbarOpen = false;
@@ -413,11 +426,13 @@ struct RemoteDesktopPage {
 
   private closeFloatingPad(): void {
     this.commitPendingChar();
+    this.clearPinyin();
     this.padOpen = false;
   }
 
   private togglePadLayout(): void {
     this.commitPendingChar();
+    this.clearPinyin();
     const oldW = this.getPadWidth();
     this.padLayout = this.padLayout === 't9' ? 'qwerty' : 't9';
     const newW = this.getPadWidth();
@@ -437,17 +452,83 @@ struct RemoteDesktopPage {
     this.padY = Math.max(24, Math.min(maxY, y));
   }
 
+  private cancelPadInput(): void {
+    if (this.pendingKeyId) this.clearPendingKey(false);
+    this.clearPinyin();
+  }
+
+  private clearPinyin(): void {
+    if (this.pinyin.keys) this.updatePinyin('');
+  }
+
+  private updatePinyin(keys: string): void {
+    this.candidatePage = 0;
+    this.pinyin = new PinyinComposition(keys);
+  }
+
+  private pickPinyin(candidate: PinyinCandidate): void {
+    // 异步断线或换页时，旧候选的点击事件可能在清空之后才到。
+    if (!this.pinyin.pages[this.candidatePage]?.includes(candidate)) return;
+    // 每个字母对应九宫格的一次按键。选了前半段时，剩余拼音仍留在本机。
+    this.updatePinyin(this.pinyin.keys.slice(candidate.spelling.length));
+    this.ctl.sendInput([InputBuilder.text(candidate.text)]);
+  }
+
+  private confirmPinyin(): boolean {
+    if (!this.pinyin.keys) return false;
+    const page = this.pinyin.pages[this.candidatePage];
+    if (page && page.length > 0) this.pickPinyin(page[0]);
+    // 不完整的拼音也要拦住空格和回车，不能在远端误执行命令。
+    return true;
+  }
+
+  private setPadMode(mode: PadInputMode): void {
+    this.commitPendingChar();
+    this.clearPinyin();
+    this.padMode = mode;
+    if (this.padOpen) this.clampPadPos(this.padX, this.padY);
+  }
+
+  private toggleChinese(): void {
+    this.setPadMode(this.padMode === '拼音' ? 'abc' : '拼音');
+  }
+
+  private toggleNumbers(): void {
+    if (this.padMode === '123') {
+      this.setPadMode(this.returnToChinese ? '拼音' : 'abc');
+    } else {
+      this.returnToChinese = this.padMode === '拼音';
+      this.setPadMode('123');
+    }
+  }
+
   private sendPadDirectChar(ch: string): void {
     if (!ch || ch.length === 0) return;
+    if (this.padMode === '拼音') {
+      if ((ch >= 'a' && ch <= 'z') || (ch >= '2' && ch <= '9')) {
+        if (this.pinyin.keys.length < 32) this.updatePinyin(this.pinyin.keys + ch);
+        return;
+      }
+      // 标点可以连同完整首选词一起提交，未拼完时不丢字、不提前发送。
+      if (this.pinyin.keys) {
+        const first = this.pinyin.pages[this.candidatePage]?.[0];
+        if (!first || first.spelling.length !== this.pinyin.keys.length) return;
+        this.clearPinyin();
+        this.ctl.sendInput([InputBuilder.text(first.text + ch)]);
+        return;
+      }
+    }
     this.commitPendingChar();
     this.ctl.sendInput([InputBuilder.text(ch)]);
   }
 
   private toggleQwertyShiftOrMode(): void {
-    if (this.padMode === 'abc') {
+    if (this.padMode === '拼音') {
+      this.sendPadDirectChar('？');
+    } else if (this.padMode === '123') {
+      this.toggleNumbers();
+    } else if (this.padMode === 'abc') {
       this.padMode = 'ABC';
-    } else if (this.padMode === 'ABC') {
-      this.padMode = 'abc';
     } else {
       this.padMode = 'abc';
     }
@@ -486,6 +567,14 @@ struct RemoteDesktopPage {
   }
 
   private onT9KeyPress(spec: T9KeySpec): void {
+    if (this.padMode === '拼音') {
+      if (spec.id === '0') {
+        this.handlePadSpace();
+      } else {
+        this.sendPadDirectChar(this.chineseT9Key(spec.id));
+      }
+      return;
+    }
     if (this.padMode === '123') {
       this.commitPendingChar();
       this.ctl.sendInput([InputBuilder.text(spec.digit)]);
@@ -504,6 +593,14 @@ struct RemoteDesktopPage {
     this.schedulePendingCommit();
   }
 
+  private chineseT9Key(key: string): string {
+    if (key === '1') return '，';
+    if (key === '*') return '。';
+    if (key === '#') return '？';
+    if (key === '0') return '空格';
+    return key;
+  }
+
   private pickPendingChoice(idx: number): void {
     this.clearPendingTimer();
     const ch = this.pendingChoices[idx] ?? '';
@@ -516,6 +613,10 @@ struct RemoteDesktopPage {
   }
 
   private handlePadBackspace(): void {
+    if (this.pinyin.keys) {
+      this.updatePinyin(this.pinyin.keys.slice(0, -1));
+      return;
+    }
     if (this.pendingKeyId !== '') {
       this.clearPendingKey(false);
       return;
@@ -524,29 +625,27 @@ struct RemoteDesktopPage {
   }
 
   private handlePadSpace(): void {
+    if (this.confirmPinyin()) return;
     this.commitPendingChar();
     this.ctl.sendInput([InputBuilder.text(' ')]);
   }
 
   private handlePadEnter(): void {
+    if (this.confirmPinyin()) return;
     this.commitPendingChar();
     this.ctl.sendInput(InputBuilder.chord(['Enter']));
   }
 
   private cyclePadMode(): void {
-    this.commitPendingChar();
     if (this.padMode === 'abc') {
-      this.padMode = 'ABC';
-    } else if (this.padMode === 'ABC') {
-      this.padMode = '123';
+      this.setPadMode('ABC');
     } else {
-      this.padMode = 'abc';
+      this.toggleNumbers();
     }
   }
 
   private switchToSystemIme(): void {
-    this.commitPendingChar();
-    this.padOpen = false;
+    this.closeFloatingPad();
     this.openIme();
   }
 
@@ -1112,6 +1211,94 @@ struct RemoteDesktopPage {
     });
   }
 
+  private pinyinLabel(): string {
+    if (!this.pinyin.keys) return this.padLayout === 't9' ? '拼音 · 例如 64426 你好' : '输入拼音，ü 用 v';
+    if (this.padLayout === 'qwerty') return this.pinyin.keys;
+    const first = this.pinyin.pages[this.candidatePage]?.[0];
+    const digits = this.pinyin.keys.length > 9 ? '…' + this.pinyin.keys.slice(-8) : this.pinyin.keys;
+    return first ? digits + '  ' + first.spelling : digits;
+  }
+
+  @Builder
+  QwertyShortcuts() {
+    Row({ space: 4 }) {
+      Text('Esc').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+        .backgroundColor('#1E2535').borderRadius(5)
+        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Escape'])))
+      Text('Tab').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+        .backgroundColor('#1E2535').borderRadius(5)
+        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Tab'])))
+      Text('←').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+        .backgroundColor('#1E2535').borderRadius(5)
+        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ArrowLeft'])))
+      Text('→').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+        .backgroundColor('#1E2535').borderRadius(5)
+        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ArrowRight'])))
+      Text('Ctrl+C').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+        .backgroundColor('#1E2535').borderRadius(5)
+        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyC'])))
+      Text('Ctrl+V').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+        .backgroundColor('#1E2535').borderRadius(5)
+        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyV'])))
+      Text('粘贴').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+        .backgroundColor('#1E2535').borderRadius(5)
+        .onClick(() => this.pastePhoneClipboard())
+    }
+    .width('100%')
+    .height(this.padMode === '拼音' ? 28 : 22)
+  }
+
+  @Builder
+  PinyinBar() {
+    Row({ space: 4 }) {
+      Text(this.pinyinLabel())
+        .fontSize(12)
+        .fontColor(this.pinyin.keys ? '#D5E2FF' : '#AAB8D5')
+        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (this.pinyin.keys) {
+        Text('清空').fontSize(11).fontColor('#AFCAFF').height(25)
+          .padding({ left: 4, right: 4 })
+          .onClick(() => this.clearPinyin())
+      }
+      if (this.pinyin.pages.length > 1) {
+        Text('‹').fontSize(18).fontColor(this.candidatePage > 0 ? '#FFFFFF' : '#69748A')
+          .textAlign(TextAlign.Center).width(28).height(25).backgroundColor('#293652').borderRadius(5)
+          .onClick(() => { if (this.candidatePage > 0) this.candidatePage--; })
+        Text('›').fontSize(18).fontColor(this.candidatePage + 1 < this.pinyin.pages.length ? '#FFFFFF' : '#69748A')
+          .textAlign(TextAlign.Center).width(28).height(25).backgroundColor('#293652').borderRadius(5)
+          .onClick(() => { if (this.candidatePage + 1 < this.pinyin.pages.length) this.candidatePage++; })
+      }
+    }
+    .width('100%')
+    .height(25)
+  }
+
+  @Builder
+  PinyinCandidates() {
+    Row({ space: 3 }) {
+      if (this.pinyin.pages.length === 0) {
+        Text('请继续输入拼音').fontSize(11).fontColor('#AAB8D5')
+      } else {
+        ForEach(this.pinyin.pages[this.candidatePage], (item: PinyinCandidate, idx: number) => {
+          Text(item.text)
+            .fontSize(15)
+            .maxLines(1)
+            .fontColor('#FFFFFF')
+            .textAlign(TextAlign.Center)
+            .layoutWeight(item.text.length + 1)
+            .height(27)
+            .backgroundColor(idx === 0 ? '#416BCA' : '#293652')
+            .borderRadius(6)
+            .onClick(() => this.pickPinyin(item))
+        }, (item: PinyinCandidate, idx: number) => this.pinyin.keys + ':' + idx + ':' + item.text)
+      }
+    }
+    .width('100%')
+    .height(28)
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       // 视频表面容器
@@ -1456,13 +1643,13 @@ struct RemoteDesktopPage {
               .padding({ left: 7, right: 7, top: 3, bottom: 3 })
               .borderRadius(6)
               .onClick(() => this.togglePadLayout())
-            Text(this.padMode)
-              .fontSize(10)
+            Text(this.padMode === '拼音' ? '英文' : '中文')
+              .fontSize(11)
               .fontColor('#FFFFFF')
-              .backgroundColor('#314474')
+              .backgroundColor(this.padMode === '拼音' ? '#314474' : '#416BCA')
               .padding({ left: 7, right: 7, top: 3, bottom: 3 })
               .borderRadius(6)
-              .onClick(() => this.cyclePadMode())
+              .onClick(() => this.toggleChinese())
             Text('系统')
               .fontSize(10)
               .fontColor('#D5E2FF')
@@ -1483,7 +1670,13 @@ struct RemoteDesktopPage {
           .width('100%')
           .height(24)
 
-          if (this.padLayout === 't9') {
+          if (this.padMode === '拼音') {
+            this.PinyinBar()
+          }
+
+          if (this.pinyin.keys.length > 0) {
+            this.PinyinCandidates()
+          } else if (this.padLayout === 't9') {
             // 候选/快捷行：多击选字或常用远程键
             Row({ space: 4 }) {
               if (this.pendingChoices.length > 0) {
@@ -1564,20 +1757,25 @@ struct RemoteDesktopPage {
               }
             }
             .width('100%')
-            .height(26)
+            .height(this.padMode === '拼音' ? 28 : 26)
+          } else {
+            this.QwertyShortcuts()
+          }
 
+          if (this.padLayout === 't9') {
             // 9 宫格：4 行 × (3 数字字母键 + 1 功能键)
             Column({ space: 4 }) {
               ForEach(T9_KEY_ROWS, (rowKeys: T9KeySpec[], rowIdx: number) => {
                 Row({ space: 4 }) {
                   ForEach(rowKeys, (spec: T9KeySpec) => {
                     Column({ space: 1 }) {
-                      Text(spec.digit)
+                      Text(this.padMode === '拼音' ? this.chineseT9Key(spec.id) : spec.digit)
                         .fontSize(14)
                         .fontWeight(FontWeight.Medium)
                         .fontColor('#FFFFFF')
                         .lineHeight(16)
-                      Text(this.padMode === '123' ? ' ' : (this.padMode === 'abc' ? spec.sub.toLowerCase() : spec.sub))
+                      Text(this.padMode === '123' || (this.padMode === '拼音' && this.chineseT9Key(spec.id) !== spec.id)
+                        ? ' ' : (this.padMode === 'abc' ? spec.sub.toLowerCase() : spec.sub))
                         .fontSize(8)
                         .fontColor('#9AA4BC')
                         .lineHeight(10)
@@ -1610,7 +1808,7 @@ struct RemoteDesktopPage {
                       Text('␣')
                         .fontSize(14)
                         .fontColor('#FFFFFF')
-                      Text('空格')
+                      Text(this.pinyin.keys ? '选字' : '空格')
                         .fontSize(8)
                         .fontColor('#B8C0D4')
                     }
@@ -1622,7 +1820,7 @@ struct RemoteDesktopPage {
                     .onClick(() => this.handlePadSpace())
                   } else if (rowIdx === 2) {
                     Column() {
-                      Text('⇧')
+                      Text(this.padMode === '拼音' ? '123' : (this.padMode === '123' && this.returnToChinese ? '拼音' : '⇧'))
                         .fontSize(14)
                         .fontColor('#FFFFFF')
                       Text(this.padMode)
@@ -1657,32 +1855,6 @@ struct RemoteDesktopPage {
             .width('100%')
           } else {
             // 放宽版 26 键全键盘布局
-            Row({ space: 4 }) {
-              Text('Esc').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-                .backgroundColor('#1E2535').borderRadius(5)
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Escape'])))
-              Text('Tab').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-                .backgroundColor('#1E2535').borderRadius(5)
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Tab'])))
-              Text('←').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-                .backgroundColor('#1E2535').borderRadius(5)
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ArrowLeft'])))
-              Text('→').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-                .backgroundColor('#1E2535').borderRadius(5)
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ArrowRight'])))
-              Text('Ctrl+C').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-                .backgroundColor('#1E2535').borderRadius(5)
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyC'])))
-              Text('Ctrl+V').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-                .backgroundColor('#1E2535').borderRadius(5)
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyV'])))
-              Text('粘贴').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-                .backgroundColor('#1E2535').borderRadius(5)
-                .onClick(() => this.pastePhoneClipboard())
-            }
-            .width('100%')
-            .height(22)
-
             Column({ space: 4 }) {
               Row({ space: 3 }) {
                 ForEach(
@@ -1724,7 +1896,7 @@ struct RemoteDesktopPage {
               .padding({ left: 12, right: 12 })
 
               Row({ space: 3 }) {
-                Text(this.padMode === 'ABC' ? '⇧' : (this.padMode === 'abc' ? '⇧' : '字母'))
+                Text(this.padMode === '拼音' ? '？' : (this.padMode === '123' ? '返回' : '⇧'))
                   .fontSize(13)
                   .fontColor(this.padMode === 'ABC' ? '#FFFFFF' : '#9AC0FF')
                   .textAlign(TextAlign.Center)
@@ -1761,7 +1933,7 @@ struct RemoteDesktopPage {
               .width('100%')
 
               Row({ space: 3 }) {
-                Text(this.padMode === '123' ? 'abc' : '123')
+                Text(this.padMode === '123' ? (this.returnToChinese ? '拼音' : 'abc') : '123')
                   .fontSize(11)
                   .fontColor('#FFFFFF')
                   .textAlign(TextAlign.Center)
@@ -1769,10 +1941,8 @@ struct RemoteDesktopPage {
                   .height(34)
                   .backgroundColor('#2D364B')
                   .borderRadius(6)
-                  .onClick(() => {
-                    this.padMode = this.padMode === '123' ? 'abc' : '123';
-                  })
-                Text(',')
+                  .onClick(() => this.toggleNumbers())
+                Text(this.padMode === '拼音' ? '，' : ',')
                   .fontSize(14)
                   .fontColor('#FFFFFF')
                   .textAlign(TextAlign.Center)
@@ -1780,8 +1950,8 @@ struct RemoteDesktopPage {
                   .height(34)
                   .backgroundColor('#222A3C')
                   .borderRadius(6)
-                  .onClick(() => this.sendPadDirectChar(','))
-                Text('空格')
+                  .onClick(() => this.sendPadDirectChar(this.padMode === '拼音' ? '，' : ','))
+                Text(this.pinyin.keys ? '选字' : '空格')
                   .fontSize(11)
                   .fontColor('#D5D8E2')
                   .textAlign(TextAlign.Center)
@@ -1790,7 +1960,7 @@ struct RemoteDesktopPage {
                   .backgroundColor('#222A3C')
                   .borderRadius(6)
                   .onClick(() => this.handlePadSpace())
-                Text('.')
+                Text(this.padMode === '拼音' ? '。' : '.')
                   .fontSize(14)
                   .fontColor('#FFFFFF')
                   .textAlign(TextAlign.Center)
@@ -1798,7 +1968,7 @@ struct RemoteDesktopPage {
                   .height(34)
                   .backgroundColor('#222A3C')
                   .borderRadius(6)
-                  .onClick(() => this.sendPadDirectChar('.'))
+                  .onClick(() => this.sendPadDirectChar(this.padMode === '拼音' ? '。' : '.'))
                 Text('回车')
                   .fontSize(11)
                   .fontColor('#FFFFFF')

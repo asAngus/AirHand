@@ -2,6 +2,7 @@
 # 保留上游 release.yml 不变，方便日后合并上游更新。
 #
 # * 推送 tag `desktop-vX.Y.Z`（或 `desktop-vX.Y.Z-rc.N`）：自动编译全桌面端并发布到 GitHub Releases；
+# * 推送 tag `build-desktop-vX.Y.Z-rc.N`：仅构建全桌面端，安装包保存在 Actions Artifacts。
 # * 手动触发（Actions → Build Desktop → Run workflow）：可按需选择平台，产物保留在 Actions Artifacts 中。
 # 可在仓库 Settings → Secrets and variables → Actions → Variables 设置 AIRHAND_SERVER / AIRHAND_SERVER_FP。
 name: Build Desktop
@@ -30,6 +31,7 @@ on:
   push:
     tags:
       - "desktop-v*"
+      - "build-desktop-v*"
 
 permissions:
   contents: read
@@ -62,11 +64,14 @@ jobs:
         run: |
           ver="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
           set_ver=false
-          if [[ "$GITHUB_REF" == refs/tags/desktop-v* ]]; then
-            tag_ver="${GITHUB_REF_NAME#desktop-v}"
+          if [[ "$GITHUB_REF" == refs/tags/desktop-v* || "$GITHUB_REF" == refs/tags/build-desktop-v* ]]; then
+            tag_ver="${GITHUB_REF_NAME#*desktop-v}"
             if [[ "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
               ver="$tag_ver"
               set_ver=true
+            else
+              echo "::error::Expected desktop version X.Y.Z or X.Y.Z-rc.N"
+              exit 1
             fi
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"

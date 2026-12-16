@@ -13,3 +13,4 @@ entry/build/
 entry/libs/
 entry/oh_modules/
 entry/oh-package-lock.json5
+build/

@@ -1060,6 +1060,19 @@ impl ControllerService {
         Ok(())
     }
 
+    /// 设备卡片发送，等待对方确认这一批已写入其下载目录。
+    pub async fn save_to_downloads(
+        &self,
+        sid: u32,
+        provider: Arc<dyn Provider>,
+    ) -> Result<bool, Problem> {
+        let files = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            sessions.get(&sid).ok_or(Problem::NoSession)?.files.clone()
+        };
+        Ok(files.save_to_downloads(provider).await)
+    }
+
     /// 公告文件并等待对方确认放好（拖放直接粘贴到目标目录用）
     pub async fn offer_files_ready(
         &self,
@@ -1070,12 +1083,12 @@ impl ControllerService {
         let files = {
             let sessions = self.inner.sessions.lock().unwrap();
             let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-            if s.files.offer(provider).is_none() {
+            let Some(clip) = s.files.offer(provider) else {
                 return Ok(false);
-            }
-            s.files.clone()
+            };
+            (s.files.clone(), clip)
         };
-        Ok(files.await_ready(wait).await)
+        Ok(files.0.await_clip_ready(files.1, wait).await)
     }
 
     /// 界面这边复制或粘贴了图片（PNG 字节）：登记并经大块通道通知被控端通过文件通道拉取。

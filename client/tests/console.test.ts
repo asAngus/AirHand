@@ -539,3 +539,33 @@ test("独立解码线程切换应用时，只显示新窗口的帧并回传首�
     t: "size", id: view.id, stream: 0, w: 1280, h: 720, firstSeq: 2,
   });
 });
+
+test("两台设备同时接收同名文件时，各自只读对应批次，完成后不会回退到剪贴板", async () => {
+  const h = linkHarness({ FILE_ERRORS: ["expired"] });
+  h.fromWorker({ t: "open" });
+  const batch = (name: string) => ({ files: {
+    items: () => [{ path: ["same"] }], list: async () => [{ path: [name] }],
+    read: async () => new Uint8Array([name.charCodeAt(0)]),
+  } });
+  const a = h.link.saveToDownloads(7, batch("a"));
+  const b = h.link.saveToDownloads(8, batch("b"));
+  const [first, second] = h.sent();
+  assert.equal(first.cmd, "saveToDownloads");
+  assert.notEqual(first.source, second.source);
+  for (const [i, msg] of [first, second].entries()) {
+    h.text({ type: "fileList", req: i, source: msg.source, path: ["same"] });
+    await tick();
+    assert.deepEqual(h.sent().at(-1).entries[0].path, [i ? "b" : "a"]);
+    h.text({ type: "fileRead", req: i, source: msg.source, path: ["same"], offset: 0, len: 1 });
+    await tick();
+    assert.equal(new Uint8Array(h.posted.at(-1).data)[9], 97 + i);
+  }
+  h.text({ type: "reply", id: first.id, ok: { saved: true } });
+  h.text({ type: "reply", id: second.id, ok: { saved: false } });
+  assert.equal(await a, true);
+  assert.equal(await b, false);
+  h.text({ type: "fileList", req: 12, path: ["same"], source: first.source });
+  await tick();
+  assert.equal(h.sent().at(-1).error, "expired");
+  h.link.dispose();
+});

@@ -845,9 +845,11 @@ export interface PopoutFrames {
   close(label: string): Promise<void>;
 }
 
+export type DeviceFiles = { paths: string[] } | { files: LocalFiles };
+
 /** sid、画面通道和文件请求编号都只在这一条连接内唯一。 */
 export type SessionLink = Pick<Backend,
-  "view" | "connect" | "command" | "offerFiles" | "offerImage" | "offerPaths"
+  "view" | "connect" | "command" | "offerFiles" | "offerImage" | "offerPaths" | "saveToDownloads"
   | "remoteList" | "remoteRead" | "remoteClose"
   | "serverStatus" | "onServerStatus" | "onHostOnline" | "tunnelAdd" | "tunnelRemove">;
 
@@ -928,6 +930,10 @@ export interface Backend {
   offerImage(sid: number, png: Uint8Array): Promise<void>;
   /** 桌面版：把拖放到窗口的本机路径公告给被控端 */
   offerPaths?(sid: number, paths: string[], waitReady?: boolean): Promise<boolean>;
+  /** 拖到已保存设备的卡片，等待对方写入下载目录。 */
+  saveToDownloads(sid: number, files: DeviceFiles): Promise<boolean>;
+  localClipboardFiles?(): Promise<string[]>;
+  onDesktopDragPosition?(cb: (point: { x: number; y: number }) => void): () => void;
   /** 桌面版：监听拖文件进入/离开窗口 */
   onDesktopDrag?(cb: (dragging: boolean) => void): () => void;
   /** 桌面版：监听文件拖放到窗口（含逻辑坐标，用于拖放直接粘贴到目标目录） */

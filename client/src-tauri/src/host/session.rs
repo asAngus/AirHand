@@ -1087,7 +1087,7 @@ impl Platform for Desktop {
                 Request::Settings(s) => self.settings = s,
                 Request::View(view) => sharing.view = view,
                 Request::Audio(audio) => sharing.audio = audio,
-                Request::ClipboardFiles(offer) => offer.ready(),
+                Request::ClipboardFiles(offer) => offer.unavailable(),
                 _ => {}
             }
             return Ok(());
@@ -1152,10 +1152,20 @@ impl Platform for Desktop {
                     clip.apply_image(png);
                 }
             }
+            Request::ClipboardFiles(offer) if offer.is_download() => {
+                // 首页设备卡片的直传只允许已获控制权的普通桌面会话，并且不触碰系统剪贴板。
+                if self.clip.is_none()
+                    || self.view_only
+                    || self.injector.is_none()
+                    || !crate::clipfiles::download(offer.clone())
+                {
+                    offer.unavailable();
+                }
+            }
             // 控制端复制了文件：放进本机剪贴板，粘贴时才取（见 crate::clipfiles）
             Request::ClipboardFiles(offer) => match &self.clip {
                 Some(clip) => clip.apply_files(offer),
-                None => offer.ready(),
+                None => offer.unavailable(),
             },
             Request::Audio(enabled) => {
                 if !enabled {

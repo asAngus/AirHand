@@ -112,7 +112,7 @@ pub(super) fn apply(offer: RemoteOffer) {
         state.stage_cancel.take();
         if state.stopped || !offer.is_current() {
             drop(state);
-            offer.ready();
+            offer.unavailable();
             return;
         }
         state.offer = Some(offer.clone());
@@ -122,10 +122,11 @@ pub(super) fn apply(offer: RemoteOffer) {
     }
     refresh();
     if offer.items().is_empty() {
-        offer.ready();
+        offer.unavailable();
         return;
     }
     let rt = offer.runtime().clone();
+    let on_failure = offer.clone();
     if std::thread::Builder::new()
         .name("airhand-clip-stage".into())
         .spawn(move || {
@@ -133,6 +134,7 @@ pub(super) fn apply(offer: RemoteOffer) {
         })
         .is_err()
     {
+        on_failure.unavailable();
         tracing::warn!("couldn't spawn macOS clipboard stage thread");
     }
 }
@@ -229,7 +231,7 @@ async fn stage_offer(offer: RemoteOffer, cancel: oneshot::Receiver<()>) {
     tokio::select! {
         biased;
         _ = cancel => {
-            offer.ready();
+            offer.unavailable();
         }
         res = stage_to_cache(offer.clone()) => {
             match res {
@@ -240,6 +242,7 @@ async fn stage_offer(offer: RemoteOffer, cancel: oneshot::Receiver<()>) {
                     };
                     if current {
                         match tokio::task::spawn_blocking(move || set_pasteboard_files(&paths)).await {
+                            Ok(Ok(())) if offer.is_current() => return offer.ready(),
                             Ok(Ok(())) => {}
                             Ok(Err(e)) => tracing::warn!("couldn't place remote files onto macOS pasteboard: {e}"),
                             Err(e) => tracing::warn!("pasteboard task panicked: {e}"),
@@ -251,7 +254,7 @@ async fn stage_offer(offer: RemoteOffer, cancel: oneshot::Receiver<()>) {
                     tracing::debug!("auto-staging macOS clipboard files skipped: {e:#}");
                 }
             }
-            offer.ready();
+            offer.unavailable();
         }
     }
 }

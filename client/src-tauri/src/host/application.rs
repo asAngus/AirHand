@@ -282,7 +282,7 @@ impl Platform for Application {
                     p.request_keyframe(req.map(|(_, after)| after));
                 }
             }
-            Request::ClipboardFiles(offer) => offer.ready(),
+            Request::ClipboardFiles(offer) => offer.unavailable(),
             _ => {}
         }
         Ok(())

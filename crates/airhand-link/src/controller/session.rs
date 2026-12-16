@@ -921,6 +921,10 @@ pub(super) async fn run(
                 }
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
+                        if offer.is_download() {
+                            offer.unavailable();
+                            continue;
+                        }
                         *remote.lock().unwrap() = Some(offer.clone());
                         match &clip_in {
                             Some((clip, enabled)) => {

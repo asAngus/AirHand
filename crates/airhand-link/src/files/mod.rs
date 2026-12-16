@@ -84,6 +84,15 @@ pub struct FileNotice {
 #[derive(Clone)]
 pub struct Files(Arc<Inner>);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReadyState {
+    #[default]
+    Idle,
+    Pending(u32),
+    Ready(u32),
+    Failed(u32),
+}
+
 pub(crate) struct Inner {
     /// 这个进程里的第几个（[`RemoteOffer::key`] 用）
     id: u64,
@@ -96,8 +105,8 @@ pub(crate) struct Inner {
     rt: tokio::runtime::Handle,
     local: Mutex<serve::Local>,
     remote: Mutex<fetch::Remote>,
-    /// 本端最新的公告对方还没放好：它的编号（见 [`Files::await_ready`]）
-    pending: watch::Sender<Option<u32>>,
+    /// 本端最新公告的就绪状态（见 [`Files::await_ready`]）
+    ready: watch::Sender<ReadyState>,
     notices: Mutex<Option<mpsc::UnboundedSender<FileNotice>>>,
     closed: watch::Sender<bool>,
     paused: AtomicBool,
@@ -125,7 +134,7 @@ impl Files {
             rt: tokio::runtime::Handle::current(),
             local: Mutex::default(),
             remote: Mutex::default(),
-            pending: watch::Sender::new(None),
+            ready: watch::Sender::new(ReadyState::Idle),
             notices: Mutex::default(),
             closed: watch::Sender::new(false),
             paused: AtomicBool::new(false),
@@ -145,6 +154,10 @@ impl Files {
     /// 一项都没有时不公告（`None`）
     pub fn offer(&self, provider: Arc<dyn Provider>) -> Option<u32> {
         serve::offer(&self.0, provider, false)
+    }
+
+    pub(crate) async fn save_to_downloads(&self, provider: Arc<dyn Provider>) -> bool {
+        serve::download(&self.0, provider).await
     }
 
     /// 复制的是图片本身。与普通文件走相同的加密、流控和中转限额，但不用临时文件。
@@ -191,15 +204,23 @@ impl Files {
 
     /// 本机最新的公告对方还没放好时等它放好（最多 `wait`）。返回 `true`：没有在等的，或者等到了
     pub async fn await_ready(&self, wait: Duration) -> bool {
-        let mut rx = self.0.pending.subscribe();
-        tokio::time::timeout(wait, rx.wait_for(Option::is_none))
+        let mut rx = self.0.ready.subscribe();
+        tokio::time::timeout(wait, rx.wait_for(|s| !matches!(s, ReadyState::Pending(_))))
             .await
             .is_ok()
     }
 
+    /// 等指定公告被对方明确确认放好。公告被替换、撤销或会话停止时返回 `false`。
+    pub(crate) async fn await_clip_ready(&self, clip: u32, wait: Duration) -> bool {
+        let mut rx = self.0.ready.subscribe();
+        let done =
+            tokio::time::timeout(wait, rx.wait_for(|s| *s != ReadyState::Pending(clip))).await;
+        matches!(done, Ok(Ok(state)) if *state == ReadyState::Ready(clip))
+    }
+
     /// 本机最新的公告对方还没放好
     pub fn awaiting_ready(&self) -> bool {
-        self.0.pending.borrow().is_some()
+        matches!(*self.0.ready.borrow(), ReadyState::Pending(_))
     }
 
     /// 对方的剪贴板换成了文字：它之前的公告不再是最新的（[`RemoteOffer::is_current`]；正在读的照样读完）
@@ -213,14 +234,22 @@ impl Files {
             return None;
         }
         match msg {
+            FileMsg::Download { clip, items } => {
+                return fetch::download(&self.0, clip, items);
+            }
+            FileMsg::DownloadStatus { clip, saved } => serve::download_status(&self.0, clip, saved),
             FileMsg::Offer { clip, items, png } => {
                 return Some(fetch::offered(&self.0, clip, items, png));
             }
-            FileMsg::Ready { clip } => {
-                self.0.pending.send_if_modified(|p| {
-                    let done = *p == Some(clip);
+            FileMsg::Ready { clip, failed } => {
+                self.0.ready.send_if_modified(|state| {
+                    let done = *state == ReadyState::Pending(clip);
                     if done {
-                        *p = None;
+                        *state = if failed {
+                            ReadyState::Failed(clip)
+                        } else {
+                            ReadyState::Ready(clip)
+                        };
                     }
                     done
                 });
@@ -279,7 +308,7 @@ impl Files {
     fn reset(&self) {
         serve::close(&self.0);
         fetch::close(&self.0);
-        self.0.pending.send_replace(None);
+        self.0.ready.send_replace(ReadyState::Idle);
     }
 
     /// 会话结束了：停下给到一半的、取到一半的（见模块说明）

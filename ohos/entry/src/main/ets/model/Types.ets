@@ -20,6 +20,7 @@ export interface QualitySettings {
   maxShort: number;
   adaptive: boolean;
   codec: CodecId;
+  videoPaused?: boolean;
 }
 
 export interface PresetDef {

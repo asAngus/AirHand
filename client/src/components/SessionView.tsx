@@ -214,32 +214,34 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const live = s.state === "live";
 
   const runDrop = useCallback(
-    (target: { paths: string[] } | { files: LocalFiles }, x?: number, y?: number) => {
+    (target: { paths: string[] } | { files: LocalFiles }, x: number, y: number) => {
       const pending = setTimeout(() => setToast(t("session.filesSending")), 250);
       void s.dropAndPaste(target, x, y).then((outcome) => {
         clearTimeout(pending);
         if (outcome === "pasted") setToast(t("session.filesPasted"));
         else if (outcome === "offered") setToast(t("session.filesOffered"));
+        else if (outcome === "unconfirmed") setToast(t("session.filesNotReady"));
       });
     },
     [s, setToast],
   );
 
   useEffect(() => {
-    if (!live || !api.onDesktopDrag || !api.onDesktopDrop) {
+    if (!live || s.viewOnly || !s.clipboardSync || s.application || !api.onDesktopDrag || !api.onDesktopDrop) {
       setDropping(false);
       return;
     }
     const unDrag = api.onDesktopDrag((dragging) => setDropping(dragging));
     const unDrop = api.onDesktopDrop(({ paths, x, y }) => {
       setDropping(false);
+      if (x == null || y == null || !s.canDropFilesAt(x, y)) return;
       runDrop({ paths }, x, y);
     });
     return () => {
       unDrag();
       unDrop();
     };
-  }, [live, runDrop]);
+  }, [live, runDrop, s.viewOnly, s.clipboardSync, s.application]);
 
   const sendClipboardImage = async () => {
     if (!api.localClipboardImage) return;
@@ -948,21 +950,22 @@ export function SessionView({ s }: { s: RemoteSession }) {
         onDragOver={(e) => {
           if (api.kind !== "web" || !live || !e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
-          if (!s.clipboardSync) {
+          if (!s.canDropFilesAt(e.clientX, e.clientY)) {
             e.dataTransfer.dropEffect = "none";
+            setDropping(false);
             return;
           }
           e.dataTransfer.dropEffect = "copy";
           if (!dropping) setDropping(true);
         }}
         onDragLeave={(e) => {
-          if (e.currentTarget === e.target) setDropping(false);
+          if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDropping(false);
         }}
         onDrop={(e) => {
           if (api.kind !== "web" || !live) return;
           e.preventDefault();
           setDropping(false);
-          if (!s.clipboardSync) return;
+          if (!s.canDropFilesAt(e.clientX, e.clientY)) return;
           const files = LocalFiles.fromDataTransfer(e.dataTransfer);
           if (files) runDrop({ files }, e.clientX, e.clientY);
         }}

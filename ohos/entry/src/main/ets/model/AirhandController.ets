@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import bridge from 'libairhand_bridge.so';
+import { DroppedFile } from '../utils/FileDrop';
 import {
   AppSettings,
   ClipboardFileEntry,
@@ -95,7 +96,21 @@ interface CallResultWire {
   err?: Problem;
 }
 
+interface DropFilesCmdWire {
+  cmd: string;
+  sid: number;
+  files: DroppedFile[];
+  downloads?: boolean;
+}
+
+interface DropResultWire {
+  ok?: boolean;
+  err?: Problem;
+}
+
 interface SessionEventWire {
+  on?: boolean;
+  locked?: boolean;
   type: string;
   hostname?: string;
   os?: string;
@@ -276,6 +291,7 @@ export interface ActiveSessionSnapshot {
   audioEnabled: boolean;
   mouseMode: MouseMode;
   mouseLocked: boolean;
+  viewOnly?: boolean;
   videoWidth: number;
   videoHeight: number;
   cursorX: number;
@@ -323,6 +339,7 @@ export class AirhandController {
   private pendingConnectResume: string | undefined = undefined;
   private pendingHostKey: string | undefined = undefined;
   private pendingPairing: string | undefined = undefined;
+  private deviceDropBusy: boolean = false;
 
   // 终端状态
   private termListener: TerminalListener | null = null;
@@ -970,7 +987,7 @@ export class AirhandController {
 
   sendInput(events: RemoteInputEvent[]): void {
     const sess = this.session;
-    if (!sess || sess.phase !== 'live' || sess.handle <= 0 || sess.sid < 0 || events.length === 0) {
+    if (!sess || sess.phase !== 'live' || sess.viewOnly || sess.handle <= 0 || sess.sid < 0 || events.length === 0) {
       return;
     }
     const payload: InputCmdWire = {
@@ -1059,7 +1076,7 @@ export class AirhandController {
 
   sendClipboardText(text: string): void {
     const sess = this.session;
-    if (!sess || sess.phase !== 'live' || sess.handle <= 0 || sess.sid < 0 || !text) return;
+    if (!sess || sess.phase !== 'live' || sess.viewOnly || sess.handle <= 0 || sess.sid < 0 || !text) return;
     const cmd: ClipboardCmdWire = { cmd: 'clipboard', sid: sess.sid, text };
     bridge.ctlCall(sess.handle, JSON.stringify(cmd));
   }
@@ -1132,6 +1149,11 @@ export class AirhandController {
           sess.videoHeight = ev.height;
         }
         sess.decoderInfo = `${ev.mime ?? 'h264'} ${ev.width ?? 0}x${ev.height ?? 0}`;
+        this.notify();
+        break;
+      }
+      case 'viewOnly': {
+        sess.viewOnly = ev.on === true || ev.locked === true;
         this.notify();
         break;
       }
@@ -1345,6 +1367,77 @@ export class AirhandController {
       throw new Error(res.error ?? '下载失败');
     }
     return res.bytes ?? entry.size;
+  }
+
+  // 拖放共用手机文件通道。后台等待本批文件就绪，不能在 UI 线程上等。
+  async dropFiles(handle: number, sid: number, files: DroppedFile[], downloads: boolean = false): Promise<boolean> {
+    const sess = this.session;
+    if (!downloads && (!sess || sess.handle !== handle || sess.sid !== sid || sess.kind !== 'desktop' ||
+      sess.phase !== 'live' || sess.viewOnly)) return false;
+    if (files.length === 0) return false;
+    const cmd: DropFilesCmdWire = { cmd: 'dropFiles', sid: sid, files: files, downloads: downloads || undefined };
+    const raw = await bridge.ctlCallAsync(handle, JSON.stringify(cmd));
+    const result = JSON.parse(raw) as DropResultWire;
+    if (result.err) throw new Error(formatProblem(result.err));
+    return result.ok === true;
+  }
+
+  // 首页卡片的文件落盘。临时连接不占用或替换当前会话，也不启动画面、声音、剪贴板轮询。
+  async dropFilesToDevice(device: SavedDevice, files: DroppedFile[]): Promise<boolean> {
+    if (files.length === 0) return false;
+    if (this.deviceDropBusy) throw new Error('已有一批文件正在发送');
+    this.deviceDropBusy = true;
+    try {
+      const saved = this.devices.find((d) => d.code === device.code && d.serverId === device.serverId);
+      if (!saved) throw new Error('设备记录已不存在');
+
+      const active = this.session;
+      if (active && active.kind === 'desktop' && active.code === saved.code && active.serverId === saved.serverId) {
+        if (active.phase !== 'live' || active.viewOnly) throw new Error('目标设备当前是仅观看或不可控制状态');
+        if (saved.hostKey && this.pendingHostKey !== saved.hostKey) throw new Error('设备身份已变化，请重新配对');
+        if (active.handle > 0 && active.sid >= 0) return await this.dropFiles(active.handle, active.sid, files, true);
+        throw new Error('目标设备会话不可用');
+      }
+
+      if (!saved.hostKey) throw new Error('请先连接并完成配对，再拖入文件');
+      const handle = this.handles.get(saved.serverId) ?? 0;
+      const serverState = this.serverStates.get(saved.serverId);
+      if (handle <= 0 || serverState?.state !== 'connected') throw new Error('目标设备所在服务器未连接');
+
+      const settings = qualityForPreset('saver', 'h264');
+      settings.videoPaused = true;
+      const cmd: ConnectOptionsWire = {
+        cmd: 'connect',
+        code: saved.code,
+        resume: resumeHexToArray(saved.resume),
+        hostKey: saved.hostKey,
+        pairing: null,
+        settings: settings,
+        audio: false,
+        privacy: false,
+      };
+      let temporarySid: number = -1;
+      try {
+        const raw = await bridge.ctlCallAsync(handle, JSON.stringify(cmd));
+        const result = JSON.parse(raw) as CallResultWire;
+        if (result.err) throw new Error(formatProblem(result.err));
+        const info = result.ok as SessionInfoWire;
+        if (!info || typeof info.sid !== 'number') throw new Error('远端没有建立文件传输会话');
+        temporarySid = info.sid;
+        if (info.hostKey !== saved.hostKey) throw new Error('设备身份已变化，请重新配对');
+        return await this.dropFiles(handle, temporarySid, files, true);
+      } finally {
+        if (temporarySid >= 0) {
+          try {
+            const disconnect: SimpleCmdWire = { cmd: 'disconnect', sid: temporarySid };
+            bridge.ctlCall(handle, JSON.stringify(disconnect));
+          } catch (_) {
+          }
+        }
+      }
+    } finally {
+      this.deviceDropBusy = false;
+    }
   }
 
   offerLocalFile(fileName: string, localPath: string): string | null {

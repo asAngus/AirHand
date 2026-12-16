@@ -1222,6 +1222,16 @@ async fn console_url(app: AppHandle, state: tauri::State<'_, AppState>) -> Resul
         .map_err(Problem::failed)
 }
 
+/// 用户在设备卡片上按粘贴键，先固定这次复制的路径，再建立临时连接。
+#[tauri::command]
+async fn clipboard_files() -> Result<Vec<PathBuf>, Problem> {
+    tokio::task::spawn_blocking(clipboard::copied_files)
+        .await
+        .map_err(Problem::failed)?
+        .map(Option::unwrap_or_default)
+        .map_err(Problem::failed)
+}
+
 /// 读取本机剪贴板文本（用于"粘贴到远端"）
 #[tauri::command]
 fn clipboard_text() -> Result<String, Problem> {
@@ -1589,6 +1599,7 @@ pub fn run() {
             virtual_display_gpus,
             app_action,
             clipboard_text,
+            clipboard_files,
             set_fullscreen,
             window_fullscreen,
             set_keyboard_grab,
@@ -1716,6 +1727,13 @@ pub fn run() {
                 WindowEvent::Destroyed => on_console_destroyed(window.app_handle()),
                 WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. }) => {
                     let _ = window.emit("desktop-file-drag", true);
+                }
+                WindowEvent::DragDrop(tauri::DragDropEvent::Over { position }) => {
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    let _ = window.emit(
+                        "desktop-file-over",
+                        (position.x / scale, position.y / scale),
+                    );
                 }
                 WindowEvent::DragDrop(tauri::DragDropEvent::Leave) => {
                     let _ = window.emit("desktop-file-drag", false);

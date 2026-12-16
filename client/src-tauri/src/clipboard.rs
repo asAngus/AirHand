@@ -102,8 +102,7 @@ fn get_files() -> Result<Option<Vec<std::path::PathBuf>>, arboard::Error> {
     local_files()
 }
 
-/// 托盘替服务里的被控端读：本机剪贴板里复制的文件，自己放进去的对方的文件不算（见模块说明）
-#[cfg(windows)]
+/// 首页粘贴或托盘替服务读取本机文件，排除自己放入的远程文件。
 pub fn copied_files() -> Result<Option<Vec<std::path::PathBuf>>, arboard::Error> {
     if crate::clipfiles::is_ours() {
         return Ok(None);

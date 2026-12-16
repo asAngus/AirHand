@@ -13,6 +13,7 @@ import type {
   Codec,
   Command,
   ConnectOptions,
+  DeviceFiles,
   FileEntry,
   FileError,
   Problem,
@@ -77,9 +78,9 @@ type Incoming =
   | { type: "event"; ch: number; event: SessionEvent }
   | { type: "hostOnline"; code: number; server?: string }
   /** 被控端要这里复制的文件（见 files.ts）：列出目录 */
-  | { type: "fileList"; req: number; path: string[] }
+  | { type: "fileList"; source?: number; req: number; path: string[] }
   /** 读一块（二进制地答 `3 | req | 错误 | 数据`） */
-  | { type: "fileRead"; req: number; path: string[]; offset: number; len: number };
+  | { type: "fileRead"; source?: number; req: number; path: string[]; offset: number; len: number };
 
 /** 二进制消息的类型：这里复制的文件的内容（console.rs 的 BINARY_FILE） */
 const BINARY_FILE = 3;
@@ -135,6 +136,8 @@ export class ConsoleLink {
   private rtt: number | null = null;
   /** 这里复制的文件（最新的在后面，见 files.ts） */
   private local: LocalFiles[] = [];
+  // 卡片传输绑定到操作编号。不能用最新的同名文件代替正在发送的文件。
+  private transfers = new Map<number, LocalFiles>();
   /** 在等的被控端的文件的一块 */
   private reads = new Map<number, { resolve: (d: Uint8Array) => void; reject: (e: FileError) => void; timer: ReturnType<typeof setTimeout> }>();
   private nextRead = 1;
@@ -226,7 +229,7 @@ export class ConsoleLink {
         reject(LOST);
         // 回复丢了（不应该发生）：断开重来，免得那边留下没人管的会话
         this.post({ t: "close", reason: "command timeout" });
-      }, CALL_TIMEOUT_MS);
+      }, cmd === "saveToDownloads" ? 3_660_000 : CALL_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.post({ t: "send", text: JSON.stringify({ id, cmd, ...args }) });
     });
@@ -337,24 +340,25 @@ export class ConsoleLink {
         for (const l of this.onlineListeners) l(msg.code, msg.server);
         return;
       case "fileList":
-        void this.answerList(msg.req, msg.path);
+        void this.answerList(msg.req, msg.path, msg.source);
         return;
       case "fileRead":
-        void this.answerRead(msg.req, msg.path, msg.offset, msg.len);
+        void this.answerRead(msg.req, msg.path, msg.offset, msg.len, msg.source);
         return;
     }
   }
 
   /** 复制了这一项的那一次（新的优先） */
-  private localFor(path: string[]): LocalFiles | null {
+  private localFor(path: string[], source?: number): LocalFiles | null {
+    if (source !== undefined) return this.transfers.get(source) ?? null;
     for (let i = this.local.length - 1; i >= 0; i--) if (this.local[i].has(path[0] ?? "")) return this.local[i];
     return null;
   }
 
-  private async answerList(req: number, path: string[]) {
+  private async answerList(req: number, path: string[], source?: number) {
     let reply: object;
     try {
-      const files = this.localFor(path);
+      const files = this.localFor(path, source);
       if (!files) throw "expired";
       reply = { cmd: "fileListed", req, entries: await files.list(path) };
     } catch (e) {
@@ -363,11 +367,11 @@ export class ConsoleLink {
     this.post({ t: "send", text: JSON.stringify(reply) });
   }
 
-  private async answerRead(req: number, path: string[], offset: number, len: number) {
+  private async answerRead(req: number, path: string[], offset: number, len: number, source?: number) {
     let data: Uint8Array = new Uint8Array(0);
     let err = NO_ERROR;
     try {
-      const files = this.localFor(path);
+      const files = this.localFor(path, source);
       if (!files) throw "expired";
       data = await files.read(path, offset, len);
     } catch (e) {
@@ -514,6 +518,18 @@ export class ConsoleLink {
   }
 
   // ───────────────────────── 剪贴板里的文件（见 files.ts） ─────────────────────────
+
+  async saveToDownloads(sid: number, batch: DeviceFiles): Promise<boolean> {
+    const source = this.nextId;
+    const payload = "files" in batch ? { source, items: batch.files.items() } : { paths: batch.paths };
+    if ("files" in batch) this.transfers.set(source, batch.files);
+    try {
+      const result = await this.call<{ saved: boolean }>("saveToDownloads", { sid, ...payload });
+      return result?.saved === true;
+    } finally {
+      this.transfers.delete(source);
+    }
+  }
 
   async offerFiles(sid: number, files: LocalFiles, waitReady = false): Promise<boolean> {
     this.local.push(files);

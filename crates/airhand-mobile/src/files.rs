@@ -133,6 +133,14 @@ pub struct FdFile {
     pub fd: i32,
 }
 
+/// 鸿蒙拖入的文件。ArkTS 在异步调用期间保留原描述符，Rust 只持有副本。
+#[cfg(unix)]
+#[derive(Debug, Deserialize)]
+pub struct DroppedFile {
+    pub name: String,
+    pub fd: i32,
+}
+
 /// 手机上分享给 Airhand 的文件（见模块说明）
 pub struct FdFiles {
     files: Vec<(FileEntry, Arc<File>)>,
@@ -158,6 +166,46 @@ impl FdFiles {
             files.push((entry, Arc::new(file)));
         }
         Self { files }
+    }
+
+    /// 只收整个批次。某一项打不开时，已复制的描述符随局部变量释放。
+    #[cfg(unix)]
+    pub fn from_drop(list: Vec<DroppedFile>) -> std::io::Result<Self> {
+        unsafe extern "C" {
+            fn dup(fd: i32) -> i32;
+        }
+        if list.is_empty() || list.len() > 64 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut files = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        for f in list {
+            if !valid_name(&f.name) || !names.insert(f.name.clone()) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            // SAFETY: dup 不接管原描述符，失效的描述符返回 -1。
+            let fd = unsafe { dup(f.fd) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: dup 返回新的、由本函数独占的描述符。
+            let file = unsafe { from_fd(fd) };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            files.push((
+                FileEntry {
+                    path: vec![f.name],
+                    kind: FileKind::File,
+                    size: meta.len(),
+                    mtime: None,
+                    target: None,
+                },
+                Arc::new(file),
+            ));
+        }
+        Ok(Self { files })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -232,6 +280,37 @@ impl Read for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_borrows_file_handles_and_never_offers_a_partial_batch() {
+        use std::os::fd::AsRawFd;
+        let source = File::open("Cargo.toml").unwrap();
+        let item = |name: &str| DroppedFile {
+            name: name.into(),
+            fd: source.as_raw_fd(),
+        };
+        assert!(FdFiles::from_drop(vec![item("ok"), item("..")]).is_err());
+        assert!(FdFiles::from_drop(vec![item("a"), item("a")]).is_err());
+        assert!(
+            FdFiles::from_drop(vec![
+                item("a"),
+                DroppedFile {
+                    name: "dir".into(),
+                    fd: -1
+                }
+            ])
+            .is_err()
+        );
+        let batch = FdFiles::from_drop(vec![item("中文.txt"), item("2.txt")]).unwrap();
+        drop(source);
+        assert_eq!(batch.items().len(), 2);
+        let (mut reader, entry) = batch.open(&["中文.txt".into()], 1).unwrap();
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).unwrap();
+        assert_eq!(entry.size, data.len() as u64 + 1);
+        assert_eq!(data, &std::fs::read("Cargo.toml").unwrap()[1..]);
+    }
 
     #[test]
     fn list_answers_errors_as_json() {

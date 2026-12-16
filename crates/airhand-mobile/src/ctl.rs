@@ -143,6 +143,14 @@ pub enum Cmd {
         sid: u32,
         files: Vec<crate::files::FdFile>,
     },
+    /// 鸿蒙拖放。等待当前清单的就绪回执，只能从后台线程调用。
+    #[cfg(unix)]
+    DropFiles {
+        sid: u32,
+        files: Vec<crate::files::DroppedFile>,
+        #[serde(default)]
+        downloads: bool,
+    },
     /// Bind before sending Open: even the first prompt goes to the local emulator.
     OpenScreen {
         sid: u32,
@@ -253,6 +261,30 @@ impl Ctl {
             Cmd::RemoteFiles { sid, clip } => {
                 return match self.svc.remote_files(sid, clip) {
                     Ok(o) => json!({ "ok": crate::files::register(o) }).to_string(),
+                    Err(p) => err(p),
+                };
+            }
+            #[cfg(unix)]
+            Cmd::DropFiles {
+                sid,
+                files,
+                downloads,
+            } => {
+                let provider = match crate::files::FdFiles::from_drop(files) {
+                    Ok(p) => p,
+                    Err(e) => return err(Problem::failed(e)),
+                };
+                let result = if downloads {
+                    rt().block_on(self.svc.save_to_downloads(sid, Arc::new(provider)))
+                } else {
+                    rt().block_on(self.svc.offer_files_ready(
+                        sid,
+                        Arc::new(provider),
+                        Duration::from_secs(15),
+                    ))
+                };
+                return match result {
+                    Ok(ready) => json!({ "ok": ready }).to_string(),
                     Err(p) => err(p),
                 };
             }

@@ -246,6 +246,13 @@ pub enum Call {
         #[serde(default)]
         wait_ready: bool,
     },
+    /// 设备卡片发送。桌面版由本机按路径读，网页按 source 精确匹配这一批 File 对象。
+    SaveToDownloads {
+        sid: u32,
+        paths: Option<Vec<std::path::PathBuf>>,
+        items: Option<Vec<FileEntry>>,
+        source: Option<u32>,
+    },
     /// 回答服务的 `fileList`
     FileListed {
         req: u32,
@@ -341,11 +348,15 @@ pub enum Out<'a> {
     },
     /// 被控端要控制台这边复制的文件：列出目录（答 `fileListed`）
     FileList {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<u32>,
         req: u32,
         path: Vec<String>,
     },
     /// 读一块（答二进制的 `3u8 | req | 错误 | 数据`）
     FileRead {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<u32>,
         req: u32,
         path: Vec<String>,
         offset: u64,
@@ -714,6 +725,7 @@ impl LocalLink {
 
 /// 控制台这边复制的文件（网页版：在浏览器里）：被控端来取时问控制台
 struct ConsoleFiles {
+    source: Option<u32>,
     link: Arc<LocalLink>,
     items: Vec<FileEntry>,
     /// 列过的（打开时要它的大小、修改时间）：完整路径 → 样子
@@ -727,7 +739,11 @@ impl Provider for ConsoleFiles {
 
     fn read_dir(&self, path: &[String]) -> Result<Vec<FileEntry>, FileError> {
         let p = path.to_vec();
-        let got = self.link.call(|req| Out::FileList { req, path: p });
+        let got = self.link.call(|req| Out::FileList {
+            source: self.source,
+            req,
+            path: p,
+        });
         let entries = match got {
             Some(Reply::Listed(r)) => r?,
             _ => return Err(FileError::Closed),
@@ -752,6 +768,7 @@ impl Provider for ConsoleFiles {
         }
         .ok_or(FileError::NotFound)?;
         let reader = ConsoleReader {
+            source: self.source,
             link: self.link.clone(),
             path: path.to_vec(),
             pos: offset,
@@ -769,6 +786,7 @@ impl Provider for ConsoleFiles {
 
 /// 控制台这边的一个文件
 struct ConsoleReader {
+    source: Option<u32>,
     link: Arc<LocalLink>,
     path: Vec<String>,
     pos: u64,
@@ -785,6 +803,7 @@ impl std::io::Read for ConsoleReader {
             .min(self.size - self.pos) as u32;
         let (path, offset) = (self.path.clone(), self.pos);
         let got = self.link.call(|req| Out::FileRead {
+            source: self.source,
             req,
             path,
             offset,
@@ -922,12 +941,62 @@ impl Console {
                 return;
             }
             Call::Ping => Ok(Value::Null),
+            Call::SaveToDownloads {
+                sid,
+                paths,
+                items,
+                source,
+            } => {
+                let (svc, svc_sid) = match self.resolve_sid(sid) {
+                    Ok(s) => s,
+                    Err(e) => return self.out.reply(req.id, Err(e)),
+                };
+                let out = self.out.clone();
+                let desktop = self.clipboard.is_some();
+                let link = self.local.clone();
+                self.tasks.spawn(async move {
+                    let provider: Arc<dyn Provider> = match (paths, items, source) {
+                        (Some(paths), None, None) if desktop => {
+                            let count = paths.len();
+                            let local = tokio::task::spawn_blocking(move || {
+                                crate::files::LocalFs::new(&paths)
+                            })
+                            .await;
+                            match local {
+                                Ok(local) if !local.is_empty() && local.items().len() == count => {
+                                    Arc::new(local)
+                                }
+                                _ => {
+                                    return out.reply(
+                                        req.id,
+                                        Err(Problem::failed("cannot read all dropped files")),
+                                    );
+                                }
+                            }
+                        }
+                        (None, Some(items), Some(source)) => Arc::new(ConsoleFiles {
+                            source: Some(source),
+                            link,
+                            items,
+                            known: Mutex::default(),
+                        }),
+                        _ => return out.reply(req.id, Err(Problem::failed("invalid file source"))),
+                    };
+                    let result = svc
+                        .save_to_downloads(svc_sid, provider)
+                        .await
+                        .map(|saved| serde_json::json!({ "saved": saved }));
+                    out.reply(req.id, result);
+                });
+                return;
+            }
             Call::OfferFiles {
                 sid,
                 items,
                 wait_ready,
             } => {
                 let files = ConsoleFiles {
+                    source: None,
                     link: self.local.clone(),
                     items,
                     known: Mutex::default(),
@@ -1233,6 +1302,7 @@ mod tests {
             target: None,
         };
         let files = Arc::new(ConsoleFiles {
+            source: Some(45),
             link: link.clone(),
             items: vec![item(&["d"], FileKind::Dir, 0)],
             known: Mutex::default(),
@@ -1256,6 +1326,7 @@ mod tests {
         };
         let m = next(&mut rx);
         assert_eq!(m["type"], "fileList");
+        assert_eq!(m["source"], 45);
         assert_eq!(m["path"], json!(["d"]));
         let req: Request = serde_json::from_value(json!({
             "cmd": "fileListed", "req": m["req"],

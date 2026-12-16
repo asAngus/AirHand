@@ -268,6 +268,7 @@ impl Platform for Phone {
             Request::Clipboard(text) => sh.event(json!({ "type": "clipboard", "text": text })),
             Request::ClipboardImage(_) => {}
             // 控制端复制了文件：交给 Kotlin 放进手机的剪贴板（content URI，别的应用读的时候才取，见 crate::files）
+            Request::ClipboardFiles(offer) if offer.is_download() => offer.unavailable(),
             Request::ClipboardFiles(offer) => {
                 let key = crate::files::register(offer.clone());
                 sh.events.push(crate::files::event(key, &offer));

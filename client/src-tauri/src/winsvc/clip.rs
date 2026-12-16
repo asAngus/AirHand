@@ -58,6 +58,11 @@ enum Msg {
         key: u64,
         items: Vec<FileEntry>,
     },
+    /// 控制端从首页拖来的文件：由登录用户的托盘直接保存到下载目录。
+    Download {
+        key: u64,
+        items: Vec<FileEntry>,
+    },
     /// 剪贴板里还是它的话拿掉
     Withdraw {
         key: u64,
@@ -102,6 +107,8 @@ enum Msg {
     /// 放进剪贴板了（放不了也说）
     Ready {
         key: u64,
+        #[serde(default)]
+        failed: bool,
     },
     Items {
         req: u64,
@@ -312,24 +319,52 @@ fn tray() -> Option<Arc<Conn>> {
     agent().conn.lock().unwrap().clone()
 }
 
-/// 控制端复制的文件：交给托盘放进剪贴板（见模块说明）。没有托盘时不放（告诉控制端放好了，别让它等）
+/// 控制端复制的文件：交给托盘放进剪贴板（见模块说明）。没有托盘时告诉控制端无法粘贴
 pub fn place(offer: RemoteOffer) {
     let key = offer.key();
     let Some(conn) = tray() else {
         debug!("no tray to put the controller's files on the clipboard");
-        return offer.ready();
+        return offer.unavailable();
     };
     let items = offer.items().to_vec();
     {
         let mut offers = agent().offers.lock().unwrap();
         offers.retain(|(k, _)| *k != key);
         offers.push((key, offer.clone()));
-        while offers.len() > KEEP_OFFERS {
-            offers.remove(0);
+        // 正在落盘的文件不属于剪贴板历史，不能被新的复制动作挤掉。
+        if offers.iter().filter(|(_, o)| !o.is_download()).count() > KEEP_OFFERS
+            && let Some(i) = offers.iter().position(|(_, o)| !o.is_download())
+        {
+            offers.remove(i);
         }
     }
     if !conn.send(Msg::Place { key, items }, Vec::new()) {
-        offer.ready();
+        offer.unavailable();
+    }
+}
+
+/// 首页设备卡片直传的文件必须由登录用户的托盘落盘，服务进程不能用 SYSTEM 身份写入用户目录。
+pub fn download(offer: RemoteOffer) -> bool {
+    let key = offer.key();
+    let Some(conn) = tray() else {
+        debug!("no tray to save the controller's files to Downloads");
+        return false;
+    };
+    let items = offer.items().to_vec();
+    {
+        let mut offers = agent().offers.lock().unwrap();
+        offers.retain(|(k, _)| *k != key);
+        if offers.iter().filter(|(_, o)| o.is_download()).count() >= KEEP_OFFERS {
+            return false;
+        }
+        offers.push((key, offer.clone()));
+    }
+    offer.accepting_download();
+    if conn.send(Msg::Download { key, items }, Vec::new()) {
+        true
+    } else {
+        agent().offers.lock().unwrap().retain(|(k, _)| *k != key);
+        false
     }
 }
 
@@ -545,6 +580,14 @@ pub async fn serve() {
             let mut current = agent().conn.lock().unwrap();
             if current.as_ref().is_some_and(|x| Arc::ptr_eq(x, &conn)) {
                 *current = None;
+                agent().offers.lock().unwrap().retain(|(_, o)| {
+                    if o.is_download() {
+                        o.unavailable();
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
             agent().files.lock().unwrap().clear();
             debug!("the tray stopped handling clipboard files");
@@ -564,9 +607,12 @@ fn from_tray(conn: &Arc<Conn>, f: Frame) {
             .map(|(_, o)| o.clone())
     };
     match f.msg {
-        Msg::Ready { key } => {
+        Msg::Ready { key, failed } => {
             if let Some(o) = offer(key) {
-                o.ready();
+                if o.is_download() {
+                    agent().offers.lock().unwrap().retain(|(k, _)| *k != key);
+                }
+                if failed { o.unavailable() } else { o.ready() }
             }
         }
         Msg::RemoteList {
@@ -690,6 +736,16 @@ fn from_agent(conn: &Arc<Conn>, side: &Arc<TraySide>, f: Frame) {
             key,
             items,
         })),
+        Msg::Download { key, items } => {
+            let source = Arc::new(ProxySource {
+                conn: conn.clone(),
+                key,
+                items,
+            });
+            if !clipfiles::download_from_source(source.clone()) {
+                source.placed(false);
+            }
+        }
         Msg::Withdraw { key } => clipfiles::withdraw_key(key),
         Msg::ReadCopied { req } => {
             let conn = conn.clone();
@@ -862,8 +918,14 @@ impl Source for ProxySource {
         })
     }
 
-    fn ready(&self) {
-        self.conn.send(Msg::Ready { key: self.key }, Vec::new());
+    fn placed(&self, success: bool) {
+        self.conn.send(
+            Msg::Ready {
+                key: self.key,
+                failed: !success,
+            },
+            Vec::new(),
+        );
     }
 
     fn key(&self) -> u64 {

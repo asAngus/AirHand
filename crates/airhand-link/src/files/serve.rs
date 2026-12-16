@@ -39,9 +39,20 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) struct Local {
     next_clip: u32,
     offers: VecDeque<Arc<Offer>>,
+    // 设备卡片的传输独立于剪贴板。在收到最终回执或会话结束前保留这一批。
+    download: Option<(Arc<Offer>, watch::Sender<Option<bool>>)>,
     /// 最近一次取用的编号（必须递增，见 `airhand_proto::files`）
     last_fetch: Option<u32>,
     serving: HashMap<u32, Serving>,
+}
+
+impl Local {
+    fn find(&self, clip: u32) -> Option<&Arc<Offer>> {
+        self.offers
+            .iter()
+            .chain(self.download.iter().map(|(o, _)| o))
+            .find(|o| o.clip == clip)
+    }
 }
 
 /// 本端的一个公告
@@ -80,6 +91,7 @@ fn insert_offer(
     inner: &Arc<Inner>,
     provider: Arc<dyn Provider>,
     items: Vec<FileEntry>,
+    download: Option<watch::Sender<Option<bool>>>,
 ) -> Option<u32> {
     let mut l = inner.local.lock().unwrap();
     if inner.is_closed() {
@@ -87,17 +99,25 @@ fn insert_offer(
     }
     l.next_clip = l.next_clip.wrapping_add(1).max(1);
     let clip = l.next_clip;
-    l.offers.push_back(Arc::new(Offer {
+    let offer = Arc::new(Offer {
         clip,
         provider,
         items,
         relay_ok: OnceLock::new(),
         trees: Mutex::default(),
-    }));
+    });
+    if let Some(done) = download {
+        if l.download.is_some() {
+            return None;
+        }
+        l.download = Some((offer, done));
+        return Some(clip);
+    }
+    l.offers.push_back(offer);
     while l.offers.len() > KEEP_OFFERS {
         l.offers.pop_front();
     }
-    inner.pending.send_replace(Some(clip));
+    inner.ready.send_replace(super::ReadyState::Pending(clip));
     Some(clip)
 }
 
@@ -115,7 +135,7 @@ pub(super) fn offer(inner: &Arc<Inner>, provider: Arc<dyn Provider>, png: bool) 
     if items.is_empty() {
         return None;
     }
-    let clip = insert_offer(inner, provider, items.clone())?;
+    let clip = insert_offer(inner, provider, items.clone(), None)?;
     debug!(clip, items = items.len(), "offering clipboard files");
     inner.send(FileMsg::Offer { clip, items, png });
     Some(clip)
@@ -130,9 +150,59 @@ pub(super) fn offer_bytes(inner: &Arc<Inner>, name: &str, data: Bytes) -> Option
     }
     let provider = Arc::new(super::local::MemoryFile::new(name, data));
     let items = provider.items();
-    let clip = insert_offer(inner, provider, items)?;
+    let clip = insert_offer(inner, provider, items, None)?;
     debug!(clip, size, "offering clipboard bytes");
     Some((clip, size))
+}
+
+/// 发送一批文件并等接收端落盘。退出（包括 future 被取消）时撤销这一批的读取权限。
+pub(super) async fn download(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> bool {
+    struct Pending<'a>(&'a Inner, u32);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            let mut l = self.0.local.lock().unwrap();
+            if l.download.as_ref().is_some_and(|(o, _)| o.clip == self.1) {
+                l.download = None;
+            }
+        }
+    }
+    let items = provider.items();
+    // 控制消息有上限。拒绝超大清单，不能截短后报成功。
+    if items.is_empty()
+        || items.len() > MAX_OFFER
+        || encoded_len(&items) > airhand_proto::MAX_CONTROL_MSG / 2
+    {
+        return false;
+    }
+    let (tx, mut rx) = watch::channel(None);
+    let Some(clip) = insert_offer(inner, provider, items.clone(), Some(tx)) else {
+        return false;
+    };
+    let _pending = Pending(inner, clip);
+    // 不在队列恢复后补发过期的下载请求。
+    if !inner.peer.send(FileMsg::Download { clip, items }) {
+        return false;
+    }
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(15), rx.changed()).await,
+        Ok(Ok(()))
+    ) {
+        return false;
+    }
+    matches!(tokio::time::timeout(Duration::from_secs(3600), rx.wait_for(Option::is_some)).await,
+        Ok(Ok(result)) if *result == Some(true))
+}
+
+pub(super) fn download_status(inner: &Inner, clip: u32, saved: Option<bool>) {
+    let l = inner.local.lock().unwrap();
+    if let Some((offer, tx)) = &l.download
+        && offer.clip == clip
+    {
+        let pending = tx.borrow().is_none();
+        if pending {
+            tx.send_replace(saved);
+        }
+    }
 }
 
 fn encoded_len(items: &[FileEntry]) -> usize {
@@ -143,7 +213,7 @@ fn encoded_len(items: &[FileEntry]) -> usize {
 }
 
 pub(super) fn withdraw(inner: &Arc<Inner>) {
-    inner.pending.send_replace(None);
+    inner.ready.send_replace(super::ReadyState::Idle);
 }
 
 /// 在仍保留的公告里找允许这次列目录或读文件的顶层项。
@@ -157,11 +227,7 @@ fn find(
         return Err(FileError::Invalid);
     }
     let l = inner.local.lock().unwrap();
-    let offer = l
-        .offers
-        .iter()
-        .find(|o| o.clip == clip)
-        .ok_or(FileError::Expired)?;
+    let offer = l.find(clip).ok_or(FileError::Expired)?;
     if !offer
         .items
         .iter()
@@ -192,14 +258,7 @@ pub(super) fn list(
                 .await
                 .unwrap_or(Err(FileError::Io))
         };
-        if !inner
-            .local
-            .lock()
-            .unwrap()
-            .offers
-            .iter()
-            .any(|o| o.clip == clip)
-        {
+        if inner.local.lock().unwrap().find(clip).is_none() {
             return;
         }
         let msg = match tree {
@@ -352,7 +411,7 @@ pub(super) fn fetch(inner: &Arc<Inner>, req: Request) {
         let (cancel, cancel_rx) = watch::channel(false);
         // 拿着锁开任务、登记：任务结束时才删得掉自己（很快就结束的任务不会留下一个删不掉的登记）
         let mut l = inner.local.lock().unwrap();
-        if !l.offers.iter().any(|o| o.clip == req.clip) {
+        if l.find(req.clip).is_none() {
             return Err(FileError::Expired);
         }
         let task = inner
@@ -405,6 +464,7 @@ pub(super) fn close(inner: &Inner) {
         s.task.abort();
     }
     l.offers.clear();
+    l.download = None;
 }
 
 /// 一次取用为什么停下

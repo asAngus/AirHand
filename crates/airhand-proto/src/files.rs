@@ -189,6 +189,9 @@ pub enum FileMsg {
     Ready {
         #[n(0)]
         clip: u32,
+        /// 释放按键等待，但不要自动粘贴旧的剪贴板。旧客户端只发送 clip。
+        #[cbor(n(1), default, skip_if = "crate::session::is_false")]
+        failed: bool,
     },
     /// 取的一方：列出公告 `clip` 里的目录 `path`（第一段是公告里的一项）。`recursive`：整棵树；
     /// `cursor`：从第几项开始（第一页是 0，之后照抄上一页的 `next`）
@@ -258,6 +261,23 @@ pub enum FileMsg {
         #[n(1)]
         error: FileError,
     },
+    /// 明确拖到设备卡片的文件。只发给被控端，接收目录由被控端决定。
+    /// 保持在控制通道，旧版本会把未知的嵌套消息当成 Files(None) 忽略。
+    #[n(8)]
+    Download {
+        #[n(0)]
+        clip: u32,
+        #[n(1)]
+        items: Vec<FileEntry>,
+    },
+    /// None 表示已接单，Some 表示已结束，只有完整保存才回复 Some(true)。
+    #[n(9)]
+    DownloadStatus {
+        #[n(0)]
+        clip: u32,
+        #[n(1)]
+        saved: Option<bool>,
+    },
 }
 
 impl FileMsg {
@@ -265,7 +285,9 @@ impl FileMsg {
     pub fn lane(&self) -> SessionLane {
         match self {
             FileMsg::Offer { .. } | FileMsg::Listing { .. } => SessionLane::Bulk,
-            FileMsg::Ready { .. }
+            FileMsg::Download { .. }
+            | FileMsg::DownloadStatus { .. }
+            | FileMsg::Ready { .. }
             | FileMsg::List { .. }
             | FileMsg::Fetch { .. }
             | FileMsg::Credit { .. }
@@ -371,12 +393,27 @@ mod tests {
             target: None,
         };
         let msgs = [
+            FileMsg::Download {
+                clip: 4,
+                items: vec![entry.clone()],
+            },
+            FileMsg::DownloadStatus {
+                clip: 4,
+                saved: None,
+            },
+            FileMsg::DownloadStatus {
+                clip: 4,
+                saved: Some(true),
+            },
             FileMsg::Offer {
                 clip: 3,
                 items: vec![entry.clone()],
                 png: false,
             },
-            FileMsg::Ready { clip: 3 },
+            FileMsg::Ready {
+                clip: 3,
+                failed: true,
+            },
             FileMsg::List {
                 req: 1,
                 clip: 3,
@@ -420,6 +457,32 @@ mod tests {
                 _ => assert_eq!(lane, SessionLane::Control),
             }
         }
+    }
+
+    #[test]
+    fn ready_is_compatible_with_legacy_peers() {
+        #[derive(Encode, Decode)]
+        enum Old {
+            #[n(1)]
+            Ready {
+                #[n(0)]
+                clip: u32,
+            },
+        }
+        let wire = minicbor::to_vec(Old::Ready { clip: 5 }).unwrap();
+        let ok = FileMsg::Ready {
+            clip: 5,
+            failed: false,
+        };
+        assert_eq!(minicbor::decode::<FileMsg>(&wire).unwrap(), ok);
+        assert_eq!(minicbor::to_vec(ok).unwrap(), wire);
+        let failed = minicbor::to_vec(FileMsg::Ready {
+            clip: 7,
+            failed: true,
+        })
+        .unwrap();
+        let Old::Ready { clip } = minicbor::decode(&failed).unwrap();
+        assert_eq!(clip, 7);
     }
 
     #[test]

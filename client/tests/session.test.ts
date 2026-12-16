@@ -12,6 +12,7 @@ import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
 import { RemoteInput } from "../src/lib/input.ts";
 import { LocalCursor } from "../src/lib/cursor.ts";
 import { sameDevice } from "../src/lib/devices.ts";
+import { extractPastePayload } from "../src/lib/files.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
@@ -47,7 +48,7 @@ function fakePopout(w: number, h: number) {
 
 // Load the actual session class with browser/backend dependencies replaced by
 // small fakes. This tests delivery ordering without a WebView or network.
-function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboard: boolean) => Promise<any>) {
+function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboard: boolean) => Promise<any>, apiKind = "desktop") {
   const source = fs.readFileSync(new URL("../src/lib/session.ts", import.meta.url), "utf8")
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
   const js = stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nglobalThis.RemoteSession = RemoteSession;";
@@ -56,8 +57,9 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
   const calls: any[] = [];
   const timers: (() => void)[] = [];
   const storeState: any = { enhance: "off", decoders: ["h264"], softwareCursor: false };
-  const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt, oriented,
+  const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, TextEncoder, ConnectionAttempt, oriented,
     fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
+    extractPastePayload,
     codecUsable: () => true, bestCodec: () => "h264",
     RECOVERS: { captureRecovered: "captureFailed", audioRecovered: "audioFailed" },
     store: { get: () => storeState },
@@ -71,6 +73,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
     },
     toProblem: (e: any) => e,
     api: {
+      kind: apiKind,
       connect: (c: any, o: any, _view: any, onEvent: any, clipboard: boolean) => {
         sink = onEvent;
         return connect ? connect(c, o.resume, o, clipboard) : new Promise(res => { resolve = res; });
@@ -121,6 +124,166 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
   };
   return { session, create, calls, timers, store: storeState, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
 }
+
+/** 已连上且主画面可操作的文件拖放测试会话。 */
+function fileDropHarness(platform = "windows") {
+  const h = sessionHarness();
+  const s = h.create("desktop");
+  Object.assign(s, {
+    state: "live", sid: 7, disposed: false, clipboardSync: true,
+    foreground: true, interactive: true, hostPlatform: platform,
+    shown: [0], displays: [{ index: 0, name: "main", width: 800, height: 600 }],
+  });
+  Object.assign(s.canvases[0].style, { left: "0px", top: "0px", width: "800px", height: "600px" });
+  s.canvases[0].getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 });
+  s.setMouseMode("auto");
+  const inputs: any[][] = [];
+  let focused = 0;
+  s.focus = () => { focused++; };
+  s.enqueue = (events: any[]) => inputs.push(plain(events));
+  assert.equal(s.canDropFilesAt(400, 300), true);
+  return { h, s, inputs, focused: () => focused };
+}
+
+test("网页版粘贴快捷键先同步本次文字或文件，文件未就绪时取消粘贴", async () => {
+  const h = sessionHarness(undefined, "web");
+  const s = h.create("desktop");
+  Object.assign(s, { state: "live", sid: 7, disposed: false, clipboardSync: true });
+  const commands: any[] = [];
+  s.link.command = async (command: any) => { commands.push(plain(command)); };
+
+  let prevented = 0;
+  const textResult = s.input.onPaste({
+    clipboardData: { items: [], types: ["text/plain"], getData: () => "刚复制的文字" },
+    preventDefault: () => { prevented++; },
+  });
+  assert.equal(await textResult, true);
+  assert.deepEqual(commands, [{ cmd: "clipboard", sid: 7, text: "刚复制的文字" }]);
+  assert.equal(prevented, 1);
+
+  const file = { name: "报告.txt", type: "text/plain", size: 12, lastModified: 1 };
+  const offered: any[] = [];
+  s.link.offerFiles = async (sid: number, files: any, waitReady: boolean) => {
+    offered.push({ sid, items: plain(files.items()), waitReady });
+    return false;
+  };
+  const fileResult = s.input.onPaste({
+    clipboardData: {
+      items: [{ kind: "file", webkitGetAsEntry: () => null, getAsFile: () => file }],
+      types: ["Files", "text/uri-list"],
+      getData: () => "",
+    },
+    preventDefault: () => { prevented++; },
+  });
+  assert.equal(await fileResult, false);
+  assert.deepEqual(offered, [{
+    sid: 7,
+    items: [{ path: ["报告.txt"], kind: "file", size: 12, mtime: 1 }],
+    waitReady: true,
+  }]);
+  assert.equal(prevented, 2);
+});
+
+test("文件只在当前可控的远程画面内拖放，并按远端平台点击后粘贴", async () => {
+  for (const [platform, paste] of [["windows", "ControlLeft"], ["mac", "MetaLeft"]]) {
+    const { s, inputs, focused } = fileDropHarness(platform);
+    const offered: any[] = [];
+    s.link.offerFiles = async (sid: number, files: any, waitReady: boolean) => {
+      offered.push({ sid, files, waitReady });
+      return true;
+    };
+    const files = { tag: platform };
+    assert.equal(await s.dropAndPaste({ files }, 400, 300), "pasted");
+    assert.deepEqual(offered, [{ sid: 7, files, waitReady: true }]);
+    assert.equal(focused(), 1);
+    assert.deepEqual(inputs[0], [
+      { type: "mouseMove", x: 0.5, y: 0.5, stream: 0 },
+      { type: "mouseButton", button: "left", down: true },
+      { type: "mouseButton", button: "left", down: false },
+    ]);
+    assert.deepEqual(inputs[1].map((e) => [e.code, e.down]), [
+      [paste, true], ["KeyV", true], ["KeyV", false], [paste, false],
+    ]);
+  }
+
+  const { s, inputs } = fileDropHarness();
+  let offers = 0;
+  s.link.offerFiles = async () => { offers++; return true; };
+  assert.equal(s.canDropFilesAt(900, 300), false);
+  assert.equal(await s.dropAndPaste({ files: {} }, 900, 300), "none");
+  s.mode = "viewOnly";
+  assert.equal(await s.dropAndPaste({ files: {} }, 400, 300), "none");
+  assert.equal(offers, 0);
+  assert.deepEqual(inputs, []);
+});
+
+test("文件公告等待期间状态或目标变化后不再点击粘贴，后一次拖放会取代前一次", async () => {
+  const invalidations: [string, (s: any) => void][] = [
+    ["会话", (s) => { s.sid = 8; }],
+    ["视图", (s) => { s.interactive = false; }],
+    ["剪贴板", (s) => { s.clipboardSync = false; }],
+    ["只读", (s) => { s.mode = "viewOnly"; }],
+    ["显示器", (s) => { s.shown[0] = 1; }],
+  ];
+  for (const [name, invalidate] of invalidations) {
+    const { s, inputs } = fileDropHarness();
+    let ready: (v: boolean) => void = () => {};
+    s.link.offerFiles = () => new Promise<boolean>((resolve) => { ready = resolve; });
+    const dropped = s.dropAndPaste({ files: { name } }, 400, 300);
+    invalidate(s);
+    ready(true);
+    assert.equal(await dropped, "offered", name);
+    assert.deepEqual(inputs, [], name);
+  }
+
+  const { s, inputs } = fileDropHarness();
+  const ready: ((v: boolean) => void)[] = [];
+  s.link.offerFiles = () => new Promise<boolean>((resolve) => ready.push(resolve));
+  const first = s.dropAndPaste({ files: { name: "first" } }, 400, 300);
+  const second = s.dropAndPaste({ files: { name: "second" } }, 400, 300);
+  ready[0](true);
+  assert.equal(await first, "none");
+  assert.deepEqual(inputs, []);
+  ready[1](true);
+  assert.equal(await second, "pasted");
+  assert.equal(inputs.length, 2);
+});
+
+test("原生窗口拖放跳过遮挡区域，未确认或切走后不自动粘贴", async () => {
+  const { s, inputs } = fileDropHarness();
+  const paths = ["/tmp/报告.pdf"];
+  let count = 0;
+  s.link.offerPaths = async () => { count++; return false; };
+  s.screen.ownerDocument = { elementFromPoint: () => null };
+  s.screen.contains = () => false;
+  assert.equal(await s.dropAndPaste({ paths }, 100, 100), "none");
+  assert.equal(count, 0);
+  s.screen.contains = () => true;
+  assert.equal(await s.dropAndPaste({ paths }, 100, 100), "unconfirmed");
+  assert.equal(count, 1);
+  s.link.offerPaths = async () => true;
+  const drop = s.dropAndPaste({ paths }, 100, 100);
+  s.setClipboardSync(false);
+  s.setClipboardSync(true);
+  assert.equal(await drop, "none");
+  assert.deepEqual(inputs, []);
+});
+
+test("游戏模式和手机主机只公告文件，不发送自动点击或粘贴", async () => {
+  for (const [name, change] of [
+    ["游戏模式", (s: any) => { s.setMouseMode("game"); }],
+    ["Android", (s: any) => { s.hostPlatform = "android"; }],
+    ["iOS", (s: any) => { s.hostPlatform = "ios"; }],
+  ] as const) {
+    const { s, inputs } = fileDropHarness();
+    change(s);
+    const waits: boolean[] = [];
+    s.link.offerFiles = async (_sid: number, _files: any, waitReady: boolean) => { waits.push(waitReady); return false; };
+    assert.equal(await s.dropAndPaste({ files: {} }, 400, 300), "offered", name);
+    assert.deepEqual(waits, [false], name);
+    assert.deepEqual(inputs, [], name);
+  }
+});
 
 test("文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8", () => {
   const { session } = sessionHarness();

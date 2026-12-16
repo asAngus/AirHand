@@ -394,6 +394,14 @@ Images are sent as lossless PNGs (up to 32 MiB encoded, 16,384 pixels per side a
 
 While clipboard sync is on (the clipboard button in the toolbar, on by default), files and folders can be copied and pasted too, in both directions: copy them on this computer and paste in the remote file manager, or copy them over there and paste here.
 
+**Save to Downloads from Home.** Drop files onto a paired computer in the device list. On desktop and web, you can also copy files, focus the device name with Tab, then press Ctrl+V (⌘V on Mac). The receiving computer must support this feature. Airhand uses an existing desktop session with control permission or opens a temporary one and disconnects when done. Normal access and lock-on-disconnect settings apply. Offline transfers are never queued.
+
+The receiver numbers duplicate names and skips symbolic links inside folders. Airhand reports success once the receiver confirms the entire batch. Completed items remain if the transfer stops, so check Downloads before retrying.
+
+**Copy and paste.** Use Ctrl+C and Ctrl+V on the remote screen (⌘C and ⌘V on a Mac). When controlling a Mac, you can swap Ctrl and Command in the keyboard menu. The HarmonyOS floating keyboard selects the shortcut for the remote platform. Its phone clipboard button sends local text.
+
+**Drag files to a remote computer.** Open the destination folder on the remote screen, then drop local files onto empty space in that folder or on the remote desktop. Airhand waits for the remote clipboard to be ready, clicks the drop location and sends the paste shortcut. Check the remote file manager for progress or name conflicts. View-only sessions block transfers. The desktop and web clients also accept folders. On HarmonyOS, drag up to 64 local files with distinct names from Files or Gallery.
+
 - Copying only sends a list; the transfer starts when you paste, and the progress bar and Cancel button are the pasting file manager's own. Nothing is transferred if you copy and never paste
 - While the two ends have a direct path (see [How it works → Direct path](architecture.md#direct-path)) any size goes. When everything has to go through the relay server, one paste is limited to what the server allows (50 MiB by default, see `AIRHAND_MAX_FILE_SIZE` in the deployment guide), and you're told when it's over
 - Files changed after you copied them can't be transferred: copy them again

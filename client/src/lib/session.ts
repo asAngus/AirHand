@@ -28,6 +28,7 @@ import {
   type AppWindow,
   type ApplicationState,
   type Command,
+  type DeviceFiles,
   type DisplayInfo,
   type InputEvent,
   type MouseMode,
@@ -85,6 +86,8 @@ export type ScaleMode = (typeof SCALE_MODES)[number];
 export const ZOOM_LEVELS = [0.5, 0.75, 1.5, 2, 2.5, 3, 3.5, 4] as const;
 const MIN_ZOOM = ZOOM_LEVELS[0];
 const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+/** 与 airhand_proto::session::MAX_CLIPBOARD_TEXT 相同，按 UTF-8 字节检查。 */
+const MAX_CLIPBOARD_TEXT = 1 << 20;
 
 export interface Stats {
   fps: number;
@@ -351,6 +354,8 @@ export class RemoteSession implements GamepadTarget {
 
   // 输入
   private interactive = false;
+  /** 最新一次拖放。较早的异步确认回来后不能再点击或粘贴。 */
+  private fileDropSeq = 0;
   private menuOpen = false;
   private grabKey = "0:";
   private grabLabel: string | null = null;
@@ -505,18 +510,32 @@ export class RemoteSession implements GamepadTarget {
       this.onInputSettingsChange?.(this);
     };
     input.onFocusChange = () => this.syncKeyboardGrab();
-    // 网页版：在画面上按粘贴键时，浏览器给的剪贴板里有图片或文件就先发给对方（见 files.ts），粘贴键随后才发。
+    // 网页版：在画面上按粘贴键时，先把这次 paste 事件里的文字、图片或文件发给对方，粘贴键随后才发。
+    // 这样不依赖浏览器是否允许后台轮询剪贴板，也不会在文件公告失败时粘贴远端原来的内容。
     // 桌面版的本机剪贴板由 Rust 端自己同步
     if (api.kind === "web") {
       input.onPaste = (e) => {
         if (this.sid === null || !this.clipboardSync) return;
+        const sid = this.sid;
         const { files, image } = extractPastePayload(e.clipboardData);
         if (image) {
           e.preventDefault();
           return this.offerImageFile(image);
-        } else if (files && this.offerFiles(files)) {
-          e.preventDefault();
         }
+        if (files) {
+          e.preventDefault();
+          return this.link.offerFiles(sid, files, true).then((ready) => ready, (error) => {
+            this.notice = { kind: "filesUnsupported" };
+            console.warn("can't offer the pasted files", error);
+            this.emit();
+            return false;
+          });
+        }
+        const text = e.clipboardData?.getData("text/plain") ?? "";
+        if (!text) return;
+        e.preventDefault();
+        if (new TextEncoder().encode(text).length > MAX_CLIPBOARD_TEXT) return false;
+        return this.link.command({ cmd: "clipboard", sid, text }).then(() => true, () => false);
       };
     }
     return input;
@@ -1515,6 +1534,7 @@ export class RemoteSession implements GamepadTarget {
     const wasInactiveVideo = !!this.inactiveVideo;
     const wasGridVideo = !!this.gridVideo;
     const was = this.foreground;
+    if (!v) this.fileDropSeq++;
     this.foreground = v;
     this.inactiveVideo = was && !v && this.mainVideo === "background" && this.hostEl != null;
     if (v) this.gridVideo = false;
@@ -1711,6 +1731,7 @@ export class RemoteSession implements GamepadTarget {
     if (this.interactive === v) return;
     // 主画面仍可放大、滚动、增强；仅关闭发往对方的输入。
     const wasGridVideo = !!this.gridVideo;
+    if (!v) this.fileDropSeq++;
     this.interactive = v;
     this.gridVideo = !v && this.mainVideo === "active" && !this.foreground && this.hostEl !== null;
     if (v) this.gridVideo = false;
@@ -2017,6 +2038,7 @@ export class RemoteSession implements GamepadTarget {
 
   private applyViewOnly(on: boolean) {
     if (on === this.viewOnly) return;
+    if (on) this.fileDropSeq++;
     this.mode = on ? "viewOnly" : "desktop";
     if (on) {
       for (const input of this.inputs) input.reset();
@@ -2044,6 +2066,7 @@ export class RemoteSession implements GamepadTarget {
 
   setClipboardSync(v: boolean) {
     if (this.viewOnly) return;
+    if (!v) this.fileDropSeq++;
     this.clipboardSync = v;
     if (this.sid !== null) this.command({ cmd: "clipboardSync", sid: this.sid, enabled: v });
     this.emit();
@@ -2093,31 +2116,59 @@ export class RemoteSession implements GamepadTarget {
     return true;
   }
 
-  /** 拖放到画面某一点：等对方剪贴板就绪后自动点击该位置并粘贴到目标目录 */
+  async saveToDownloads(batch: DeviceFiles): Promise<boolean> {
+    if (this.mode !== "desktop" || this.sid === null || this.state !== "live" || this.disposed) return false;
+    return this.link.saveToDownloads(this.sid, batch);
+  }
+
+  /** 原生拖放事件来自整个窗口。只允许文件落在当前会话可见的画布上。 */
+  private dropHit(x: number, y: number) {
+    if (this.state !== "live" || this.sid === null || this.disposed || this.viewOnly || !this.clipboardSync
+      || !this.foreground || !this.interactive || this.menuOpen || store.get().confirm || this.application) return null;
+    const doc = this.screen.ownerDocument;
+    if (doc && !this.screen.contains(doc.elementFromPoint(x, y))) return null;
+    return this.hitCanvas(x, y);
+  }
+
+  canDropFilesAt(x: number, y: number): boolean {
+    return this.dropHit(x, y) !== null;
+  }
+
+  /** 等待本次文件公告就绪，再点击松手位置并粘贴。 */
   async dropAndPaste(
     target: { paths: string[] } | { files: LocalFiles },
-    clientX?: number,
-    clientY?: number,
-  ): Promise<"pasted" | "offered" | "none"> {
-    if (this.viewOnly || this.sid === null || !this.clipboardSync) return "none";
+    clientX: number,
+    clientY: number,
+  ): Promise<"pasted" | "offered" | "unconfirmed" | "none"> {
+    const hit = this.dropHit(clientX, clientY);
+    if (!hit || this.sid === null) return "none";
     if ("paths" in target && (target.paths.length === 0 || !this.link.offerPaths)) return "none";
-    const hit = clientX != null && clientY != null ? this.hitCanvas(clientX, clientY) : null;
-    const canAutoPaste = () => this.state === "live" && this.interactive && this.mouseMode !== "game";
-    const waitReady = hit !== null && canAutoPaste();
+    const seq = ++this.fileDropSeq;
+    const sid = this.sid;
+    const canvas = this.canvases[hit.stream];
+    const display = this.shown[hit.stream];
+    const canAutoPaste = () => {
+      if (seq !== this.fileDropSeq || this.sid !== sid || this.mouseMode === "game"
+        || this.hostPlatform === null || this.hostPlatform === "android" || this.hostPlatform === "ios"
+        || this.canvases[hit.stream] !== canvas || this.shown[hit.stream] !== display) return false;
+      const current = this.dropHit(clientX, clientY);
+      return current !== null && current.stream === hit.stream && current.x === hit.x && current.y === hit.y;
+    };
+    const waitReady = canAutoPaste();
     let ready = false;
     try {
       ready = "paths" in target
-        ? await this.link.offerPaths!(this.sid, target.paths, waitReady)
-        : await this.link.offerFiles(this.sid, target.files, waitReady);
+        ? await this.link.offerPaths!(sid, target.paths, waitReady)
+        : await this.link.offerFiles(sid, target.files, waitReady);
     } catch (e) {
       this.notice = { kind: "filesUnsupported" };
       console.warn("can't offer the dropped files", e);
       this.emit();
       return "none";
     }
-    if (!waitReady || !ready || hit === null || !canAutoPaste() || this.sid === null) {
-      return "offered";
-    }
+    if (seq !== this.fileDropSeq) return "none";
+    if (waitReady && !ready) return "unconfirmed";
+    if (!waitReady || !canAutoPaste()) return "offered";
     this.focus();
     this.enqueue(
       [
@@ -2128,9 +2179,8 @@ export class RemoteSession implements GamepadTarget {
       true,
     );
     await new Promise<void>((r) => setTimeout(r, 80));
-    if (this.state === "live" && this.sid !== null) {
-      this.sendCombo(this.hostPlatform === "mac" ? ["MetaLeft", "KeyV"] : ["ControlLeft", "KeyV"]);
-    }
+    if (!canAutoPaste()) return "offered";
+    this.sendCombo(this.hostPlatform === "mac" ? ["MetaLeft", "KeyV"] : ["ControlLeft", "KeyV"]);
     return "pasted";
   }
 
@@ -2284,6 +2334,7 @@ export class RemoteSession implements GamepadTarget {
 
   setMenuOpen(open: boolean) {
     if (this.menuOpen === open) return;
+    if (open) this.fileDropSeq++;
     this.menuOpen = open;
     this.syncKeyboardGrab();
   }

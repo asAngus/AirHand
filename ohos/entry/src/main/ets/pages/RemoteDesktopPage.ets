@@ -1,3 +1,5 @@
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { closeDrop, DROP_TYPES, openDrop } from '../utils/FileDrop';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { inputMethod } from '@kit.IMEKit';
@@ -97,6 +99,9 @@ struct RemoteDesktopPage {
   @State viewPanX: number = 0;
   @State viewPanY: number = 0;
 
+  @State dropHover: boolean = false;
+  @State dropBusy: boolean = false;
+  private dropGeneration: number = 0;
   private surfaceLoaded: boolean = false;
   private lastSurfW: number = 0;
   private lastSurfH: number = 0;
@@ -181,6 +186,7 @@ struct RemoteDesktopPage {
       if (next?.phase !== 'live' || next.sid !== this.session?.sid || next.handle !== this.session?.handle) {
         this.cancelPadInput();
       }
+      if (!next || next.phase !== 'live' || next.viewOnly || next.mouseLocked) this.cancelDrop();
       this.session = next;
       this.syncSurfaceRect();
     });
@@ -196,10 +202,12 @@ struct RemoteDesktopPage {
   }
 
   onPageHide(): void {
+    this.cancelDrop();
     this.cancelPadInput();
   }
 
   aboutToDisappear(): void {
+    this.cancelDrop();
     this.cancelPadInput();
     this.cancelLongTimer();
     if (this.gDragging) {
@@ -881,6 +889,92 @@ struct RemoteDesktopPage {
     };
   }
 
+  private cancelDrop(): void {
+    this.dropGeneration++;
+    this.dropHover = false;
+    this.dropBusy = false;
+  }
+
+  private canDropOn(sess: ActiveSessionSnapshot | null): boolean {
+    return !!sess && sess.kind === 'desktop' && sess.phase === 'live' && sess.handle > 0 && sess.sid >= 0 &&
+      !sess.viewOnly && !sess.mouseLocked && this.surfaceLoaded &&
+      (sess.platform === 'windows' || sess.platform === 'mac' || sess.platform === 'linux');
+  }
+
+  private dropPoint(event: DragEvent): NormalizedPoint | null {
+    if (this.dropBusy || !this.canDropOn(this.ctl.getSession())) return null;
+    const x = event.getWindowX();
+    const y = event.getWindowY();
+    const r = this.computeVideoFrameRect();
+    if (!(x >= r.left && x < r.left + r.w && y >= r.top && y < r.top + r.h)) return null;
+    return this.toNormalized(x - this.rootOffsetX, y - this.rootOffsetY);
+  }
+
+  private dragOver(event: DragEvent): void {
+    this.dropHover = this.dropPoint(event) !== null;
+    event.dragBehavior = DragBehavior.COPY;
+    event.setResult(this.dropHover ? DragResult.DROP_ENABLED : DragResult.DROP_DISABLED);
+  }
+
+  private dropNotice(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message });
+    } catch (_) {
+      // 关闭会话时页面可能已销毁。
+    }
+  }
+
+  private async dropOnDesktop(event: DragEvent): Promise<void> {
+    this.dropHover = false;
+    const sess = this.ctl.getSession();
+    const point = this.dropPoint(event);
+    if (!sess || !point) {
+      event.setResult(DragResult.DRAG_FAILED);
+      return;
+    }
+    const handles: fs.File[] = [];
+    const id = ++this.dropGeneration;
+    const handle = sess.handle;
+    const sid = sess.sid;
+    const display = sess.hello?.current;
+    const platform = sess.platform;
+    const stillHere = (): boolean => id === this.dropGeneration && this.ctl.getSession() === sess &&
+      this.canDropOn(sess) && sess.handle === handle && sess.sid === sid && sess.platform === platform && sess.hello?.current === display;
+    this.dropBusy = true;
+    let accepted = false;
+    try {
+      const files = openDrop(event, handles);
+      event.dragBehavior = DragBehavior.COPY;
+      event.setResult(DragResult.DRAG_SUCCESSFUL);
+      accepted = true;
+      const ready = await this.ctl.dropFiles(handle, sid, files);
+      if (!stillHere()) return;
+      if (!ready) {
+        this.dropNotice('远端未确认文件就绪，未自动粘贴');
+        return;
+      }
+      this.syncCursor(point.x, point.y);
+      this.ctl.sendInput([
+        InputBuilder.mouseMove(point.x, point.y),
+        InputBuilder.mouseButton('left', true),
+        InputBuilder.mouseButton('left', false),
+      ]);
+      await new Promise<void>((resolve) => { setTimeout(resolve, 80); });
+      if (!stillHere()) return;
+      this.ctl.sendInput(InputBuilder.chord([sess.platform === 'mac' ? 'MetaLeft' : 'ControlLeft', 'KeyV']));
+      this.dropNotice(`已请求远端粘贴 ${files.length} 个文件`);
+    } catch (e) {
+      if (!accepted) event.setResult(DragResult.DRAG_FAILED);
+      if (stillHere()) {
+        const reason = (e as Error).message || '无法读取文件';
+        this.dropNotice(`拖放失败：${reason}`);
+      }
+    } finally {
+      closeDrop(handles);
+      if (id === this.dropGeneration) this.dropBusy = false;
+    }
+  }
+
   private cancelLongTimer(): void {
     if (this.gLongTimer >= 0) {
       clearTimeout(this.gLongTimer);
@@ -1198,13 +1292,55 @@ struct RemoteDesktopPage {
     promptAction.showToast({ message: `编码已切换为 ${next.toUpperCase()}` });
   }
 
+  private canSendShortcut(): boolean {
+    const sess = this.session;
+    return !!sess && sess.kind === 'desktop' && sess.phase === 'live' && !sess.viewOnly;
+  }
+
+  private shortcutModifier(): string {
+    return this.session?.platform === 'mac' ? 'MetaLeft' : 'ControlLeft';
+  }
+
+  private shortcutLabel(key: string): string {
+    return `${this.session?.platform === 'mac' ? 'Cmd' : 'Ctrl'}+${key}`;
+  }
+
+  private sendRemoteShortcut(key: string): boolean {
+    if (!this.canSendShortcut()) return false;
+    this.ctl.sendInput(InputBuilder.chord([this.shortcutModifier(), `Key${key}`]));
+    return true;
+  }
+
+  private copyRemoteSelection(): void {
+    if (!this.sendRemoteShortcut('C')) {
+      promptAction.showToast({ message: '当前会话不能复制' });
+    }
+  }
+
+  private pasteRemoteClipboard(): void {
+    if (!this.sendRemoteShortcut('V')) {
+      promptAction.showToast({ message: '当前会话不能粘贴' });
+    }
+  }
+
   private pastePhoneClipboard(): void {
+    const sess = this.session;
+    if (!this.canSendShortcut() || !sess) {
+      promptAction.showToast({ message: '当前会话不能粘贴' });
+      return;
+    }
+    const handle = sess.handle;
+    const sid = sess.sid;
     pasteboard.getSystemPasteboard().getData().then((data: pasteboard.PasteData) => {
+      const current = this.session;
+      if (!current || current.handle !== handle || current.sid !== sid || !this.canSendShortcut()) return;
       const txt = data.getPrimaryText();
       if (txt && txt.length > 0) {
         this.ctl.sendClipboardText(txt);
-        this.ctl.sendInput([InputBuilder.text(txt)]);
-        promptAction.showToast({ message: '已发送手机剪贴板内容' });
+        this.sendRemoteShortcut('V');
+        promptAction.showToast({ message: '已粘贴手机剪贴板文字' });
+      } else {
+        promptAction.showToast({ message: '手机剪贴板没有文字，文件请拖到远程画面' });
       }
     }).catch(() => {
       promptAction.showToast({ message: '读取剪贴板失败或为空' });
@@ -1234,12 +1370,12 @@ struct RemoteDesktopPage {
       Text('→').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
         .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ArrowRight'])))
-      Text('Ctrl+C').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+      Text(this.shortcutLabel('C')).fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyC'])))
-      Text('Ctrl+V').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
+        .onClick(() => this.copyRemoteSelection())
+      Text(this.shortcutLabel('V')).fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyV'])))
+        .onClick(() => this.pasteRemoteClipboard())
       Text('粘贴').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
         .onClick(() => this.pastePhoneClipboard())
@@ -1317,6 +1453,7 @@ struct RemoteDesktopPage {
             this.ctl.attachSurface(sid);
           })
           .onDestroy(() => {
+            this.cancelDrop();
             this.surfaceLoaded = false;
             this.ctl.detachSurface();
           })
@@ -1359,13 +1496,33 @@ struct RemoteDesktopPage {
           this.clampPadPos(this.padX, this.padY);
         }
       })
-      .onTouch((ev: TouchEvent) => this.handleTouchEvent(ev))
+      .allowDrop(DROP_TYPES)
+      .onDragEnter((event: DragEvent) => this.dragOver(event))
+      .onDragMove((event: DragEvent) => this.dragOver(event))
+      .onDragLeave(() => { this.dropHover = false; })
+      .onDrop((event: DragEvent) => { this.dropOnDesktop(event); })
+      .onTouch((ev: TouchEvent) => {
+        if (this.dropBusy && ev.type === TouchType.Down) this.cancelDrop();
+        this.handleTouchEvent(ev);
+      })
       .onKeyEvent((ev: KeyEvent) => {
         const w3c = mapOhosKeyCodeToW3c(ev.keyCode);
-        if (w3c) {
+        if (w3c && this.canSendShortcut()) {
           this.ctl.sendInput([InputBuilder.key(w3c, ev.type === KeyType.Down)]);
         }
       })
+
+      if (this.dropHover || this.dropBusy) {
+        Text(this.dropBusy ? '正在等待远端接收文件…' : '松开，在远程桌面或当前文件夹粘贴')
+          .fontSize(15)
+          .fontColor('#FFFFFF')
+          .padding({ left: 18, right: 18, top: 10, bottom: 10 })
+          .backgroundColor('#E6222A3A')
+          .borderRadius(12)
+          .position({ x: '50%', y: '50%' })
+          .translate({ x: '-50%', y: '-50%' })
+          .hitTestBehavior(HitTestMode.None)
+      }
 
       // 状态条（断开/重连提示）
       if (this.session && this.session.phase !== 'live') {
@@ -1594,10 +1751,10 @@ struct RemoteDesktopPage {
                   .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Enter'])))
                 Button('退格').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
                   .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Backspace'])))
-                Button('Ctrl+C').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyC'])))
-                Button('Ctrl+V').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyV'])))
+                Button(this.shortcutLabel('C')).height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
+                  .onClick(() => this.copyRemoteSelection())
+                Button(this.shortcutLabel('V')).height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
+                  .onClick(() => this.pasteRemoteClipboard())
                 Button('Win/Cmd').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
                   .onClick(() => this.ctl.sendInput(InputBuilder.chord(['MetaLeft'])))
                 Button('Ctrl+Alt+Del').height(26).fontSize(11).backgroundColor('#38232A').fontColor('#FF9AA2')
@@ -2030,10 +2187,10 @@ struct RemoteDesktopPage {
                 .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Enter'])))
               Button('退格').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
                 .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Backspace'])))
-              Button('Ctrl+C').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyC'])))
-              Button('Ctrl+V').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'KeyV'])))
+              Button(this.shortcutLabel('C')).height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
+                .onClick(() => this.copyRemoteSelection())
+              Button(this.shortcutLabel('V')).height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
+                .onClick(() => this.pasteRemoteClipboard())
               Button('粘贴剪贴板').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
                 .onClick(() => this.pastePhoneClipboard())
             }

@@ -74,6 +74,8 @@ const ESC_HOLD_MS = 1000;
  * （例如刚解除就又要锁定，浏览器还不让）
  */
 const LOCK_RETRY_MS = 500;
+/** 文件公告最多等远端 15 秒确认，再留出消息回传余量。 */
+const PASTE_HOLD_MS = 17_000;
 
 /**
  * 这个键盘事件是哪个物理键（W3C `KeyboardEvent.code`），认不出时是空字符串。
@@ -125,7 +127,10 @@ export class RemoteInput {
   private scheduled = false;
   /** 异步 onPaste（如图片转码发送）期间暂缓发出后续输入，避免粘贴键先于图片到达 */
   private pasteHold = 0;
+  private pasteSequence = 0;
   private pasteTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 正在等 paste 事件确认的物理粘贴键。剪贴板准备失败时只撤掉这个键，修饰键仍按正常顺序释放。 */
+  private pasteKey: string | null = null;
   /** 上一批发出去的时刻（performance.now()） */
   private lastSent = -Infinity;
   private generation = 0;
@@ -187,9 +192,10 @@ export class RemoteInput {
   allowGame = true;
   /**
    * 粘贴键先让浏览器触发 paste 事件（网页版：里面可能有这里复制的文件，见 files.ts），这个键等它处理完再发。
+   * 返回 false 表示剪贴板没有在远端准备好，这次粘贴键不发送。
    * 不设置时粘贴键和别的键一样直接发（桌面版的剪贴板由 Rust 端自己同步）
    */
-  onPaste: ((e: ClipboardEvent) => Promise<unknown> | void) | null = null;
+  onPaste: ((e: ClipboardEvent) => Promise<boolean | void> | boolean | void) | null = null;
   /** 让对方释放了所有按键（对方也把手柄放回了原位）：会话据此把手柄现在的样子重新发一遍（见 gamepad.ts） */
   onReleaseAll: (() => void) | null = null;
 
@@ -284,6 +290,7 @@ export class RemoteInput {
     clearTimeout(this.pasteTimer);
     this.pasteTimer = undefined;
     this.pasteHold = 0;
+    this.pasteKey = null;
     this.scheduled = false;
     this.queue = [];
     this.pressed.clear();
@@ -303,9 +310,11 @@ export class RemoteInput {
   }
   dispose() { this.reset(); this.abort.abort(); }
   releaseAll() {
+    this.cancelPaste();
     clearTimeout(this.pasteTimer);
     this.pasteTimer = undefined;
     this.pasteHold = 0;
+    this.pasteKey = null;
     this.cancelEscHold();
     this.pressed.clear();
     this.swallowed.clear();
@@ -355,22 +364,32 @@ export class RemoteInput {
       this.timer = setTimeout(() => { if (gen === this.generation) this.flush(); }, wait);
     }
   }
-  private holdPaste(ms: number, p?: Promise<unknown>) {
-    const token = ++this.pasteHold;
+  private holdPaste(ms: number, p?: Promise<boolean | void>) {
+    const token = this.pasteHold = ++this.pasteSequence;
     clearTimeout(this.pasteTimer);
-    const done = () => {
+    const done = (send: boolean) => {
       if (this.pasteHold !== token) return;
+      if (!send || !this._interactive) this.cancelPaste();
       this.pasteHold = 0;
       clearTimeout(this.pasteTimer);
       this.pasteTimer = undefined;
+      this.pasteKey = null;
       if (this.queue.length && !this.scheduled && this.timer === undefined) {
         this.scheduled = true;
         const gen = this.generation;
         queueMicrotask(() => { if (gen === this.generation) this.flush(); });
       }
     };
-    this.pasteTimer = setTimeout(done, ms);
-    p?.then(done, done);
+    // 没有 paste 事件时保留原生快捷键。异步准备超时则撤销，不能粘贴旧内容。
+    this.pasteTimer = setTimeout(() => done(!p), ms);
+    p?.then((send) => done(send !== false), () => done(false));
+  }
+  private cancelPaste() {
+    if (this.pasteKey !== null) {
+      const code = this.pasteKey;
+      this.queue = this.queue.filter((event) => event.type !== "key" || event.code !== code);
+    }
+    this.pasteKey = null;
   }
   private flush() {
     this.scheduled = false;
@@ -640,7 +659,9 @@ export class RemoteInput {
       if (!this._interactive) return;
       const pending = this.onPaste?.(e);
       if (pending && typeof (pending as Promise<unknown>).then === "function") {
-        this.holdPaste(1000, pending as Promise<unknown>);
+        this.holdPaste(PASTE_HOLD_MS, Promise.resolve(pending));
+      } else if (pending === false) {
+        this.cancelPaste();
       }
     });
     on("keydown", e => {
@@ -652,8 +673,10 @@ export class RemoteInput {
       const code = physicalCode(e);
       if (!code) return;
       if (paste) {
+        this.cancelPaste();
         if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
         this.pressed.add(code);
+        this.pasteKey = code;
         this.holdPaste(0);
         this.enqueue([{ type: "key", code, down: true }], true);
         return;

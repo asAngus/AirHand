@@ -607,6 +607,29 @@ test("异步 onPaste（例如图片转码）完成前先暂缓发出粘贴键，
   input.dispose();
 });
 
+test("剪贴板准备失败时不把粘贴键发到远端", async () => {
+  const batches: any[][] = [];
+  const { canvas, fire } = fakeCanvas();
+  const input = new RemoteInput(canvas, () => true, events => batches.push(events));
+  input.interactive = true;
+  input.onPaste = async () => false;
+
+  fire("keydown", { code: "ControlLeft", ctrlKey: true });
+  await Promise.resolve();
+  batches.length = 0;
+  fire("keydown", { code: "KeyV", ctrlKey: true });
+  fire("paste", {});
+  fire("keyup", { code: "KeyV", ctrlKey: true });
+  fire("keyup", { code: "ControlLeft" });
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  assert.deepEqual(batches.flat(), [
+    { type: "key", code: "ControlLeft", down: false },
+  ]);
+  input.dispose();
+});
+
 test("handleNativeKey 转发系统快捷键并遵守 Ctrl/Command 互换与游戏模式快捷键", async () => {
   const { canvas } = fakeCanvas();
   const sent: { code: string; down: boolean }[] = [];
@@ -682,5 +705,42 @@ test("Mac 连 Windows 开启互换时 Command+A/C/V 映射为 Control+A/C/V", as
     await Promise.resolve();
     assert.deepEqual(sent.splice(0), ["ControlLeft+", `${key}+`, `${key}-`, "ControlLeft-"]);
   }
+  input.dispose();
+});
+
+test("等待粘贴确认期间失焦、超时或再次粘贴不会发出过期按键", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { canvas, fire } = fakeCanvas();
+  const sent: any[] = [];
+  const input = new RemoteInput(canvas, () => true, (events) => sent.push(...events));
+  input.interactive = true;
+  const replies: ((value: boolean) => void)[] = [];
+  input.onPaste = () => new Promise<boolean>((resolve) => replies.push(resolve));
+  const paste = () => {
+    fire("keydown", { code: "KeyV", ctrlKey: true });
+    fire("paste", {});
+    fire("keyup", { code: "KeyV", ctrlKey: true });
+  };
+  const sentV = () => sent.filter((e) => e.code === "KeyV").map((e) => e.down);
+  paste();
+  fire("blur", {});
+  await Promise.resolve();
+  assert.deepEqual(sentV(), []);
+  paste();
+  t.mock.timers.tick(18000);
+  await Promise.resolve();
+  assert.deepEqual(sentV(), []);
+  paste();
+  paste();
+  replies[0](true);
+  replies[1](true);
+  replies[2](false);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(sentV(), []);
+  replies[3](true);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(sentV(), [true, false]);
   input.dispose();
 });

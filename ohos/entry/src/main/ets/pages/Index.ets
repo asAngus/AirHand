@@ -1,5 +1,7 @@
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { promptAction, router } from '@kit.ArkUI';
 import { ActiveSessionSnapshot, AirhandController } from '../model/AirhandController';
+import { closeDrop, DROP_TYPES, openDrop } from '../utils/FileDrop';
 import {
   AppSettings,
   CodeHelper,
@@ -34,6 +36,8 @@ struct Index {
 
   @State renameTarget: SavedDevice | null = null;
   @State renameInput: string = '';
+  @State dropHoverKey: string = '';
+  @State dropBusyKey: string = '';
 
   aboutToAppear(): void {
     this.syncFromController();
@@ -43,6 +47,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.dropHoverKey = '';
     if (this.unsub) {
       this.unsub();
       this.unsub = null;
@@ -89,6 +94,50 @@ struct Index {
     const s = this.servers.find((x) => x.id === serverId);
     if (!s) return '中转';
     return s.name || s.address;
+  }
+
+  private deviceKey(device: SavedDevice): string {
+    return `${device.serverId}:${device.code}`;
+  }
+
+  private dragOverDevice(event: DragEvent, device: SavedDevice): void {
+    const key = this.deviceKey(device);
+    const enabled = this.dropBusyKey.length === 0;
+    this.dropHoverKey = enabled ? key : '';
+    event.dragBehavior = DragBehavior.COPY;
+    event.setResult(enabled ? DragResult.DROP_ENABLED : DragResult.DROP_DISABLED);
+  }
+
+  private async dropOnDevice(event: DragEvent, device: SavedDevice): Promise<void> {
+    const key = this.deviceKey(device);
+    this.dropHoverKey = '';
+    if (this.dropBusyKey.length > 0) {
+      event.setResult(DragResult.DRAG_FAILED);
+      promptAction.showToast({ message: '已有一批文件正在发送' });
+      return;
+    }
+    const handles: fs.File[] = [];
+    let accepted = false;
+    this.dropBusyKey = key;
+    try {
+      const files = openDrop(event, handles);
+      event.dragBehavior = DragBehavior.COPY;
+      event.setResult(DragResult.DRAG_SUCCESSFUL);
+      accepted = true;
+      const saved = await this.ctl.dropFilesToDevice(device, files);
+      if (saved) {
+        promptAction.showToast({ message: `已将 ${files.length} 个文件保存到对方下载目录` });
+      } else {
+        promptAction.showToast({ message: '未确认全部保存，请检查对方的下载目录和 AirHand 版本' });
+      }
+    } catch (e) {
+      if (!accepted) event.setResult(DragResult.DRAG_FAILED);
+      const reason = (e as Error).message || '无法发送文件';
+      promptAction.showToast({ message: `发送失败：${reason}` });
+    } finally {
+      closeDrop(handles);
+      if (this.dropBusyKey === key) this.dropBusyKey = '';
+    }
   }
 
   private async launchSession(
@@ -439,6 +488,15 @@ struct Index {
                     Text(`${CodeHelper.format(dev.code)}${dev.hostOs ? ` · ${dev.hostOs}` : ''}`)
                       .fontSize(12)
                       .fontColor('#8E97AD')
+                    if (this.dropBusyKey === this.deviceKey(dev)) {
+                      Text('正在发送到对方下载目录…')
+                        .fontSize(11)
+                        .fontColor('#5EE3B0')
+                    } else if (this.dropHoverKey === this.deviceKey(dev)) {
+                      Text('松开后复制到对方下载目录')
+                        .fontSize(11)
+                        .fontColor('#9AAEFF')
+                    }
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
@@ -467,9 +525,21 @@ struct Index {
                 }
                 .width('100%')
                 .padding(14)
-                .backgroundColor('#171C27')
+                .backgroundColor(this.dropHoverKey === this.deviceKey(dev) ? '#202A43' : '#171C27')
                 .borderRadius(14)
-                .border({ width: 1, color: '#242B3B' })
+                .border({
+                  width: this.dropHoverKey === this.deviceKey(dev) ? 2 : 1,
+                  color: this.dropBusyKey === this.deviceKey(dev)
+                    ? '#35D49A'
+                    : (this.dropHoverKey === this.deviceKey(dev) ? '#668DFF' : '#242B3B'),
+                })
+                .allowDrop(DROP_TYPES)
+                .onDragEnter((event: DragEvent) => this.dragOverDevice(event, dev))
+                .onDragMove((event: DragEvent) => this.dragOverDevice(event, dev))
+                .onDragLeave(() => {
+                  if (this.dropHoverKey === this.deviceKey(dev)) this.dropHoverKey = '';
+                })
+                .onDrop((event: DragEvent) => { this.dropOnDevice(event, dev); })
                 .gesture(
                   LongPressGesture().onAction(() => {
                     ActionSheet.show({

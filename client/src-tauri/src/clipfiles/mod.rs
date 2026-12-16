@@ -9,6 +9,7 @@
 //! 对方的名字在本机不一定合法（Linux 上可以有 `:`、`?`，Windows 不区分大小写……）：放进剪贴板之前按本机的规矩改
 //! （[`local_names`]），改不了的（路径太长）跳过；链接本机表示不了的也跳过（见 `airhand_proto::files` 的"链接"）。
 
+mod download;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -20,14 +21,15 @@ use airhand_link::files::RemoteOffer;
 use airhand_proto::files::{FileEntry, FileKind};
 
 #[cfg(any(windows, target_os = "linux"))]
-pub use blocking::{Source, SourceFile, apply_source};
+pub use blocking::apply_source;
+pub use blocking::{Source, SourceFile};
 
 // Windows and FUSE supply files through blocking callbacks. The Mac menu owns an async RemoteOffer.
-#[cfg(any(windows, target_os = "linux"))]
 mod blocking {
     use super::*;
     use airhand_link::files::RemoteFile;
     use airhand_proto::files::FileError;
+    #[cfg(any(windows, target_os = "linux"))]
     use std::sync::Arc;
 
     /// 对方复制的文件从哪里取：一般就是会话里的 [`RemoteOffer`]；Windows 服务里的被控端（SYSTEM）把它交给托盘
@@ -40,8 +42,9 @@ mod blocking {
         /// 打开文件（读的时候才去取）
         fn open(&self, path: Vec<String>, size: u64, mtime: Option<u64>) -> Box<dyn SourceFile>;
         /// 放进剪贴板了（放不了也要说）
-        fn ready(&self);
+        fn placed(&self, success: bool);
         /// 同一个公告（拿掉时认它）
+        #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
         fn key(&self) -> u64;
     }
 
@@ -71,8 +74,12 @@ mod blocking {
             Box::new(self.0.open(path, size, mtime))
         }
 
-        fn ready(&self) {
-            self.0.ready();
+        fn placed(&self, success: bool) {
+            if success {
+                self.0.ready()
+            } else {
+                self.0.unavailable()
+            }
         }
 
         fn key(&self) -> u64 {
@@ -103,12 +110,64 @@ mod blocking {
     }
 
     /// 同 [`apply`]，从任意的 [`Source`] 取
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn apply_source(source: Arc<dyn Source>) {
         #[cfg(windows)]
         windows::apply(source);
         #[cfg(target_os = "linux")]
         linux::apply(source);
     }
+}
+
+/// 把控制端从首页拖到本机的文件直接保存到登录用户的下载目录。
+/// 返回 `false` 表示当前没有可用的登录用户或接收任务已满，调用方应拒绝公告。
+pub fn download(offer: RemoteOffer) -> bool {
+    #[cfg(windows)]
+    if crate::winsvc::is_agent() {
+        return crate::winsvc::clip::download(offer);
+    }
+    let Some(dir) = download_dir() else {
+        return false;
+    };
+    let accepted = offer.clone();
+    download::start(
+        std::sync::Arc::new(blocking::Offer(offer)),
+        dir,
+        move || {
+            accepted.accepting_download();
+        },
+    )
+}
+
+fn download_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use ::windows::Win32::System::Com::CoTaskMemFree;
+        use ::windows::Win32::UI::Shell::{
+            FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        };
+        use std::os::windows::ffi::OsStringExt;
+        // 支持用户在资源管理器中迁移过的下载目录。
+        unsafe {
+            let raw = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+            let path = std::ffi::OsString::from_wide(raw.as_wide());
+            CoTaskMemFree(Some(raw.0.cast()));
+            Some(path.into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+    }
+}
+
+/// Windows 托盘已经位于登录用户会话中，由它选择下载目录并执行接收。
+#[cfg(windows)]
+pub(super) fn download_from_source(source: std::sync::Arc<dyn Source>) -> bool {
+    let Some(dir) = download_dir() else {
+        return false;
+    };
+    download::start(source, dir, || {})
 }
 
 /// 一个公告的编号（同一个进程里不重复）
@@ -128,7 +187,7 @@ pub fn apply(offer: RemoteOffer) {
     #[cfg(any(windows, target_os = "linux"))]
     apply_source(std::sync::Arc::new(blocking::Offer(offer)));
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    offer.ready();
+    offer.unavailable();
 }
 
 /// 会话结束了：本机剪贴板里还是它的文件的话拿掉（之后再粘贴也取不到了）

@@ -142,6 +142,95 @@ async fn next_offer(pair: &mut Pair) -> RemoteOffer {
         .unwrap()
 }
 
+fn one_file(name: &str) -> Arc<dyn Provider> {
+    Arc::new(MemoryFile::new(name, bytes::Bytes::from_static(b"file")))
+}
+
+/// 拖放后的自动粘贴只接受本次公告的 Ready。公告被替换、撤销、暂停或关闭都不能误报成功。
+#[tokio::test]
+async fn exact_ready_wait_only_accepts_the_matching_offer() {
+    let mut pair = pair(None).await;
+
+    let clip = pair.giver.offer(one_file("ready")).unwrap();
+    let offer = next_offer(&mut pair).await;
+    let wait = tokio::spawn({
+        let giver = pair.giver.clone();
+        async move { giver.await_clip_ready(clip, Duration::from_secs(5)).await }
+    });
+    tokio::task::yield_now().await;
+    offer.ready();
+    assert!(wait.await.unwrap());
+
+    let replaced = pair.giver.offer(one_file("replaced")).unwrap();
+    let _old = next_offer(&mut pair).await;
+    let wait = tokio::spawn({
+        let giver = pair.giver.clone();
+        async move {
+            giver
+                .await_clip_ready(replaced, Duration::from_secs(5))
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    pair.giver.offer(one_file("replacement"));
+    let replacement = next_offer(&mut pair).await;
+    assert!(!wait.await.unwrap());
+    // 旧编号晚到的 Ready 也不能确认新的公告。
+    _old.ready();
+    assert!(pair.giver.awaiting_ready());
+    replacement.ready();
+    assert!(pair.giver.await_ready(Duration::from_secs(5)).await);
+
+    let failed = pair.giver.offer(one_file("failed")).unwrap();
+    let failed_offer = next_offer(&mut pair).await;
+    let wait = tokio::spawn({
+        let giver = pair.giver.clone();
+        async move { giver.await_clip_ready(failed, Duration::from_secs(5)).await }
+    });
+    tokio::task::yield_now().await;
+    failed_offer.unavailable();
+    assert!(!wait.await.unwrap());
+    // 接收端明确报告放置失败时，普通输入仍应解除等待。
+    assert!(pair.giver.await_ready(Duration::from_millis(10)).await);
+
+    let withdrawn = pair.giver.offer(one_file("withdrawn")).unwrap();
+    let _offer = next_offer(&mut pair).await;
+    let wait = tokio::spawn({
+        let giver = pair.giver.clone();
+        async move {
+            giver
+                .await_clip_ready(withdrawn, Duration::from_secs(5))
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    pair.giver.withdraw();
+    assert!(!wait.await.unwrap());
+    // 普通输入的旧语义保持不变：撤销后不再等待。
+    assert!(pair.giver.await_ready(Duration::from_millis(10)).await);
+
+    let paused = pair.giver.offer(one_file("paused")).unwrap();
+    let _offer = next_offer(&mut pair).await;
+    let wait = tokio::spawn({
+        let giver = pair.giver.clone();
+        async move { giver.await_clip_ready(paused, Duration::from_secs(5)).await }
+    });
+    tokio::task::yield_now().await;
+    pair.giver.set_paused(true);
+    assert!(!wait.await.unwrap());
+    pair.giver.set_paused(false);
+
+    let closed = pair.giver.offer(one_file("closed")).unwrap();
+    let _offer = next_offer(&mut pair).await;
+    let wait = tokio::spawn({
+        let giver = pair.giver.clone();
+        async move { giver.await_clip_ready(closed, Duration::from_secs(5)).await }
+    });
+    tokio::task::yield_now().await;
+    pair.giver.close();
+    assert!(!wait.await.unwrap());
+}
+
 #[tokio::test]
 async fn view_only_revokes_offers_and_resume_requires_a_new_copy() {
     let mut pair = pair(None).await;
@@ -498,4 +587,68 @@ async fn memory_bytes_travel_over_file_lane_and_send_ready() {
         .expect("image bytes fetched");
     assert_eq!(got, payload);
     assert!(pair.giver.await_ready(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn device_download_is_independent_of_clipboard_and_waits_for_disk() {
+    let mut pair = pair(None).await;
+    let old = pair.giver.offer(one_file("copied")).unwrap();
+    let clipboard = next_offer(&mut pair).await;
+    let giver = pair.giver.clone();
+    let task = tokio::spawn(async move { giver.save_to_downloads(one_file("照片.jpg")).await });
+    let offer = next_offer(&mut pair).await;
+    assert!(offer.is_download());
+    assert!(clipboard.is_current());
+    assert!(pair.giver.awaiting_ready());
+    assert!(!pair.giver.save_to_downloads(one_file("busy")).await);
+    offer.accepting_download();
+    pair.giver.handle(FileMsg::DownloadStatus {
+        clip: old,
+        saved: Some(true),
+    });
+    clipboard.ready();
+    assert!(
+        pair.giver
+            .await_clip_ready(old, Duration::from_secs(2))
+            .await
+    );
+    for _ in 0..3 {
+        pair.giver.offer(one_file("new"));
+        next_offer(&mut pair).await.ready();
+    }
+    let mut file = offer.open(p(&["照片.jpg"]), 4, None);
+    assert_eq!(read_all(&mut file).await.unwrap(), b"file");
+    assert!(!task.is_finished());
+    offer.ready();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let mut again = offer.open(p(&["照片.jpg"]), 4, None);
+    assert_eq!(read_all(&mut again).await, Err(FileError::Expired));
+}
+
+#[tokio::test]
+async fn device_download_failure_and_pause_wake_the_sender() {
+    let mut pair = pair(None).await;
+    for pause in [false, true] {
+        let giver = pair.giver.clone();
+        let task = tokio::spawn(async move { giver.save_to_downloads(one_file("doc")).await });
+        let offer = next_offer(&mut pair).await;
+        assert!(!pair.giver.awaiting_ready());
+        if pause {
+            offer.accepting_download();
+            pair.giver.set_paused(true);
+        } else {
+            offer.unavailable();
+        }
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
 }

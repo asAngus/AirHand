@@ -2002,6 +2002,34 @@ async fn clipboard_files_cross_the_relay_both_ways() {
     let mut f = offer.open(item.path.clone(), item.size, item.mtime);
     assert_eq!(read_all(&mut f).await.unwrap(), b"from the controller");
 
+    // 首页直传独立于上面的剪贴板。经过真实中转和加密会话，只有接收端完成落盘才回报成功。
+    let save = svc.save_to_downloads(sid, Arc::new(LocalFs::new(&[dir.join("note.txt")])));
+    let receive = async {
+        let Some(Request::ClipboardFiles(download)) = session.incoming.recv().await else {
+            panic!("expected a download request");
+        };
+        assert!(download.is_download());
+        assert!(offer.is_current());
+        download.accepting_download();
+        let item = &download.items()[0];
+        let mut f = download.open(item.path.clone(), item.size, item.mtime);
+        let contents = read_all(&mut f).await.unwrap();
+        let received = dir.join("Downloads");
+        std::fs::create_dir(&received).unwrap();
+        std::fs::write(received.join(item.name()), contents).unwrap();
+        download.ready();
+    };
+    let (saved, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(save, receive)
+    })
+    .await
+    .expect("no download response");
+    assert!(saved.unwrap());
+    assert_eq!(
+        std::fs::read(dir.join("Downloads/note.txt")).unwrap(),
+        b"from the controller"
+    );
+
     // 只有中转、一次粘贴超过了上限：取不到，控制端的界面知道为什么
     std::fs::write(dir.join("huge.bin"), vec![1u8; 500_000]).unwrap();
     host_files.offer(Arc::new(LocalFs::new(&[dir.join("huge.bin")])));

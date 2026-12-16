@@ -31,6 +31,7 @@ const KEEP_OFFERS: usize = 2;
 pub(super) struct Remote {
     /// 对方的公告（编号），最新的在后面
     offers: VecDeque<u32>,
+    download: Option<u32>,
     /// 最新的公告已经被对方的文字取代了
     cleared: bool,
     next_req: u32,
@@ -45,6 +46,7 @@ impl Default for Remote {
     fn default() -> Self {
         Self {
             offers: VecDeque::new(),
+            download: None,
             cleared: false,
             next_req: 0,
             lists: HashMap::new(),
@@ -82,6 +84,7 @@ pub struct RemoteOffer {
     clip: u32,
     items: Arc<Vec<FileEntry>>,
     png: bool,
+    download: bool,
 }
 
 impl std::fmt::Debug for RemoteOffer {
@@ -134,7 +137,46 @@ pub(super) fn offered(
         clip,
         items: Arc::new(items),
         png,
+        download: false,
     }
+}
+
+/// 卡片发送不影响已有剪贴板。每个会话最多接收一批，不能只保存合法的部分再回报成功。
+pub(super) fn download(
+    inner: &Arc<Inner>,
+    clip: u32,
+    items: Vec<FileEntry>,
+) -> Option<RemoteOffer> {
+    use airhand_proto::files::{FileKind, MAX_OFFER, valid_name};
+    let mut names = std::collections::HashSet::new();
+    let mut r = inner.remote.lock().unwrap();
+    if clip == 0
+        || r.download.is_some()
+        || r.offers.contains(&clip)
+        || items.is_empty()
+        || items.len() > MAX_OFFER
+        || !items.iter().all(|i| {
+            i.path.len() == 1
+                && valid_name(i.name())
+                && matches!(i.kind, FileKind::File | FileKind::Dir)
+                && names.insert(i.name())
+        })
+    {
+        drop(r);
+        inner.send(FileMsg::DownloadStatus {
+            clip,
+            saved: Some(false),
+        });
+        return None;
+    }
+    r.download = Some(clip);
+    Some(RemoteOffer {
+        inner: inner.clone(),
+        clip,
+        items: Arc::new(items),
+        png: false,
+        download: true,
+    })
 }
 
 /// 通过文件通道完整读取剪贴板中的单个内存文件（例如剪贴板图片），完成后发送 `Ready`。
@@ -208,6 +250,7 @@ pub(super) fn failed(inner: &Inner, fetch: u32, error: FileError) {
 pub(super) fn close(inner: &Inner) {
     let mut r = inner.remote.lock().unwrap();
     r.offers.clear();
+    r.download = None;
     r.cleared = true;
     r.lists.clear();
     for (_, s) in r.slots.drain() {
@@ -256,9 +299,46 @@ impl RemoteOffer {
         &self.inner.rt
     }
 
-    /// 告诉对方：放进本机剪贴板了（放不了也要说，对方在等，见 `airhand_proto::files`）
+    pub fn is_download(&self) -> bool {
+        self.download
+    }
+
+    pub fn accepting_download(&self) {
+        if self.download {
+            self.inner.send(FileMsg::DownloadStatus {
+                clip: self.clip,
+                saved: None,
+            });
+        }
+    }
+
+    /// 文件已经可以粘贴，或本次设备卡片传输已全部保存。
     pub fn ready(&self) {
-        self.inner.send(FileMsg::Ready { clip: self.clip });
+        self.finish(true);
+    }
+
+    pub fn unavailable(&self) {
+        self.finish(false);
+    }
+
+    fn finish(&self, success: bool) {
+        if self.download {
+            let mut r = self.inner.remote.lock().unwrap();
+            if r.download != Some(self.clip) {
+                return;
+            }
+            r.download = None;
+            drop(r);
+            self.inner.send(FileMsg::DownloadStatus {
+                clip: self.clip,
+                saved: Some(success),
+            });
+        } else {
+            self.inner.send(FileMsg::Ready {
+                clip: self.clip,
+                failed: !success,
+            });
+        }
     }
 
     /// 列出目录 `path`（第一段是公告里的一项）：`recursive` 时是整棵树（路径相对 `path`，先浅后深），不然只有一层
@@ -296,7 +376,7 @@ impl RemoteOffer {
         let (tx, rx) = oneshot::channel();
         let req = {
             let mut r = self.inner.remote.lock().unwrap();
-            if !r.offers.contains(&self.clip) {
+            if r.download != Some(self.clip) && !r.offers.contains(&self.clip) {
                 return Err(FileError::Expired);
             }
             r.next_req = r.next_req.wrapping_add(1);
@@ -465,7 +545,7 @@ impl RemoteFile {
         let until = (self.pos + WINDOW).min(self.size);
         let fetch = {
             let mut r = self.inner.remote.lock().unwrap();
-            if !r.offers.contains(&self.clip) {
+            if r.download != Some(self.clip) && !r.offers.contains(&self.clip) {
                 return Err(FileError::Expired);
             }
             r.next_fetch = r.next_fetch.wrapping_add(1).max(1);

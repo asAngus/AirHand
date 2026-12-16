@@ -507,11 +507,14 @@ pub fn apply(source: Arc<dyn Source>) {
                 .filter(|i| matches!(i.kind, FileKind::File | FileKind::Dir))
                 .map(|i| dir.join(i.name()))
                 .collect();
-            if let Err(e) = owner().set(key, paths) {
-                tracing::warn!("can't put the peer's files on the clipboard: {e:#}");
+            if !paths.is_empty() {
+                match owner().set(key, paths) {
+                    Ok(()) => return source.placed(true),
+                    Err(e) => tracing::warn!("can't put the peer's files on the clipboard: {e:#}"),
+                }
             }
         }
-        source.ready();
+        source.placed(false);
     });
 }
 
@@ -836,8 +839,8 @@ mod tests {
             };
             Box::new(FakeFile { data, pos: 0 })
         }
-        fn ready(&self) {
-            *self.ready.lock().unwrap() = true;
+        fn placed(&self, success: bool) {
+            *self.ready.lock().unwrap() = success;
         }
         fn key(&self) -> u64 {
             self.key

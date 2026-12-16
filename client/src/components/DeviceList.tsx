@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { forgetDevice, openSession, openTerminal, openTunnel, renameDevice, restoreDevice } from "../lib/actions";
-import { api, type SavedDevice } from "../lib/api";
+import { api, type DeviceFiles, type SavedDevice } from "../lib/api";
 import { bestCodec } from "../lib/codec";
 import { deviceTitle, fmtCode, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
-import { sessionStateText } from "../lib/messages";
+import { sendToDevice } from "../lib/device-transfer";
+import { LocalFiles } from "../lib/files";
+import { errorText, sessionStateText } from "../lib/messages";
 import { matchPreset, presetName, presetSettings } from "../lib/presets";
 import type { DesktopMode, RemoteSession } from "../lib/session";
-import { isDesktop, selectedRelay, useSession, useStore } from "../lib/store";
+import { isDesktop, selectedRelay, store, useSession, useStore } from "../lib/store";
 import devicesIllustration from "./devices.svg";
 import { IconAppWindow, IconExtension, IconEye, IconHistory, IconMonitor, IconPencil, IconSearch, IconTerminal, IconTrash, IconTunnel } from "./Icons";
 
@@ -28,6 +30,67 @@ export function DeviceList() {
   const web = api.kind === "web";
   const open = new Map(sessions.filter(isDesktop).filter((s) => s.server === relay.server && s.mode === mode).map((s) => [s.code, s]));
   const shown = devices.filter((d) => matchDevice(d, query));
+  const [hover, setHover] = useState("");
+  const [notice, setNotice] = useState("");
+  const [sending, setSending] = useState("");
+  const busy = useRef(false);
+  const canSend = !disabled && mode === "desktop" && !sending;
+
+  async function send(d: SavedDevice, source: DeviceFiles | "clipboard") {
+    if (busy.current || !canSend || !relay.link || relay.server !== d.server || store.get().confirm) return;
+    busy.current = true;
+    setSending(deviceTitle(d));
+    setNotice("");
+    try {
+      const batch = source === "clipboard" ? { paths: await api.localClipboardFiles?.() ?? [] } : source;
+      if ("paths" in batch && !batch.paths.length) {
+        setNotice(t("devices.noFiles"));
+        return;
+      }
+      const current = store.get();
+      if (current.view !== "home" || current.confirm || selectedRelay(current).link !== relay.link ||
+          !current.devices.some((item) => item.server === d.server && item.code === d.code && item.hostKey === d.hostKey)) return;
+      const result = await sendToDevice(d, batch, relay.link, current.sessions.filter(isDesktop),
+        d.quality ?? presetSettings(preset, codec), current.route);
+      setNotice(deviceTitle(d) + " · " + t(`devices.transfer.${result}`));
+    } catch (err) {
+      setNotice(deviceTitle(d) + " · " + errorText(err));
+    } finally {
+      busy.current = false;
+      setSending("");
+    }
+  }
+
+  function fromBrowser(d: SavedDevice, data: DataTransfer) {
+    const files = LocalFiles.fromDataTransfer(data);
+    if (!files || files.items().length !== Array.from(data.items).filter((item) => item.kind === "file").length) {
+      setNotice(t("devices.noFiles"));
+      return;
+    }
+    void send(d, { files });
+  }
+
+  // 原生拖放回调来自整个窗口，必须重新命中当前列表，不能沿用最后高亮的设备。
+  const nativeTarget = useEffectEvent(({ x, y, paths }: { x?: number; y?: number; paths?: string[] }) => {
+    const card = canSend && x !== undefined && y !== undefined
+      ? document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-device-code]") : null;
+    const d = card && shown.find((item) => item.code === card.dataset.deviceCode && item.server === card.dataset.deviceServer);
+    setHover(paths ? "" : d?.code ?? "");
+    if (d && paths?.length) void send(d, { paths });
+  });
+
+  useEffect(() => {
+    const move = api.onDesktopDragPosition?.((p) => nativeTarget(p));
+    const leave = api.onDesktopDrag?.((dragging) => { if (!dragging) setHover(""); });
+    const drop = api.onDesktopDrop?.((p) => nativeTarget(p));
+    return () => { move?.(); leave?.(); drop?.(); };
+  }, []);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 8000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
     if (!removed) return;
@@ -54,6 +117,11 @@ export function DeviceList() {
           </search>
         )}
       </header>
+      {(notice || sending || (mode === "desktop" && shown.length > 0)) && (
+        <p className="device-transfer-hint" role="status">
+          {sending ? t("devices.sending", { name: sending }) : notice || t("devices.dropHint")}
+        </p>
+      )}
       {removed?.server === relay.server && (
         <div className="undo-bar" role="status">
           <span className="ellipsis">{t("devices.removed", { name: deviceTitle(removed) })}</span>
@@ -68,6 +136,11 @@ export function DeviceList() {
           {shown.map((d) => (
             <DeviceItem key={`${d.server}/${d.code}`} device={d} session={mode === "application" ? undefined : open.get(d.code)} disabled={disabled}
               mode={mode}
+              canSend={canSend}
+              highlighted={canSend && hover === d.code}
+              hover={(on) => setHover(on ? d.code : "")}
+              onFiles={(data) => fromBrowser(d, data)}
+              onClipboard={() => void send(d, "clipboard")}
               onOpen={() => void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode })}
               onApp={() => void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode: "application" })}
               onForget={() => {
@@ -98,7 +171,12 @@ export function DeviceList() {
   );
 }
 
-function DeviceItem({ device, session, disabled, mode, onOpen, onApp, onForget }: {
+function DeviceItem({ device, session, disabled, mode, canSend, highlighted, hover, onFiles, onClipboard, onOpen, onApp, onForget }: {
+  canSend: boolean;
+  highlighted: boolean;
+  hover: (on: boolean) => void;
+  onFiles: (data: DataTransfer) => void;
+  onClipboard: () => void;
   device: SavedDevice;
   session?: RemoteSession;
   disabled: boolean;
@@ -128,7 +206,23 @@ function DeviceItem({ device, session, disabled, mode, onOpen, onApp, onForget }
     </span>
   );
   return (
-    <li className={`device-item ${session ? "open" : ""}`}>
+    <li className={`device-item ${session ? "open" : ""} ${highlighted ? "drop-target" : ""}`}
+      data-device-code={editing ? undefined : device.code} data-device-server={device.server}
+      onDragOver={(e) => {
+        if (api.kind !== "web" || !e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = canSend && !editing ? "copy" : "none";
+        if (canSend && !editing) hover(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) hover(false);
+      }}
+      onDrop={(e) => {
+        if (api.kind !== "web") return;
+        e.preventDefault();
+        hover(false);
+        if (canSend && !editing && e.dataTransfer.types.includes("Files")) onFiles(e.dataTransfer);
+      }}>
       {editing ? (
         <div className="device-meta">
           <input className="device-rename" autoFocus defaultValue={title} maxLength={60} aria-label={t("devices.rename")}
@@ -150,7 +244,18 @@ function DeviceItem({ device, session, disabled, mode, onOpen, onApp, onForget }
       ) : (
         <>
           <button className="device-open" title={action ? `${action} · ${detail}` : detail}
-            disabled={disabled && !session} onClick={onOpen}>
+            disabled={disabled && !session} onClick={onOpen}
+            onKeyDown={(e) => {
+              if (api.kind !== "desktop" || !canSend || e.repeat || e.nativeEvent.isComposing || e.altKey || e.shiftKey ||
+                  !(e.ctrlKey || e.metaKey) || e.code !== "KeyV") return;
+              e.preventDefault();
+              onClipboard();
+            }}
+            onPaste={(e) => {
+              if (api.kind !== "web" || !canSend) return;
+              e.preventDefault();
+              onFiles(e.clipboardData);
+            }}>
             <span className="avatar"><Icon size={19} /></span>
             <span className="device-meta">
               {action && <span className="visually-hidden">{action} </span>}

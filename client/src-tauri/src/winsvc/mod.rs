@@ -39,7 +39,10 @@ mod agent;
 pub mod clip;
 pub mod ipc;
 mod service;
+mod target;
 pub mod user;
+
+pub(crate) use service::awaiting_sign_in;
 
 /// 本进程是服务里的被控端（`--agent`，SYSTEM）
 static AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -88,6 +91,11 @@ use windows::Win32::System::Threading::{
     SetEvent, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+/// 服务在会话 0，agent 在交互会话。每次启动时新建一个跨会话的停止事件。
+fn agent_stop_event(id: u128) -> HSTRING {
+    HSTRING::from(format!(r"Global\Airhand.Stop.{id:032x}"))
+}
 
 /// 系统服务的名称
 pub const SERVICE_NAME: &str = "Airhand";

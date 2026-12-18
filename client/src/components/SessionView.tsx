@@ -84,6 +84,7 @@ export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: 
 type Combo = { label: MsgKey; keys: string[] };
 
 const WINDOWS_COMBOS: Combo[] = [
+  { label: "combo.ctrlAltDel", keys: ["ControlLeft", "AltLeft", "Delete"] },
   { label: "combo.winStart", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
   { label: "combo.winD", keys: ["MetaLeft", "KeyD"] },
@@ -533,15 +534,16 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
           {s.mode === "desktop" && <div className="menu-anchor">
             <button
-              className={`tb-btn icon ${menu === "keys" ? "on" : ""}`}
+              className={`tb-btn ${s.atWindowsSignIn ? "" : "icon"} ${menu === "keys" ? "on" : ""}`}
               aria-expanded={menu === "keys"}
-              aria-label={t("session.shortcuts")}
+              aria-label={t(s.atWindowsSignIn ? "windows.signIn" : "session.shortcuts")}
               title={s.systemKeysGrabActive ? t("session.shortcutsGrabbing")
                 : s.systemKeysPermissionMissing ? t("keys.needPermission")
                 : s.systemKeysGrabError ? t("shortcuts.failed") : t("session.shortcuts")}
               onClick={() => toggleMenu("keys")}
             >
               <IconKeyboard size={17} />
+              {s.atWindowsSignIn && <span>{t("windows.signIn")}</span>}
               {s.systemKeysGrabError ? (
                 <span className="tb-dot warn" />
               ) : (
@@ -550,6 +552,12 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </button>
             {menu === "keys" && (
               <Dropdown onClose={closeMenu} className="keys-menu">
+                {s.atWindowsSignIn && s.sid !== null && (
+                  <WindowsSignIn key={s.sid} s={s} sid={s.sid} onClose={closeMenu} />
+                )}
+                {s.windowsSession?.service === false && (
+                  <div className="dd-foot muted small">{t("windows.noService")}</div>
+                )}
                 {s.hostActions.length > 0
                   ? // 手机：系统操作（返回、主页……），对方列出了哪些就显示哪些
                     s.hostActions.map((a) => (
@@ -1348,6 +1356,30 @@ function SwitcherItem({ s, active, onPick }: { s: Session; active: boolean; onPi
       </span>
       <span className="muted small">{s.state === "live" ? fmtCode(s.code) : sessionStateText(s)}</span>
     </button>
+  );
+}
+
+/** 连接到 Windows 自己的登录页。输入只在本次菜单打开期间存在。 */
+function WindowsSignIn({ s, sid, onClose }: { s: RemoteSession; sid: number; onClose: () => void }) {
+  const [name, setName] = useState("");
+  const [failed, setFailed] = useState(false);
+  const id = useId();
+  return (
+    <form className="win-signin" autoComplete="off" onSubmit={(e) => {
+      e.preventDefault();
+      if (s.typeWindowsUsername(name, sid)) onClose();
+      else setFailed(true);
+    }}>
+      <label className="pop-title" htmlFor={id}>{t("windows.username")}</label>
+      <span id={`${id}-hint`} className="muted small">{t("windows.signInHint")}</span>
+      <div>
+        <input id={id} className="text-input" placeholder={t("windows.usernameExample")}
+          aria-describedby={`${id}-hint`} maxLength={256} value={name} autoCapitalize="none"
+          autoComplete="off" spellCheck={false} onChange={(e) => { setName(e.currentTarget.value); setFailed(false); }} />
+        <button type="submit" className="primary-btn small" disabled={!name.trim()}>{t("windows.typeName")}</button>
+      </div>
+      {failed && <span className="small" role="alert">{t("windows.signInFailed")}</span>}
+    </form>
   );
 }
 

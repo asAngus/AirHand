@@ -45,6 +45,10 @@ mod tray;
 mod uninstall;
 mod update;
 mod wallpaper;
+// 会话选择只依赖枚举结果，也在非 Windows 的测试机上覆盖开机和注销场景。
+#[cfg(all(test, not(windows)))]
+#[path = "winsvc/target.rs"]
+mod windows_target;
 #[cfg(windows)]
 mod winsvc;
 

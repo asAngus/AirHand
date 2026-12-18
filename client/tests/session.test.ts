@@ -2518,3 +2518,56 @@ test("换屏、仅观看、防窥和断开连接都会清除远端分辨率授�
     assert.deepEqual(fits, [], action);
   }
 });
+
+async function windowsSignInHarness(mode = "desktop") {
+  const h = sessionHarness(async () => granted);
+  const s = h.create(mode);
+  s.setForeground(true);
+  await s.start();
+  h.event({ ...windowsHello, displays: [{ name: "main", index: 0, width: 1920, height: 1080 }] });
+  s.setInteractive(true);
+  const sent: any[] = [];
+  s.enqueue = (events: any[]) => sent.push(...plain(events));
+  return { ...h, s, sent };
+}
+
+test("无人登录时只在主动提交后发送 Windows 用户名，不发送密码、回车或剪贴板", async () => {
+  const { s, sent, event } = await windowsSignInHarness();
+  assert.equal(s.atWindowsSignIn, false);
+  event({ type: "windowsSession", service: true, signIn: true });
+  assert.equal(s.atWindowsSignIn, true);
+  assert.deepEqual(sent, []);
+  for (const name of ["", " ", "user\tpass", "user\n", "user\r", "x".repeat(257), "\u0000", "a\u2028b"]) {
+    assert.equal(s.typeWindowsUsername(name, 7), false);
+  }
+  assert.equal(s.typeWindowsUsername("wrong-session", 8), false);
+  assert.deepEqual(sent, []);
+  for (const name of ["DOMAIN\\小林", "local", "person@example.com"]) {
+    assert.equal(s.typeWindowsUsername(name, 7), true);
+    assert.deepEqual(sent.splice(0), [{ type: "text", text: name }]);
+  }
+  event({ type: "windowsSession", service: true, signIn: false });
+  assert.equal(s.atWindowsSignIn, false);
+  assert.equal(s.typeWindowsUsername("late", 7), false);
+  assert.deepEqual(sent, []);
+});
+
+test("用户安装版、仅观看、后台及断线后不发送登录用户名", async () => {
+  const login = { type: "windowsSession", service: true, signIn: true };
+  for (const mode of ["desktop", "viewOnly"]) {
+    const { s, sent, event } = await windowsSignInHarness(mode);
+    event({ ...login, service: false });
+    assert.equal(s.typeWindowsUsername("test", 7), false);
+    event(login);
+    if (mode === "viewOnly") assert.equal(s.atWindowsSignIn, false);
+    s.setForeground(false);
+    assert.equal(s.typeWindowsUsername("test", 7), false);
+    s.setForeground(true);
+    event({ type: "viewOnly", on: true, locked: true });
+    assert.equal(s.typeWindowsUsername("test", 7), false);
+    event({ type: "closed", retry: true, reason: { kind: "serverLost" } });
+    assert.equal(s.windowsSession, null);
+    assert.equal(s.typeWindowsUsername("test", 7), false);
+    assert.deepEqual(sent, []);
+  }
+});

@@ -87,6 +87,16 @@ The host runs as the system service **Airhand**, as SYSTEM in the session of who
 - **Uninstalling** (Settings → Apps) stops and removes the service, the startup entry, `config.toml` and the program; nothing is left behind (you choose whether the virtual display driver goes too, see [Uninstalling](#uninstalling)). Installing a new version over an old one keeps `config.toml`, and with it the control code and My devices, even if you choose to uninstall the old version first
 - **Virtual display driver**: the first install asks whether to install it, see [Virtual display](#virtual-display) below
 
+#### Sign in remotely after Windows starts or a user signs out
+
+1. On the host, install **for all users** with administrator rights and enable **Settings → This device → Start with Windows**. Make sure **Allow viewing only** is off and the network works before sign-in. Pair once with the permanent pairing code and select **Keep pairing**, or keep the control code and permanent pairing code safe for your first connection.
+2. After startup or sign-out, connect using **Remote desktop**. Airhand still requires pairing. The Windows username is for signing in to Windows.
+3. Select the account tile and enter the password or PIN on the Windows screen. If **Other user** is available, select it and click the username field. Open **Windows sign-in** on the controller toolbar, enter the local username, `DOMAIN\user` or email, and click **Type username**. This types only the username into the focused field. Enter the password in Windows. The toolbar button requires both ends to be updated. You can also type directly on the remote screen.
+
+If Windows requires `Ctrl+Alt+Delete`, send it from the keyboard menu once the host's virtual USB HID keyboard is ready. Remote terminal and remote applications require a signed-in user.
+
+Upgrading a per-user installation preserves that installation mode. Before switching modes, securely back up `config.toml` on the host because uninstalling removes it. After installing for all users, check the control code, pairing and remote access before leaving the computer unattended.
+
 ### Just for me
 
 - The host runs inside the tray process: after **Quit Airhand** the computer can't be controlled, but it keeps running when the main window is closed, the same as when installed for all users. Settings → This device says "Installed just for you"

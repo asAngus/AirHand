@@ -14,16 +14,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, GetLastError, HANDLE, NO_ERROR,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Security::{
-    DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    TokenPrimary, TokenSessionId,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
-    WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSION_INFOW, WTSActive, WTSConnected,
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+    WTSQuerySessionInformationW, WTSUserName,
 };
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
@@ -41,6 +43,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use super::SERVICE_NAME;
+use super::target::{WtsSession, pick_target_session};
 
 /// 句柄，Drop 时关闭
 struct Owned(HANDLE);
@@ -183,7 +186,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 /// 运行中的被控端进程
 struct Agent {
     process: Owned,
-    /// 通知它退出的事件（被控端继承了这个句柄）
+    /// 通知它退出的事件（被控端通过名字打开，只请求等待权限）
     stop: Owned,
     session: u32,
     started: Instant,
@@ -207,45 +210,12 @@ impl Agent {
     }
 }
 
-const NO_SESSION: u32 = 0xFFFF_FFFF;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WtsSession {
-    pub id: u32,
-    pub active: bool,
-    pub has_user: bool,
+/// 只报告是否无人登录。查询失败时不能据此判定是登录界面。
+pub(crate) fn awaiting_sign_in() -> bool {
+    session_has_user(WTS_CURRENT_SESSION) == Some(false)
 }
 
-/// 从会话列表里选出当前应该托管被控端的交互会话：
-/// 1. 优先有已登录用户的 `WTSActive` 会话（物理控制台本身活跃且已登录时优先用它，否则支持 RDP 等活跃会话）；
-/// 2. 其次任一 `WTSActive` 会话（例如登录/锁屏桌面）；
-/// 3. 最后兜底有效物理控制台会话 `console`。
-pub(super) fn pick_target_session(console: u32, sessions: &[WtsSession]) -> Option<u32> {
-    let valid = |id: u32| id != NO_SESSION && id != 0;
-    if valid(console)
-        && sessions
-            .iter()
-            .any(|s| s.id == console && s.active && s.has_user)
-    {
-        return Some(console);
-    }
-    if let Some(s) = sessions
-        .iter()
-        .filter(|s| valid(s.id) && s.active && s.has_user)
-        .max_by_key(|s| s.id)
-    {
-        return Some(s.id);
-    }
-    if valid(console) && sessions.iter().any(|s| s.id == console && s.active) {
-        return Some(console);
-    }
-    if let Some(s) = sessions.iter().find(|s| valid(s.id) && s.active) {
-        return Some(s.id);
-    }
-    valid(console).then_some(console)
-}
-
-fn session_has_user(session_id: u32) -> bool {
+fn session_has_user(session_id: u32) -> Option<bool> {
     unsafe {
         let mut buf = PWSTR::null();
         let mut bytes = 0u32;
@@ -258,18 +228,14 @@ fn session_has_user(session_id: u32) -> bool {
         )
         .is_err()
         {
-            return false;
+            return None;
         }
-        let non_empty = if !buf.is_null() && bytes >= 2 {
-            let slice = std::slice::from_raw_parts(buf.0, (bytes as usize) / 2);
-            slice.iter().take_while(|&&c| c != 0).next().is_some()
-        } else {
-            false
-        };
-        if !buf.is_null() {
-            WTSFreeMemory(buf.0.cast());
+        if buf.is_null() {
+            return None;
         }
-        non_empty
+        let has_user = (bytes >= 2).then(|| *buf.0 != 0);
+        WTSFreeMemory(buf.0.cast());
+        has_user
     }
 }
 
@@ -288,11 +254,18 @@ pub(super) fn target_session() -> Option<u32> {
                 .iter()
                 .map(|s| {
                     let active = s.State == WTSActive;
-                    let has_user = active && s.SessionId != 0 && session_has_user(s.SessionId);
+                    let has_user =
+                        active && s.SessionId != 0 && session_has_user(s.SessionId) == Some(true);
+                    let connected_console = s.State == WTSConnected
+                        && !s.pWinStationName.is_null()
+                        && s.pWinStationName
+                            .to_string()
+                            .is_ok_and(|n| n.eq_ignore_ascii_case("Console"));
                     WtsSession {
                         id: s.SessionId,
                         active,
                         has_user,
+                        connected_console,
                     }
                 })
                 .collect();
@@ -309,8 +282,15 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
     let mut agent: Option<Agent> = None;
     let mut backoff = Duration::from_secs(1);
     let mut next_try = Instant::now();
+    let mut last_target = None;
     loop {
         let target = target_session();
+        // 旧会话在注销时启动失败，不应让新出现的登录桌面也等最多 30 秒。
+        if target.is_some() && target != last_target {
+            last_target = target;
+            backoff = Duration::from_secs(1);
+            next_try = Instant::now();
+        }
         if let Some(a) = &agent {
             if a.exited() {
                 let ran = a.started.elapsed();
@@ -318,16 +298,17 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
                 if ran > Duration::from_secs(60) {
                     backoff = Duration::from_secs(1);
                 }
-                next_try = Instant::now() + backoff;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                if target == Some(a.session) {
+                    next_try = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
                 agent = None;
             } else if let Some(to) = target
                 && a.session != to
             {
                 info!(
                     from = a.session,
-                    to,
-                    "the active interactive session changed, moving the host"
+                    to, "the active interactive session changed, moving the host"
                 );
                 if let Some(a) = agent.take() {
                     a.stop();
@@ -367,43 +348,6 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn s(id: u32, active: bool, has_user: bool) -> WtsSession {
-        WtsSession {
-            id,
-            active,
-            has_user,
-        }
-    }
-
-    #[test]
-    fn picks_console_or_active_rdp_session() {
-        // 物理控制台正常登录：选中控制台
-        assert_eq!(
-            pick_target_session(1, &[s(0, false, false), s(1, true, true)]),
-            Some(1)
-        );
-        // 物理控制台锁屏/未登录，RDP 会话 2 活跃登录中：选中 RDP 会话 2
-        assert_eq!(
-            pick_target_session(
-                1,
-                &[s(0, false, false), s(1, false, false), s(2, true, true)],
-            ),
-            Some(2)
-        );
-        // 仅在物理控制台锁屏/登录界面：选中控制台
-        assert_eq!(
-            pick_target_session(1, &[s(0, false, false), s(1, true, false)]),
-            Some(1)
-        );
-        // 过渡期无有效会话：返回 None
-        assert_eq!(pick_target_session(NO_SESSION, &[s(0, false, false)]), None);
-    }
-}
-
 /// 以 SYSTEM 身份（复制服务自己的令牌，改成目标会话）在 `session` 的 `winsta0\default` 桌面上运行 `airhand.exe --agent`
 fn spawn_agent(session: u32) -> Result<Agent> {
     unsafe {
@@ -438,21 +382,21 @@ fn spawn_agent(session: u32) -> Result<Agent> {
         )
         .context("SetTokenInformation(TokenSessionId)")?;
 
-        // 被控端继承这个事件的句柄，服务用它通知被控端退出
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: true.into(),
-        };
-        let stop =
-            Owned(CreateEventW(Some(&sa), true, false, PCWSTR::null()).context("CreateEvent")?);
+        // CreateProcessAsUserW 不支持跨会话继承句柄。使用服务令牌的默认 ACL，
+        // 不把可写的事件句柄交给 agent，也不复用旧进程留下的同名对象。
+        let stop_id = rand::random::<u128>();
+        let name = super::agent_stop_event(stop_id);
+        let stop = Owned(CreateEventW(None, true, false, &name).context("CreateEvent")?);
+        anyhow::ensure!(
+            GetLastError() != ERROR_ALREADY_EXISTS,
+            "agent stop event already exists"
+        );
 
         let exe = std::env::current_exe()?;
         let dir = exe.parent().context("no parent directory")?.to_path_buf();
         let mut cmd: Vec<u16> = format!(
-            "\"{}\" --agent --stop-event {} --parent {}",
+            "\"{}\" --agent --stop-id {stop_id:032x} --parent {}",
             exe.display(),
-            stop.0.0 as usize,
             GetCurrentProcessId()
         )
         .encode_utf16()
@@ -471,7 +415,7 @@ fn spawn_agent(session: u32) -> Result<Agent> {
             Some(PWSTR(cmd.as_mut_ptr())),
             None,
             None,
-            true,
+            false,
             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
             None,
             &HSTRING::from(dir.as_os_str()),

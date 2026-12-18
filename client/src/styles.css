@@ -1324,6 +1324,18 @@ kbd {
   max-height: var(--pop-max-h, calc(100vh - 120px));
   overflow-y: auto;
 }
+.win-signin {
+  display: grid;
+  gap: 7px;
+  padding: 7px 10px 12px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  line-height: 1.5;
+}
+.win-signin > div { display: flex; gap: 6px; }
+.win-signin input { min-width: 0; }
+.win-signin button { flex-shrink: 0; }
+.win-signin [role="alert"] { color: var(--bad); }
 .keys-menu .dd-title {
   padding: 6px 10px 4px;
 }

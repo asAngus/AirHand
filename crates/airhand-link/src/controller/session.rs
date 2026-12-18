@@ -279,6 +279,11 @@ pub enum SessionEvent {
         current: u8,
         shown: Vec<u8>,
     },
+    /// 仅会话状态，不读取或传输 Windows 账户信息。
+    WindowsSession {
+        service: bool,
+        sign_in: bool,
+    },
     /// 被控端可切换的物理显示模式。元组序列化成 `[width, height]`。
     DisplayModes {
         display: u8,
@@ -905,6 +910,9 @@ pub(super) async fn run(
                         current,
                         shown,
                     });
+                }
+                HostMsg::WindowsSession { service, sign_in } => {
+                    let _ = out.event(SessionEvent::WindowsSession { service, sign_in });
                 }
                 HostMsg::DisplayModes {
                     display,
@@ -1712,6 +1720,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&d).unwrap(),
             json!({ "type": "displays", "displays": [], "current": 1, "shown": [1, 0] })
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvent::WindowsSession {
+                service: true,
+                sign_in: true
+            })
+            .unwrap(),
+            json!({"type": "windowsSession", "service": true, "signIn": true}),
         );
         let modes = SessionEvent::DisplayModes {
             display: 1,

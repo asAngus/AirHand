@@ -1,7 +1,7 @@
 //! `--agent`：系统服务在控制台会话里以 SYSTEM 身份启动的被控端（见 [`super::service`]）。
 //!
 //! 和直接运行时进程内的被控端是同一套代码（[`HostService`]），区别只是没有托盘：
-//! 状态和命令经命名管道交给各个托盘（[`super::ipc`]）。服务通过继承来的事件通知它退出；
+//! 状态和命令经命名管道交给各个托盘（[`super::ipc`]）。服务通过全局命名事件通知它退出；
 //! 服务进程意外退出时它也退出。
 
 use std::sync::Arc;
@@ -9,9 +9,12 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tracing::{info, warn};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_FAILED,
+};
 use windows::Win32::System::Threading::{
-    CreateMutexW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
+    CreateMutexW, INFINITE, OpenEventW, OpenProcess, PROCESS_SYNCHRONIZE,
+    SYNCHRONIZATION_SYNCHRONIZE, WaitForMultipleObjects,
 };
 use windows::core::w;
 
@@ -23,6 +26,16 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
+}
+
+fn open_stop_event(id: u128) -> windows::core::Result<HANDLE> {
+    unsafe {
+        OpenEventW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            &super::agent_stop_event(id),
+        )
+    }
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -44,8 +57,18 @@ pub fn run(args: &[String]) -> i32 {
 
     // 服务给的退出事件、服务进程本身：任何一个有信号就退出
     let mut handles: Vec<HANDLE> = Vec::new();
-    if let Some(h) = arg(args, "--stop-event").and_then(|v| v.parse::<usize>().ok()) {
-        handles.push(HANDLE(h as *mut core::ffi::c_void));
+    if let Some(value) = arg(args, "--stop-id") {
+        let Ok(id) = u128::from_str_radix(value, 16) else {
+            warn!("invalid service stop event ID");
+            return 1;
+        };
+        match open_stop_event(id) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                warn!("can't open the service stop event ({e}), exiting");
+                return 1;
+            }
+        }
     }
     if let Some(pid) = arg(args, "--parent").and_then(|v| v.parse::<u32>().ok()) {
         match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
@@ -81,8 +104,11 @@ pub fn run(args: &[String]) -> i32 {
             std::thread::park();
         }
     }
-    unsafe {
-        WaitForMultipleObjects(&handles, false, INFINITE);
+    if unsafe { WaitForMultipleObjects(&handles, false, INFINITE) } == WAIT_FAILED {
+        warn!(
+            "can't wait for the service stop signal: {}",
+            std::io::Error::last_os_error()
+        );
     }
     info!("stopping the host");
     // 中止被控端：断开所有会话、关闭到服务器的连接（给 QUIC 一点时间把关闭帧发出去）
@@ -98,4 +124,31 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+    #[test]
+    fn agent_stop_signal_is_scoped_to_one_launch_and_can_arrive_before_open() {
+        let id = rand::random::<u128>();
+        unsafe {
+            let service =
+                CreateEventW(None, true, false, &super::super::agent_stop_event(id)).unwrap();
+            let agent = open_stop_event(id).unwrap();
+            assert_eq!(WaitForSingleObject(agent, 0), WAIT_TIMEOUT);
+            assert!(open_stop_event(id ^ 1).is_err());
+            assert!(SetEvent(agent).is_err());
+            SetEvent(service).unwrap();
+            let late = open_stop_event(id).unwrap();
+            assert_eq!(WaitForSingleObject(agent, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(late, 0), WAIT_OBJECT_0);
+            for h in [agent, late, service] {
+                CloseHandle(h).unwrap();
+            }
+        }
+    }
 }

@@ -48,6 +48,9 @@ export function SessionOverlay({ s }: { s: Session }) {
             {t(waiting ? "session.waiting" : s.state === "reconnecting" ? "session.reconnecting" : "session.connecting")}
           </h2>
           {(waiting || reason) && <p className="muted">{waiting ? t("session.waitingHint") : reason}</p>}
+          {waiting && s.kind === "desktop" && /windows/i.test(s.hostOs) && (
+            <p className="muted small">{t("windows.offline")}</p>
+          )}
           {!waiting && s.retries > 0 && <p className="muted small">{t("session.attempt", { n: s.retries })}</p>}
           <div className="overlay-actions">{close}</div>
         </div>

@@ -370,6 +370,14 @@ pub enum HostMsg {
         #[n(0)]
         generation: u32,
     },
+    /// Windows 被控端是否运行在系统服务中、当前是否是尚无人登录的登录桌面。不传账户信息。
+    #[n(103)]
+    WindowsSession {
+        #[n(0)]
+        service: bool,
+        #[n(1)]
+        sign_in: bool,
+    },
     /// 被控端当前可切换的物理显示模式。`generation` 随显示器布局变化，防止晚到的请求切错屏幕。
     /// `request = 0` 是主动发布能力或撤回（空列表），非零是对应设置请求的结果。
     #[n(102)]
@@ -691,6 +699,7 @@ impl HostMsg {
             | HostMsg::Mic { .. }
             | HostMsg::Camera { .. }
             | HostMsg::Annotation { .. }
+            | HostMsg::WindowsSession { .. }
             | HostMsg::DisplayModes { .. }
             | HostMsg::Privacy { .. }
             | HostMsg::HostMute { .. }
@@ -1853,6 +1862,19 @@ mod tests {
         assert_eq!(stricter_short(0, 720), 720);
         assert_eq!(stricter_short(1080, 0), 1080);
         assert_eq!(stricter_short(1080, 720), 720);
+
+        let login = HostMsg::WindowsSession {
+            service: true,
+            sign_in: true,
+        };
+        let decoded: HostMsg = minicbor::decode(&minicbor::to_vec(&login).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            HostMsg::WindowsSession {
+                service: true,
+                sign_in: true
+            }
+        ));
 
         let modes = HostMsg::DisplayModes {
             display: 1,

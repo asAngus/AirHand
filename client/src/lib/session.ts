@@ -202,6 +202,7 @@ export class RemoteSession implements GamepadTarget {
   hostCodecs: Codec[] = ["h264"];
   /** 对方报告的平台（hello 之前为 null，这时按 hostOs 猜） */
   hostPlatform: Platform | null = null;
+  windowsSession: Extract<SessionEvent, { type: "windowsSession" }> | null = null;
   /** 对方支持的系统操作（手机的返回、主页……）；电脑为空 */
   hostActions: SystemAction[] = [];
   encoder: EncoderState | null = null;
@@ -618,6 +619,7 @@ export class RemoteSession implements GamepadTarget {
       if (this.attempt.accepts(gen)) this.onEvent(ev);
     };
     this.hostPlatform = null;
+    this.windowsSession = null;
     this.viewOnlyLocked = null;
     this.viewOnlyPending = false;
     this.annotationGeneration = 0;
@@ -994,6 +996,10 @@ export class RemoteSession implements GamepadTarget {
         }
         break;
       }
+      case "windowsSession":
+        if (this.mode !== "desktop" || this.hostPlatform !== "windows" || this.viewOnlyPending) return;
+        this.windowsSession = ev;
+        break;
       case "displayModes":
         this.receiveDisplayModes(ev);
         break;
@@ -1067,6 +1073,7 @@ export class RemoteSession implements GamepadTarget {
       }
       case "closed":
         if (this.disposed) return;
+        this.windowsSession = null;
         this.annotationGeneration = 0;
         this.annotating = false;
         this.resetResolution();
@@ -2379,7 +2386,10 @@ export class RemoteSession implements GamepadTarget {
 
   private applyViewOnly(on: boolean) {
     if (on === this.viewOnly) return;
-    if (on) this.fileDropSeq++;
+    if (on) {
+      this.fileDropSeq++;
+      this.windowsSession = null;
+    }
     this.mode = on ? "viewOnly" : "desktop";
     if (on) {
       this.annotationGeneration = 0;
@@ -2621,6 +2631,19 @@ export class RemoteSession implements GamepadTarget {
   /** 系统操作（对方是手机时的返回、主页……；只发对方在 hello 里列出的） */
   sendSystem(action: SystemAction) {
     if (this.hostActions.includes(action)) this.enqueue([{ type: "system", action }], true);
+  }
+
+  get atWindowsSignIn() {
+    return this.mode === "desktop" && this.hostPlatform === "windows" && this.windowsSession?.service === true
+      && this.windowsSession.signIn && this.state === "live" && this.sid !== null && !this.disposed && !this.viewOnlyPending;
+  }
+
+  /** 仅把本次确认的用户名送到已聚焦的 Windows 登录框。不要拼密码、Tab 或回车。 */
+  typeWindowsUsername(value: string, sid: number): boolean {
+    if (!this.atWindowsSignIn || this.sid !== sid || !this.interactive || !this.foreground || this.annotating
+      || !this.displays.length || !value.trim() || value.length > 256 || /[\p{Cc}\u2028\u2029]/u.test(value)) return false;
+    this.sendText(value.trim());
+    return true;
   }
 
   sendText(text: string) {

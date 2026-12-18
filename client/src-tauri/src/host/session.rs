@@ -358,6 +358,8 @@ struct Desktop {
     extension_sent: Option<(ExtensionState, Option<bool>, bool)>,
     #[cfg(windows)]
     virtual_sent: Option<airhand_proto::session::VirtualDisplayStatus>,
+    #[cfg(windows)]
+    windows_session_sent: Option<bool>,
     extended_view: ExtendedView,
     /// 控制端在握手里带的重连状态。它和本机的自动防窥策略都要等到确认握手才执行。
     privacy_at_start: bool,
@@ -501,6 +503,8 @@ impl Desktop {
             extension_sent: None,
             #[cfg(windows)]
             virtual_sent: None,
+            #[cfg(windows)]
+            windows_session_sent: None,
             extended_view: ExtendedView::default(),
             privacy_at_start: false,
             wake_deferred: false,
@@ -531,6 +535,24 @@ impl Desktop {
             detail: p.detail.clone(),
         })?;
         self.privacy_sent = Some(p);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn send_windows_session(&mut self) -> Result<()> {
+        if self.identity.is_some() || self.extension.is_some() || self.view_only {
+            self.windows_session_sent = None;
+            return Ok(());
+        }
+        let service = crate::winsvc::is_agent();
+        // 锁屏与 UAC 也使用安全桌面，只有确实没有登录用户时才突出显示登录入口。
+        let sign_in =
+            service && super::desktop::input_is_secure() && crate::winsvc::awaiting_sign_in();
+        if self.windows_session_sent != Some(sign_in) {
+            self.out
+                .send(&HostMsg::WindowsSession { service, sign_in })?;
+            self.windows_session_sent = Some(sign_in);
+        }
         Ok(())
     }
 
@@ -913,6 +935,7 @@ impl Desktop {
             #[cfg(windows)]
             {
                 self.virtual_sent = None;
+                self.windows_session_sent = None;
             }
             self.screens.release_control();
         }
@@ -1471,6 +1494,8 @@ impl Platform for Desktop {
                     return Ok(None);
                 }
                 self.refresh_displays().await?;
+                #[cfg(windows)]
+                self.send_windows_session()?;
                 self.sync_display_modes().await?;
             }
             Tick::Mic(status) => self.send_mic(status)?,
@@ -1486,6 +1511,8 @@ impl Platform for Desktop {
                 }
             }
             Tick::Privacy => {
+                #[cfg(windows)]
+                self.send_windows_session()?;
                 self.send_privacy()?;
                 self.sync_annotations(false)?;
                 self.sync_display_modes().await?;

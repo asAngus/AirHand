@@ -741,6 +741,7 @@ export type SessionEvent =
   | { type: "hostMute"; on: boolean; failed: boolean }
   | { type: "annotation"; generation: number }
   | { type: "viewOnly"; on: boolean; locked: boolean }
+  | { type: "windowsSession"; service: boolean; signIn: boolean }
   | { type: "displayModes"; display: number; current: [number, number]; modes: [number, number][];
       generation: number; request: number; failed: boolean }
   | { type: "virtualDisplay"; status: VirtualDisplayStatus | null }

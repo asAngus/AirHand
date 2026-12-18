@@ -15,13 +15,13 @@ import { AccessToggle } from "./SettingsView";
 const LocalTerminals = lazy(() => import("./LocalTerminals"));
 
 export function HomeView() {
-  const t = useT();
   const host = useStore((s) => s.host);
   const root = useRef<HTMLDivElement>(null);
   const showHost = !!api.host && (host === null || host.available);
 
   // 跟手的高光只在主页、精确指针移动时更新。不要把帧循环或监听器留给远程画面。
   useEffect(() => {
+    if (showHost) return;
     const home = root.current!;
     const mark = home.querySelector<HTMLElement>(".crystal-mark")!;
     const motion = matchMedia("(prefers-reduced-motion: no-preference) and (hover: hover)");
@@ -54,20 +54,21 @@ export function HomeView() {
       home.removeEventListener("pointermove", move);
       home.removeEventListener("pointerleave", reset);
     };
-  }, []);
+  }, [showHost]);
   return (
     <div className="home" ref={root}>
       <div className={`home-inner ${showHost ? "with-host" : "controller-only"}`}>
         <div className="connect-scroll"><ConnectCard /></div>
-        <aside className="device-pane glass-panel">
-          <div className="device-scroll">
-            {showHost && <ThisDevice host={host} />}
+        {showHost ? (
+          <>
+            <ThisDevice host={host} />
             <DeviceList />
-            {showHost && host?.runtime === "running" && host.controllers.length === 0 && (
-              <p className="card-foot"><IconLock size={19} />{t("host.share")}</p>
-            )}
-          </div>
-        </aside>
+          </>
+        ) : (
+          <aside className="device-pane glass-panel">
+            <div className="device-scroll"><DeviceList /></div>
+          </aside>
+        )}
       </div>
     </div>
   );
@@ -134,6 +135,9 @@ function ThisDevice({ host }: { host: HostState | null }) {
           <AccessToggle viewOnly={host.viewOnly} />
           <button className="text-btn" onClick={() => store.openSettings("host")}>{t("settings.remote")}</button>
         </details>
+      )}
+      {running && host.controllers.length === 0 && (
+        <p className="card-foot"><IconLock size={19} />{t("host.share")}</p>
       )}
     </section>
   );
@@ -221,34 +225,34 @@ function Codes({ host }: { host: HostState }) {
   };
   return (
     <div className="codes">
-      {codes.map((srv) => {
-        const key = `code:${srv.server}`;
-        const done = copied === key;
-        const tone = srv.state.state === "connected" && srv.code ? "good" : srv.state.state === "disconnected" ? "bad" : "warn";
-        return (
-          <div key={key} className="code-main">
-            <div className="code-label">
+      <div className={multi ? "relay-codes" : "single-code"}>
+        {codes.map((srv) => {
+          const key = `code:${srv.server}`;
+          const done = copied === key;
+          const tone = srv.state.state === "connected" && srv.code ? "good" : srv.state.state === "disconnected" ? "bad" : "warn";
+          return (
+            <div key={key} className="code-main" role="group" aria-label={srv.name || srv.server}>
               <span className="host-server-label">
                 {multi && <span className={`dot ${tone}`} />}
                 <span className="ellipsis" title={srv.server}>{srv.name || srv.server}</span>
               </span>
+              <button className="big-code" title={t(done ? "common.copied" : "host.clickToCopy")} disabled={!srv.code}
+                onClick={() => copy(key, srv.code)}>
+                <span>{srv.code ? fmtCode(srv.code) : "––– –––"}</span>
+                <span className={done ? "copy-action done" : "copy-action"}>
+                  {done ? <IconCheck size={20} /> : <IconCopy size={20} />}
+                  <span className="visually-hidden">{t("host.copyCode")}</span>
+                </span>
+              </button>
               <button className="icon-btn" title={t("host.newCode")} aria-label={t("host.newCode")} disabled={!srv.code}
                 onClick={() => store.setConfirm({ kind: "newCode", server: srv.server || undefined, serverName: multi ? srv.name : undefined })}>
                 <IconRefresh size={16} />
               </button>
+              {!srv.code && srv.state.state === "disconnected" && <p className="field-error">{problemText(srv.state.reason)}</p>}
             </div>
-            <button className={multi ? "big-code compact" : "big-code"} title={t(done ? "common.copied" : "host.clickToCopy")} disabled={!srv.code}
-              onClick={() => copy(key, srv.code)}>
-              <span>{srv.code ? fmtCode(srv.code) : "––– –––"}</span>
-              <span className={done ? "copy-action done" : "copy-action"}>
-                {done ? <IconCheck size={20} /> : <IconCopy size={20} />}
-                <span className="visually-hidden">{t("host.copyCode")}</span>
-              </span>
-            </button>
-            {!srv.code && srv.state.state === "disconnected" && <p className="field-error">{problemText(srv.state.reason)}</p>}
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
       {host.pairingLocked ? (
         <div className="alert warn" role="alert">
           <IconWarn size={16} />

@@ -2083,17 +2083,6 @@ input:checked ~ .choice-check { visibility: visible; }
   overflow-wrap: anywhere;
   user-select: text;
 }
-.host-server-label {
-  min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 550;
-}
-.big-code.compact {
-  font-size: 24px;
-  line-height: 1.2;
-}
 .server-row-head {
   display: flex;
   align-items: center;

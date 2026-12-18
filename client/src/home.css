@@ -1,4 +1,4 @@
-/* 两栏在常规窗口内排布；长列表与展开的表单各自滚动，窄屏则合并成一页。 */
+/* 网页控制端的长列表与表单各自滚动，窄屏则合并成一页。 */
 .home {
   flex: 1;
   min-height: 0;
@@ -68,6 +68,84 @@
 .home .field-hint { color: var(--text-2); }
 .home .field-error { color: var(--bad); }
 
+/* 桌面首页共用一条滚动条，设备列表横跨两栏。 */
+.home:has(.with-host) {
+  overflow-y: auto;
+  scroll-padding-block: 20px;
+  padding: clamp(12px, 2vh, 30px) clamp(12px, 2.6vw, 42px);
+  --caption: 13px;
+  --label: 14px;
+}
+.home-inner.with-host {
+  --inset: clamp(16px, min(2.1vw, 2.55vh), 26px);
+  align-self: flex-start;
+  width: min(1100px, 100%);
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.with-host .connect-scroll { display: contents; }
+.with-host .card { padding: var(--inset); }
+.with-host .connect-card { width: 100%; height: auto; gap: 12px; }
+.with-host .connect-card .connect-heading { flex: none; min-height: 28px; margin: 0; }
+.with-host .connect-heading .card-title { max-width: 100%; font-size: 20px; }
+.with-host .crystal-mark { display: none; }
+.with-host .connect-form { gap: 12px; padding: 0; }
+.with-host .connect-form .field { gap: 7px; }
+.with-host .connect-form .field-label { padding: 0; }
+.with-host .connect-form .field-label .text-btn { background: none; color: var(--primary); }
+.with-host .connect-form .glass-select select { min-height: 40px; }
+.with-host :is(.choices, .code-entry, .glass-select select, .device-search, .pairing-code, :where(.single-code) .big-code) {
+  background: var(--sunken);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+.with-host :is(.code-entry, .device-search, .glass-select select):focus-within:not(.invalid) {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--ring);
+}
+.with-host .code-entry { min-height: 46px; }
+.with-host .code-entry.invalid { border-color: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+.with-host .choices { --pad: 3px; }
+.with-host .choices label > span, .with-host .choices .choice-lens { border-radius: 6px; }
+.with-host .choices .choice-lens {
+  background: var(--seg-active);
+  box-shadow: var(--shadow-sm);
+}
+.with-host .choices.modes label > span { min-height: 52px; }
+.with-host .choices.presets label > span { min-height: 32px; }
+.with-host :is(.choices, .code-entry, .connect-button)::after, .with-host .choice-lens::before { display: none; }
+.with-host .paste-btn, .with-host .device-item .avatar {
+  background: var(--accent-soft);
+  color: var(--primary);
+  border-radius: 6px;
+  box-shadow: none;
+}
+.with-host .paste-btn { min-height: 32px; }
+.with-host .paste-btn:hover, .with-host .pairing-code:hover { background: var(--press); }
+.with-host .connect-button {
+  flex: 1;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 16px;
+  min-height: 42px;
+  border-radius: 8px;
+  box-shadow: none;
+}
+.with-host .connect-button:enabled { background: #1769cf; border-color: transparent; color: white; }
+.with-host .connect-button:enabled:hover { background: #125ab3; }
+.with-host .connect-button > span:not(.spinner) { flex: none; }
+.with-host .connect-button svg { width: 19px; padding: 0; background: none; box-shadow: none; color: inherit; }
+.with-host .card-foot { padding-top: 0; }
+.home .with-host .icon-btn { width: 32px; height: 32px; color: var(--text-2); }
+.with-host .icon-btn:disabled { color: var(--text-3); }
+.with-host .icon-btn svg, .with-host .copy-action svg { width: 17px; height: 17px; }
+
 /* 连接区 */
 .connect-card {
   width: min(100%, 760px);
@@ -83,7 +161,7 @@
   max-width: 78%;
   letter-spacing: .01em;
 }
-.connect-heading .card-title:lang(en) { font-size: clamp(23px, 2.45vw, 36px); line-height: 1.15; }
+.controller-only .connect-heading .card-title:lang(en) { font-size: clamp(23px, 2.45vw, 36px); line-height: 1.15; }
 .crystal-mark {
   position: relative;
   width: min(19%, 15vh);
@@ -106,7 +184,7 @@
   flex-direction: column;
   gap: var(--space);
 }
-.connect-form:has(.resolution-field, .pairing-field, #connect-relay) { gap: clamp(10px, 1.85vh, 22px); }
+.controller-only .connect-form:has(.resolution-field, .pairing-field, #connect-relay) { gap: clamp(10px, 1.85vh, 22px); }
 .connect-form .field { gap: clamp(7px, 1.25vh, 14px); }
 .connect-form .glass-select { font-size: clamp(14px, 2.35cqi, 16px); }
 .connect-form .glass-select select { min-height: 44px; }
@@ -127,7 +205,7 @@
   /* 优先把空间让给表单，标题区缩到最小后才让整栏滚动。 */
   .connect-card { height: 100%; }
   .connect-heading { flex: 0 1 clamp(96px, 40vh - 110px, 310px); min-height: 56px; }
-  .connect-card:has(#connect-relay) .connect-heading { flex-basis: clamp(68px, 24vh - 72px, 210px); }
+  .controller-only .connect-card:has(#connect-relay) .connect-heading { flex-basis: clamp(68px, 24vh - 72px, 210px); }
   .crystal-mark { width: auto; height: min(68%, 12vh, 16cqi); }
   .connect-form { flex: none; padding-bottom: 8px; }
   .connect-form:has(.resolution-field[open]) { gap: clamp(10px, 1.45vh, 18px); }
@@ -204,14 +282,18 @@
   font-size: clamp(12px, 2.3cqi, 17px);
 }
 @container card (width < 460px) {
+  .modes:has(> label:nth-of-type(6)) .choice-lens { visibility: hidden; }
+  .modes:has(> label:nth-of-type(6)) input:checked + span { background: var(--seg-active); }
   .modes:has(> label:nth-of-type(6)) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .modes:has(> label:nth-of-type(6)) label > span { flex-direction: row; min-height: 42px; }
+  .choices.modes:has(> label:nth-of-type(6)) label > span { flex-direction: row; min-height: 42px; }
 }
 @container card (width < 365px) {
+  .modes .choice-lens { visibility: hidden; }
+  .modes input:checked + span { background: var(--seg-active); }
   .modes { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .modes:not(:has(> label:nth-of-type(6))) label { grid-column: span 2; }
   .modes:has(> label:nth-of-type(5):last-child) label:nth-last-child(-n + 2) { grid-column: span 3; }
-  .modes label > span { flex-direction: row; min-height: 42px; }
+  .choices.modes label > span { flex-direction: row; min-height: 42px; }
 }
 .choices svg { flex: none; }
 .modes svg { width: clamp(21px, 3.8cqi, 29px); height: auto; }
@@ -363,7 +445,7 @@
 .connect-form .pairing-input:focus { border-color: var(--primary); box-shadow: var(--edge), 0 0 0 2px var(--ring); }
 .terminal-explainer { min-height: clamp(90px, 13.6vh, 140px); padding: 18px; background: var(--well); border-radius: var(--r-lg); }
 
-/* 操作区与表单右对齐，只在箭头上使用实色。 */
+/* 连接操作区 */
 .card-actions { justify-content: flex-end; flex-wrap: wrap; }
 .card-actions .large, .connect-button {
   min-height: clamp(44px, 5.8vh, 52px);
@@ -408,10 +490,11 @@
 .server-note button { color: var(--primary); min-height: 26px; }
 
 /* 本机 */
-.host-card { flex: none; gap: clamp(10px, 1.85vh, 20px); padding-bottom: clamp(12px, 2.15vh, 24px); }
+.host-card { flex: none; gap: 12px; border-inline-start: 1px solid var(--border); }
 .host-card .card-head { flex-wrap: nowrap; }
-.host-identity { min-width: 0; }
-.host-name { margin-top: 4px; font-size: var(--caption); color: var(--text-2); user-select: text; }
+.host-identity { min-width: 0; display: flex; align-items: center; gap: 12px; }
+.host-identity .card-title { flex: none; }
+.host-name { font-size: var(--caption); color: var(--text-2); user-select: text; }
 .host-card .status-pill {
   min-height: clamp(26px, 3.5vh, 34px);
   height: auto;
@@ -423,7 +506,29 @@
   font-weight: 450;
 }
 .codes, .pairing-row, .code-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: clamp(6px, 1vh, 10px); }
-.codes { gap: clamp(10px, 2.2vh, 22px); }
+.codes { gap: 14px; }
+.host-server-label { display: flex; min-width: 0; align-items: center; gap: 8px; font-size: var(--label); font-weight: 550; }
+.code-main { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.code-main .field-error { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.single-code .big-code { grid-area: 2 / 1 / auto / -1; }
+.relay-codes {
+  padding-inline: 12px 6px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.relay-codes .code-main { grid-template-columns: minmax(0, 1fr) auto auto; padding-block: 4px; }
+.relay-codes .code-main + .code-main { border-top: 1px solid var(--border); }
+.relay-codes .big-code {
+  min-height: 36px;
+  padding: 0;
+  gap: clamp(8px, 5cqi, 24px);
+  font-size: clamp(17px, 4.5cqi, 20px);
+  border: none;
+  background: none;
+  box-shadow: none;
+}
+.relay-codes .copy-action { width: 32px; }
+.pairing-row .code-label { flex-wrap: wrap; gap: 4px 8px; }
 .code-label, .pairing-actions, .host-access summary {
   display: flex;
   align-items: center;
@@ -432,7 +537,6 @@
 .code-label { justify-content: space-between; }
 .code-label > :first-child { flex: none; }
 .code-label .field-hint { font-weight: 400; font-size: max(12px, .8em); text-align: right; }
-.code-label .ellipsis { margin-inline-start: auto; }
 .big-code {
   justify-content: space-between;
   min-height: clamp(51px, 8vh, 78px);
@@ -494,7 +598,27 @@
 /* 设备 */
 .devices { flex: 1 0 auto; gap: clamp(10px, 1.85vh, 19px); }
 .devices .card-head { flex-wrap: nowrap; }
-.with-host .devices { border-top: 1px solid var(--border); padding-top: clamp(12px, 2.35vh, 24px); }
+.with-host .devices {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 26%);
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.with-host .devices > * { grid-column: 1 / -1; }
+.with-host .devices .card-head { grid-area: 1 / 1; justify-content: flex-start; }
+.with-host .device-search { grid-area: 1 / 2; }
+@media (width >= 1000px) {
+  .with-host .devices { grid-template-columns: auto minmax(0, 1fr) minmax(260px, 26%); column-gap: 20px; align-items: center; }
+  .with-host .device-transfer-hint { grid-area: 1 / 2; }
+  .with-host .device-search { grid-area: 1 / 3; }
+}
+.with-host .device-transfer-hint { margin: 0; color: var(--text-3); font-size: var(--caption); }
+.with-host .device-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 264px), 1fr)); align-items: start; gap: 10px; }
+.with-host .device-item { font-size: 14px; border-radius: 9px; padding: 7px 10px; }
+.with-host .device-main { gap: 10px; min-height: 42px; }
+.with-host .device-item .avatar { width: 36px; }
 .devices .card-title { font-size: clamp(17px, 1.5vw, 22px); }
 .devices .count {
   min-width: 1.85em;
@@ -608,13 +732,13 @@
 .device-relay { flex: none; max-width: 45%; padding: 1px 5px; border-radius: 4px; color: var(--primary); background: var(--accent-soft); }
 
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .connect-form :is(.choices, .code-entry, .glass-select, .connect-button) {
+  :where(.controller-only) .connect-form :is(.choices, .code-entry, .glass-select, .connect-button) {
     -webkit-backdrop-filter: blur(10px) saturate(135%);
     backdrop-filter: blur(10px) saturate(135%);
   }
 }
 @supports (backdrop-filter: url("#glass-track")) {
-  .connect-form :is(.choices, .code-entry, .connect-button) { backdrop-filter: url("#glass-track") blur(6px) saturate(130%); }
+  :where(.controller-only) .connect-form :is(.choices, .code-entry, .connect-button) { backdrop-filter: url("#glass-track") blur(6px) saturate(130%); }
 }
 @media (prefers-reduced-motion: no-preference) {
   .device-pane { animation: enter-left .52s var(--ease); }
@@ -675,8 +799,7 @@
   .device-scroll { padding-block: 10px; }
   .devices { gap: 7px; }
   .with-host .devices { padding-top: 8px; }
-  .device-scroll .card-foot { padding-top: 8px; line-height: 1.4; }
-  .device-scroll .host-name { margin-top: 1px; }
+  .devices .card-foot { padding-top: 8px; line-height: 1.4; }
   .host-access summary { min-height: 28px; }
   .device-search input { height: 30px; }
   .device-main { min-height: 38px; }
@@ -704,6 +827,8 @@
   .choices:lang(en) label > span { font-size: 11.5px; }
 }
 @media (width < 760px) {
+  .with-host .host-card { border-inline-start: 0; border-top: 1px solid var(--border); }
+  .with-host .devices { display: flex; }
   .home { overflow-y: auto; padding: 12px 14px 24px; --space: 19px; --label: 16px; --inset: 21px; }
   .home-inner { width: min(540px, 100%); display: flex; flex-direction: column; align-self: flex-start; gap: 24px; }
   .device-pane { flex: none; }
@@ -719,7 +844,7 @@
   .controller-only .device-pane { margin-block: 0; }
   .controller-only .devices-empty { padding-block: 8px; flex-direction: row; text-align: left; }
   .devices-empty img { width: min(32%, 120px); }
-  .device-scroll .card-foot { font-size: 12px; }
+  .devices .card-foot { font-size: 12px; }
   .home .card-foot { justify-content: flex-start; }
 }
 @media (pointer: coarse) {

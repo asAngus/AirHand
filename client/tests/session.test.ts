@@ -6,7 +6,6 @@ import { stripTypeScriptTypes } from "node:module";
 import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
 import { ApplicationWindow } from "../src/lib/application-window.ts";
 import { extensionResolution, oriented } from "../src/lib/connection-form.ts";
-import { renderPlan } from "../src/lib/enhance.ts";
 import { fitSize, stricter, targetSize, viewMaxShort } from "../src/lib/fit.ts";
 import * as media from "../src/lib/media.ts";
 import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
@@ -49,7 +48,7 @@ function fakePopout(w: number, h: number) {
 
 // Load the actual session class with browser/backend dependencies replaced by
 // small fakes. This tests delivery ordering without a WebView or network.
-function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboard: boolean) => Promise<any>, apiKind = "desktop") {
+function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboard: boolean) => Promise<any>, apiKind = "desktop", os = "mac", dpr = 1) {
   const source = fs.readFileSync(new URL("../src/lib/session.ts", import.meta.url), "utf8")
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
   const js = stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nglobalThis.RemoteSession = RemoteSession;";
@@ -64,8 +63,8 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
       screenChanged = cb;
       return () => { screenChanged = undefined; };
     },
-    fitSize, stricter, targetSize, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
-    extractPastePayload, OS: "mac",
+    fitSize, stricter, targetSize, viewMaxShort, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: dpr,
+    extractPastePayload, OS: os,
     codecUsable: () => true, bestCodec: () => "h264",
     RECOVERS: { captureRecovered: "captureFailed", audioRecovered: "audioFailed" },
     store: { get: () => storeState },
@@ -399,6 +398,50 @@ test("本地适应窗口：解除窗口对串流的限制，缩放和指针定�
   s.setScaleMode("fit");
   assert.deepEqual(limits(), [946, 0, 720]);
   assert.equal(h.calls.some((c) => c[0] === "settings"), false);
+});
+
+test("Windows 看 Mac：1080p 缩窗保留串流细节，按物理像素缩小，低画质和缩略图仍受限", () => {
+  const h = sessionHarness(undefined, "desktop", "win", 1.25);
+  const s = h.create("desktop");
+  const area = { width: 1024, height: 576 };
+  const layouts: any[] = [];
+  s.view.setLayout = (_: number, size: any, level: string) => layouts.push([size, level]);
+  Object.assign(s, {
+    sid: 7, settings: { maxShort: 1080 }, hostPlatform: "mac",
+    hostEl: { getBoundingClientRect: () => area, classList: { toggle() {} } },
+    displays: [{ index: 0, name: "Mac", width: 1920, height: 1080 }],
+    frames: [{ w: 1920, h: 1080 }],
+  });
+  s.setInteractive(true);
+  const limit = () => s.wantedView()[0].maxShort;
+  assert.equal(limit(), 1080);
+  assert.deepEqual(plain(layouts.at(-1)), [{ w: 1280, h: 720 }, "off"]);
+  assert.equal(s.screen.style.width, "1024px");
+  assert.notEqual(s.screen.style.left, "");
+  assert.deepEqual(plain(s.locate(512, 288)), { stream: 0, x: 0.5, y: 0.5 });
+  s.settings.maxShort = 720;
+  assert.equal(stricter(limit(), s.effectiveSettings().maxShort), 720);
+  s.setScaleMode("native", 0.75);
+  assert.deepEqual(plain(layouts.at(-1)), [{ w: 1440, h: 810 }, "off"]);
+  assert.equal(limit(), 0);
+  s.setScaleMode("native");
+  assert.deepEqual(plain(layouts.at(-1)), [null, "off"]);
+  s.setScaleMode("localFit");
+  assert.equal(limit(), 0);
+  s.setScaleMode("fit");
+  s.setInteractive(false);
+  assert.equal(limit(), 720);
+  assert.deepEqual(plain(layouts.at(-1)), [null, "off"]);
+  s.setInteractive(true);
+  area.width = 640;
+  area.height = 360;
+  s.layout();
+  assert.equal(limit(), 900, "小窗口最多请求显示尺寸的两倍");
+  s.hostPlatform = "windows";
+  s.layout();
+  assert.equal(limit(), 450);
+  assert.deepEqual(plain(layouts.at(-1)), [null, "off"]);
+  assert.equal(h.calls.some(c => c[0] === "setResolution"), false);
 });
 
 test("本地缩小：50% 和 75% 以收到的画面为准，保留画质上限；总览缩略图仍按窗口请求", () => {

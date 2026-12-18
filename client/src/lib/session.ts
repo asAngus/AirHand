@@ -74,7 +74,7 @@ import { RECOVERS, type SessionNotice } from "./messages";
 import { CODEC_LABEL } from "./presets";
 import { store } from "./store";
 import { fitSize, targetSize, viewMaxShort } from "./fit";
-import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
+import type { Area, EnhanceLevel } from "./enhance";
 import { hitTest, layoutTiles, placeDisplays, type Rect } from "./screens";
 import { Popout } from "./popout";
 import { OS } from "./platform";
@@ -1297,6 +1297,12 @@ export class RemoteSession implements GamepadTarget {
     return this.interactive ? store.get().enhance : "off";
   }
 
+  /** Windows 查看 Mac 的单屏桌面时，在编码之后按窗口物理像素缩小。总览仍优先省流。 */
+  private get preserveMacDetail() {
+    return OS === "win" && api.kind === "desktop" && this.hostPlatform === "mac" && this.interactive
+      && (this.mode === "desktop" || this.viewOnly) && !this.extension;
+  }
+
   /**
    * 摆好每一路画面。主窗口：只有一路时和以前一样，画面在显示区域里 1:1 或等比缩放；好几路时按对方的显示器在桌面上的位置
    * 拼在一起、整体缩放到显示区域里（screens.ts），每一路在自己那一块里再 1:1 或等比缩放。
@@ -1330,12 +1336,15 @@ export class RemoteSession implements GamepadTarget {
     if (main.length === 1) {
       const m = main[0];
       const { w: fw, h: fh } = this.frameSize(m);
-      const size = area ? fitSize(fw, fh, area.w, area.h) : { w: Math.round(fw * zoom), h: Math.round(fh * zoom), exact: zoom === 1 };
+      // 固定 50% / 75% 时也让 Worker 和本地布局使用同一个边界，避免两次取整相差一行。
+      const bounds = zoom < 1 && this.preserveMacDetail ? { w: Math.round(fw * zoom), h: Math.round(fh * zoom) } : area;
+      const size = bounds ? fitSize(fw, fh, bounds.w, bounds.h) : { w: Math.round(fw * zoom), h: Math.round(fh * zoom), exact: zoom === 1 };
       tiles = [{ x: 0, y: 0, w: size.w, h: size.h }];
       box = size;
-      // 1:1 显示，或者画面增强时 canvas 就是显示的大小（Worker 按同样的算法放大好了）：不能再让浏览器插值
-      snap = size.exact || renderPlan(fw, fh, area, enhance).enhance;
-      this.sendLayout(m, area, enhance);
+      // Worker 已经画到显示大小，必须落在整设备像素上，避免浏览器再插值一次。
+      const shrink = this.preserveMacDetail && (size.w < fw || size.h < fh);
+      snap = size.exact || enhance !== "off" || shrink;
+      this.sendLayout(m, bounds, enhance, shrink);
     } else if (main.length > 1) {
       const placed = layoutTiles(placeDisplays(main.map((i) => this.displays[this.shown[i]])), area, zoom);
       tiles = placed.tiles;
@@ -1398,7 +1407,8 @@ export class RemoteSession implements GamepadTarget {
     const display = this.displays.find((x) => x.name === d.name);
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
     const size = fitSize(fw, fh, area.w, area.h);
-    this.sendLayout(i, area, enhance);
+    const shrink = this.preserveMacDetail && (size.w < fw || size.h < fh);
+    this.sendLayout(i, area, enhance, shrink);
     const ss = p.screen.style;
     ss.width = `${size.w / dpr}px`;
     ss.height = `${size.h / dpr}px`;
@@ -1408,7 +1418,7 @@ export class RemoteSession implements GamepadTarget {
     st.width = ss.width;
     st.height = ss.height;
     ss.left = ss.top = "";
-    if (size.exact || renderPlan(fw, fh, area, enhance).enhance) {
+    if (size.exact || enhance !== "off" || shrink) {
       const r = p.screen.getBoundingClientRect();
       const align = (v: number) => (Math.round(v * dpr) - v * dpr) / dpr;
       ss.left = `${align(r.left)}px`;
@@ -1424,9 +1434,9 @@ export class RemoteSession implements GamepadTarget {
     return d ? { w: d.width, h: d.height } : { w: 16, h: 9 };
   }
 
-  /** 告诉 Worker 第 stream 路画面怎么显示（变了才发）。不增强时显示区域用不上，不发：拖动窗口边框时不用每一下都重画 */
-  private sendLayout(stream: number, area: Area | null, enhance: EnhanceLevel) {
-    const shown = enhance === "off" ? null : area;
+  /** 不锐化也可以单独做高质量缩小。其它情况关着增强时无需在拖动窗口时重画。 */
+  private sendLayout(stream: number, area: Area | null, enhance: EnhanceLevel, shrink = false) {
+    const shown = enhance !== "off" || shrink ? area : null;
     const key = `${shown ? `${shown.w}x${shown.h}` : "-"}/${enhance}`;
     if (key === this.sentLayouts[stream]) return;
     this.sentLayouts[stream] = key;
@@ -1566,7 +1576,7 @@ export class RemoteSession implements GamepadTarget {
     const main = ds.map((_, k) => k).filter((k) => !this.homeOf(ds[k]));
     const infos = main.map((k) => this.displays[ds[k]]);
     if (vp && infos.length === 1) {
-      limits[main[0]] = viewMaxShort(infos[0].width, infos[0].height, vp.w, vp.h);
+      limits[main[0]] = viewMaxShort(infos[0].width, infos[0].height, vp.w, vp.h, this.preserveMacDetail);
     } else if (vp && infos.length > 1) {
       const { tiles } = layoutTiles(placeDisplays(infos), vp);
       infos.forEach((d, j) => (limits[main[j]] = viewMaxShort(d.width, d.height, tiles[j].w, tiles[j].h)));
@@ -1574,7 +1584,7 @@ export class RemoteSession implements GamepadTarget {
     ds.forEach((display, k) => {
       const area = this.homeOf(display)?.viewport;
       const d = this.displays[display];
-      if (area) limits[k] = viewMaxShort(d.width, d.height, area.w, area.h);
+      if (area) limits[k] = viewMaxShort(d.width, d.height, area.w, area.h, this.preserveMacDetail);
     });
     return ds.map((display, k) => ({ display, maxShort: limits[k] }));
   }

@@ -48,6 +48,17 @@ test("显示区域比屏幕大时不限；缩略图有下限", () => {
   assert.equal(viewMaxShort(1920, 1080, 0, 0), 0);
 });
 
+test("保留细节时，小窗口有上限，横竖屏、Retina 和全屏按实际宽高比计算", () => {
+  assert.equal(viewMaxShort(1920, 1080, 1920, 1080, true), 0);
+  assert.equal(viewMaxShort(1920, 1080, 1600, 900, true), 1080);
+  assert.equal(viewMaxShort(1080, 1920, 720, 1280, true), 1080);
+  assert.equal(viewMaxShort(2880, 1800, 1280, 720, true), 1080);
+  assert.equal(viewMaxShort(2880, 1800, 1920, 1200, true), 1200);
+  assert.equal(viewMaxShort(2880, 1800, 640, 480, true), 800);
+  assert.equal(viewMaxShort(1280, 720, 960, 540, true), 720);
+  assert.equal(viewMaxShort(1920, 1080, 0, 0, true), 0);
+});
+
 test("短边上限取较严的", () => {
   assert.equal(stricter(0, 0), 0);
   assert.equal(stricter(1080, 0), 1080);

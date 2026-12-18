@@ -34,13 +34,17 @@ export function targetSize(w: number, h: number, maxShort: number): [number, num
 
 /**
  * 对方的屏幕 `w`×`h`（物理像素）完整显示在 `vw`×`vh`（设备像素）的区域里，需要请求的短边上限。
- * 不用缩小时返回 0（不限）。被控端按它算出的宽高四舍五入之后也不会超出显示区域。
+ * 不用缩小时返回 0（不限）。保留细节时允许本地再缩小，仍受用户选择的画质上限约束。
  */
-export function viewMaxShort(w: number, h: number, vw: number, vh: number): number {
+export function viewMaxShort(w: number, h: number, vw: number, vh: number, preserveDetail = false): number {
   if (!(w > 0 && h > 0 && vw > 0 && vh > 0)) return 0;
   const s = Math.min(vw / w, vh / h);
   if (s >= 1) return 0;
-  return Math.max(MIN_VIEW_SHORT, Math.floor(Math.min(w, h) * s + 1e-6));
+  const visible = Math.floor(Math.min(w, h) * s + 1e-6);
+  // 小字先在采集端缩小再经视频压缩，笔画会糊在一起。普通窗口尽量保留 1080p，
+  // 小窗口至多多取一倍，超过 1080p 的显示区域仍按实际大小请求。
+  const detail = preserveDetail ? Math.min(1080, w, h, visible * 2) : 0;
+  return Math.max(MIN_VIEW_SHORT, visible, detail);
 }
 
 /** 两个短边上限取较严的（0 = 不限） */

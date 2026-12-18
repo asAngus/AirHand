@@ -23,8 +23,11 @@ test("1:1（原始大小显示、或者和显示区域差不多大）：只锐�
   assert.deepEqual(renderPlan(1600, 1000, { w: 1650, h: 1030 }, "high"), { w: 1600, h: 1000, enhance: true });
 });
 
-test("要缩小（窗口刚变小、新尺寸的画面还没到）：交给浏览器，不增强", () => {
-  assert.deepEqual(renderPlan(1920, 1080, { w: 1600, h: 900 }, "high"), { w: 1920, h: 1080, enhance: false });
+test("缩小到目标设备像素，超过 2 倍时退回画布高质量采样", () => {
+  assert.deepEqual(renderPlan(1920, 1080, { w: 1600, h: 900 }, "high"), { w: 1600, h: 900, enhance: true });
+  assert.deepEqual(renderPlan(1920, 1080, { w: 1280, h: 800 }, "off"), { w: 1280, h: 720, enhance: true });
+  assert.deepEqual(renderPlan(1920, 1080, { w: 960, h: 540 }, "low"), { w: 960, h: 540, enhance: true });
+  assert.deepEqual(renderPlan(3840, 2160, { w: 960, h: 540 }, "medium"), { w: 960, h: 540, enhance: false });
   assert.deepEqual(renderPlan(0, 0, { w: 1600, h: 900 }, "high"), { w: 0, h: 0, enhance: false });
 });
 

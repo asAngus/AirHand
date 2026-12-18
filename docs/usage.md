@@ -346,7 +346,7 @@ The checkbox resets for each connection. It requires a compatible Mac or Windows
 
 The desktop app remembers the view style and zoom level per device for both remote desktop and view-only sessions. The web console remembers them until you refresh or close the page. Remote apps and second displays don’t use this preference.
 
-- **Fit window** (default): when the window is smaller than the remote screen, the host scales the picture to the displayed size to avoid scaling twice and save bandwidth. If you drag the window border, the resolution changes once you stop.
+- **Fit window** (default) usually scales the picture on the host to save bandwidth. When viewing a single Mac display from the Windows desktop app, smaller windows keep up to 1080p of detail before scaling down to local display pixels. This can use more bandwidth within the selected quality limits. Resizing the window leaves the Mac display resolution unchanged.
 - **Fit window (keep stream resolution)**: the controller scales the entire picture to fit without stretching or scrollbars. Resizing the window doesn't change the stream resolution. This can use more bandwidth and decoding power than the default. Second display sessions already work this way, so they don't list this option separately.
 - **Actual size (1:1)**: each received pixel maps to one local display pixel. If the picture exceeds the window, the scroll styles above apply.
 - **Zoom to 50%, 75% or 150%–400%**: shrink or enlarge the picture locally by a fixed factor. Switching zoom levels keeps the center of the visible picture in view. Use the scrollbars if the picture still exceeds the window. As with 1:1, the window doesn't limit the stream resolution.
@@ -355,7 +355,7 @@ When the remote screen is larger than the requested resolution, the host scales 
 
 QUIC retransmits lost video packets. If a frame takes too long, the host resumes from a reference frame already at the controller or sends a keyframe.
 
-**Enhance (this device)**: Off / Low / Medium / High, off by default. When the picture is smaller than the window and has to be enlarged (a 1080p preset in full screen on a 2K / 4K screen, say), it's upscaled on this computer's GPU with a sharper filter (Catmull-Rom) and text edges are sharpened a little, on brightness only. When shrinking to fit the window, the browser scales the picture without enhancement. At 1:1 and fixed zoom levels, Enhance only sharpens and the browser handles any zoom. No extra bandwidth and practically no extra latency. Strong settings also make compression artifacts (blocks, ragged text edges) more visible, so pick Low at low bitrates. It only applies to the connection you're working in (thumbnails in the overview aren't processed), applies to all connections, and is remembered on this computer. Without WebGL2 the browser's own high-quality scaling is used instead (no sharpening). To actually get more detail, raise the resolution cap and bitrate: enhancement can only display what's received better.
+**Enhance (this device)** offers Off, Low, Medium and High. It defaults to Off. The local GPU scales the picture and sharpens text edges. Start with Low or Medium, since stronger settings can make compression artifacts more visible. The setting is saved on this computer for all connections and applies to the active session. When viewing a single Mac display from Windows, even Off scales a smaller window to its physical pixels, with no sharpening. Below half size or without WebGL2, the browser handles high-quality scaling instead.
 
 ### Screen annotations
 

@@ -481,7 +481,7 @@ const en: Record<MsgKey, Msg> = {
   "quality.enhance.low": "Low",
   "quality.enhance.medium": "Medium",
   "quality.enhance.high": "High",
-  "quality.enhance.hint": "Upscales the picture on this computer's GPU with a sharper filter and sharpens text edges, with no extra bandwidth. Strong settings also make compression artifacts more visible. Applies to all connections",
+  "quality.enhance.hint": "Scales the picture and sharpens text edges on this computer’s GPU. Try Low or Medium first. Stronger settings can make compression artifacts more visible. Applies to all connections.",
   "quality.fps": "Frame rate",
   "quality.bitrate": "Max bitrate",
   "quality.idleHint": "Almost no bandwidth when the screen is still",

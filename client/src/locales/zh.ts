@@ -492,7 +492,7 @@ export default {
   "quality.enhance.low": "弱",
   "quality.enhance.medium": "中",
   "quality.enhance.high": "强",
-  "quality.enhance.hint": "在这台电脑的显卡上把画面放大得更清楚、锐化文字边缘，不增加带宽；太强会让压缩的痕迹更明显。对所有连接生效",
+  "quality.enhance.hint": "在本机显卡上缩放画面并锐化文字边缘。建议先试弱或中，太强会让压缩痕迹更明显。对所有连接生效",
   "quality.fps": "帧率",
   "quality.bitrate": "码率上限",
   "quality.idleHint": "画面静止时几乎不占带宽",

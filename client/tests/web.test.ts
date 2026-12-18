@@ -16,6 +16,7 @@ function harness(
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
   const js = stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nglobalThis.WebConsole = WebConsole;";
   const commands: any[] = [];
+  const prefs = new Map<string, string>();
   const offeredImages: Array<{ sid: number; png: Uint8Array }> = [];
   const link: { events: ((ev: any) => void) | null; reply: Promise<any> } = { events: null, reply: Promise.resolve({ sid: 7 }) };
   const sandbox: any = {
@@ -28,6 +29,11 @@ function harness(
     readAllBytes: opts.readAllBytes ?? (async () => new Uint8Array()),
     blobToPngBytes: async (b: Blob) => new Uint8Array(await b.arrayBuffer()),
     navigator: { clipboard: { writeText, write: opts.write } },
+    THEME_KEY: "airhand.theme",
+    localStorage: {
+      setItem: (key: string, value: string) => prefs.set(key, value),
+      removeItem: (key: string) => prefs.delete(key),
+    },
     ConsoleLink: class {
       command(c: any) { commands.push(c); return Promise.resolve(); }
       offerImage(sid: number, png: Uint8Array) { offeredImages.push({ sid, png }); return Promise.resolve(); }
@@ -43,8 +49,16 @@ function harness(
     clipSeen: null, clipImageSeen: null, clipToWrite: null, clipBusy: false, clipRevision: 0, clipWriteTask: null,
     clips: new Set(),
   });
-  return { backend, commands, offeredImages, link };
+  return { backend, commands, offeredImages, link, prefs };
 }
+
+test("网页版明确选择跟随系统时也保存，不能在刷新后变回默认深色", async () => {
+  const { backend, prefs } = harness(async () => {});
+  for (const theme of ["light", "dark", "system"]) {
+    await backend.setTheme(theme);
+    assert.equal(prefs.get("airhand.theme"), theme);
+  }
+});
 
 function deferred() {
   let resolve!: () => void;

@@ -90,6 +90,8 @@ const BINARY_MIC: u8 = 2;
 const BINARY_FILE: u8 = 3;
 /// 二进制消息的类型：控制台粘贴或发送的剪贴板图片（PNG）
 const BINARY_IMAGE: u8 = 4;
+/// `5 | sid u32 LE | generation u32 LE | baseline JPEG`
+const BINARY_CAMERA: u8 = 5;
 /// 服务 → 控制台的二进制消息里，这个通道号是剪贴板里的文件的内容（控制台不会把它选做会话的通道）
 pub const FILE_CHANNEL: u32 = u32::MAX;
 /// 文件的内容里"没有错误"
@@ -182,6 +184,17 @@ pub fn parse_mic(b: &Bytes) -> Option<(u32, Bytes)> {
 /// 控制台发来的剪贴板图片 `4u8 | sid u32 LE | PNG` → `(sid, PNG)`
 pub fn parse_image(b: &Bytes) -> Option<(u32, Bytes)> {
     parse_sid_payload(BINARY_IMAGE, b)
+}
+
+fn parse_camera(b: &Bytes) -> Option<(u32, u32, Bytes)> {
+    if b.first() != Some(&BINARY_CAMERA)
+        || !(10..=9 + airhand_proto::session::MAX_CAMERA_JPEG).contains(&b.len())
+    {
+        return None;
+    }
+    let sid = u32::from_le_bytes(b[1..5].try_into().ok()?);
+    let generation = u32::from_le_bytes(b[5..9].try_into().ok()?);
+    Some((sid, generation, b.slice(9..)))
 }
 
 /// 控制台发来的文件内容 `3u8 | req u32 LE | 错误 u32 LE | 数据` → `(req, 结果)`
@@ -526,6 +539,10 @@ where
                     } else if let Some((sid, packet)) = parse_mic(&b) {
                         if let Ok((svc, svc_sid)) = console.resolve_sid(sid) {
                             let _ = svc.mic(svc_sid, packet);
+                        }
+                    } else if let Some((sid, generation, jpeg)) = parse_camera(&b) {
+                        if let Ok((svc, svc_sid)) = console.resolve_sid(sid) {
+                            svc.camera(svc_sid, generation, jpeg);
                         }
                     } else if let Some((req, data)) = parse_file(&b) {
                         console.local.reply(req, Reply::Data(data));

@@ -9,9 +9,9 @@
 //!   仅为当前用户安装时（见 `winsvc::user`）没有系统服务，和调试构建直接运行时一样，被控端在本进程里运行。
 //!   macOS / Linux 的被控端一直在本进程里运行；
 //! * macOS 的登录时自动启动是系统的登录项（见 [`login_item`]），第一次从"应用程序"文件夹运行时默认打开；
-//! * 配置和数据只有一个 `config.toml`（见 [`config`]）：服务器设置、本机的控制码、控制台的"我的设备"
+//! * `config.toml`（见 [`config`]）保存服务器设置、本机的控制码、控制台的"我的设备"
 //!   （见 [`devices`]）。Windows 在安装目录，macOS 在 `~/Library/Application Support/app.airhand.client/`，
-//!   Linux 在 `~/.config/airhand/`；被删掉了会自动重新生成。其余运行时产生的文件退出时删除（见 [`ephemeral`]）；
+//!   Linux 在 `~/.config/airhand/`；被删掉了会自动重新生成。主页背景和防窥图片单独存放，临时文件退出时删除（见 [`ephemeral`]）；
 //! * 界面支持中文 / 英文，默认跟随系统语言，选过的记在 `config.toml` 里（见 [`i18n`]）；
 //! * macOS 可以在远程控制时暂停 AWDL（隔空投送等用的 Wi-Fi 直连），走 Wi-Fi 时不再周期性地卡顿（见 `awdl`）；
 //! * 自动检查更新（GitHub Releases，正式版 / 预发布版两个通道），托盘菜单、控制台里一键更新（见 [`update`]）。
@@ -44,6 +44,7 @@ mod tray;
 #[cfg(target_os = "macos")]
 mod uninstall;
 mod update;
+mod wallpaper;
 #[cfg(windows)]
 mod winsvc;
 
@@ -87,17 +88,25 @@ pub struct AppState {
     theme: Mutex<theme::Theme>,
     /// 系统快捷键捕获与传递状态（见 [`keygrab`]）
     keygrab: keygrab::Coordinator,
-    /// 控制台关闭再打开时沿用上次的光标设置。
+    /// 控制台关闭再打开时沿用上次的控制端偏好。
     software_cursor: AtomicBool,
+    play_remote_sound: AtomicBool,
 }
 
 #[cfg(windows)]
 impl AppState {
-    /// 为所有用户安装时，配置文件只能由服务写。不能把未连接误报成保存成功。
+    /// 为所有用户安装时，配置文件只能由服务写。只有管道重连时会补发的偏好允许离线排队。
     fn send_to_service(&self, msg: winsvc::ipc::ToAgent) -> Result<(), Problem> {
+        use winsvc::ipc::ToAgent;
         let connected = self.hub.borrow().service.is_some_and(|s| s.connected);
+        let queued = matches!(
+            msg,
+            ToAgent::SetTheme { .. }
+                | ToAgent::SetSoftwareCursor { .. }
+                | ToAgent::SetPlayRemoteSound { .. }
+        );
         match &self.services.lock().unwrap().host {
-            Some(Hosting::Service(link)) if connected => {
+            Some(Hosting::Service(link)) if connected || queued => {
                 link.send(msg);
                 Ok(())
             }
@@ -319,11 +328,23 @@ fn show_console_window(app: &AppHandle) {
     let state = app.state::<AppState>();
     let theme = *state.theme.lock().unwrap();
     let software_cursor = state.software_cursor.load(Ordering::Relaxed);
+    let play_remote_sound = state.play_remote_sound.load(Ordering::Relaxed);
     // Windows 上在主线程同步创建 WebView2 可能死锁，放到异步任务中创建
     tauri::async_runtime::spawn(async move {
         let handle = app.clone();
         let builder =
             WebviewWindowBuilder::new(&app, CONSOLE, WebviewUrl::App("index.html".into()))
+                // 控制台用临时数据目录，WebView 记不住授权。用户在连接里主动打开转发后，
+                // 只对控制台页面免去 WebView 的重复询问，系统的隐私权限仍然生效。
+                .on_permission_request(|view, kind| {
+                    if matches!(kind, PermissionKind::Microphone | PermissionKind::Camera)
+                        && console::is_console_page(&view)
+                    {
+                        PermissionResponse::Allow
+                    } else {
+                        PermissionResponse::Default
+                    }
+                })
                 // 把对方的一个显示器放到单独的窗口里（见 popout）
                 .on_new_window(move |url, features| popout::on_new_window(&handle, url, features));
         // WebView2 / WebKitGTK 需要一个数据目录（放在临时目录里，用完删除，见 ephemeral）；
@@ -340,9 +361,11 @@ fn show_console_window(app: &AppHandle) {
         };
         let builder = builder
             .title(console_title())
-            // WebView 数据目录是临时的，建窗时注入当前语言、外观和软件光标偏好。
+            // WebView 数据目录是临时的，建窗时注入当前设置，在第一次连接前就能读到。
             .initialization_script(format!(
-                "window.__AIRHAND_LANG__ = {:?}; window.__AIRHAND_THEME__ = {:?}; window.__AIRHAND_SOFTWARE_CURSOR__ = {software_cursor};",
+                "window.__AIRHAND_LANG__ = {:?}; window.__AIRHAND_THEME__ = {:?}; \
+                 window.__AIRHAND_SOFTWARE_CURSOR__ = {software_cursor}; \
+                 window.__AIRHAND_PLAY_REMOTE_SOUND__ = {play_remote_sound};",
                 i18n::current().code(),
                 theme.code()
             ))
@@ -389,7 +412,7 @@ fn console_title() -> String {
     "Airhand".into()
 }
 
-/// 主窗口里换了外观：窗口本身跟着换（macOS 的标题栏、窗口的底色），记进 config.toml
+/// 主窗口里换了外观：托盘立即记住，窗口本身跟着换（macOS 的标题栏、窗口的底色）。
 fn apply_theme(app: &AppHandle, theme: theme::Theme) {
     let state = app.state::<AppState>();
     *state.theme.lock().unwrap() = theme;
@@ -402,18 +425,6 @@ fn apply_theme(app: &AppHandle, theme: theme::Theme) {
             let _ = w.set_background_color(Some(theme::background(dark)));
         }
     }
-    #[cfg(windows)]
-    if state.service_mode {
-        if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
-            link.send(winsvc::ipc::ToAgent::SetTheme { theme });
-        }
-        return;
-    }
-    std::thread::spawn(move || {
-        if let Err(e) = config::save_theme(theme) {
-            warn!("can't save the theme: {e:#}");
-        }
-    });
 }
 
 /// 切换界面语言（托盘菜单或控制台），记进配置文件：选过一次之后不再跟随系统语言。
@@ -561,6 +572,10 @@ enum Action {
         number: u32,
     },
     #[cfg(windows)]
+    SetUsbKeyboardMouse {
+        on: bool,
+    },
+    #[cfg(windows)]
     SetVirtualDisplayGpu {
         gpu: String,
     },
@@ -692,6 +707,19 @@ fn do_action(app: &AppHandle, action: Action) {
             Some(Hosting::InProcess(_)) => host::terminal::host().terminate(number),
             #[cfg(windows)]
             Some(Hosting::Service(link)) => link.send(winsvc::ipc::ToAgent::EndTerminal { number }),
+            None => {}
+        },
+        #[cfg(windows)]
+        Action::SetUsbKeyboardMouse { on } => match &state.services.lock().unwrap().host {
+            Some(Hosting::Service(link)) => {
+                link.send(winsvc::ipc::ToAgent::SetUsbKeyboardMouse { on });
+            }
+            Some(Hosting::InProcess(_)) => {
+                let hub = state.hub.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    host::set_usb_keyboard_mouse(&hub, on)
+                });
+            }
             None => {}
         },
         #[cfg(windows)]
@@ -1125,8 +1153,18 @@ fn set_language(app: AppHandle, lang: Lang) {
 
 /// 主窗口切换外观（跟随系统 / 浅色 / 深色）
 #[tauri::command]
-fn set_theme(app: AppHandle, theme: theme::Theme) {
+async fn set_theme(app: AppHandle, theme: theme::Theme) -> Result<(), Problem> {
     apply_theme(&app, theme);
+    #[cfg(windows)]
+    if app.state::<AppState>().service_mode {
+        return app
+            .state::<AppState>()
+            .send_to_service(winsvc::ipc::ToAgent::SetTheme { theme });
+    }
+    tauri::async_runtime::spawn_blocking(move || config::save_theme(theme))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
 #[tauri::command]
@@ -1134,15 +1172,22 @@ async fn set_software_cursor(state: tauri::State<'_, AppState>, on: bool) -> Res
     state.software_cursor.store(on, Ordering::Relaxed);
     #[cfg(windows)]
     if state.service_mode {
-        if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
-            link.send(winsvc::ipc::ToAgent::SetSoftwareCursor { on });
-            return Ok(());
-        }
-        return Err(Problem::failed(
-            "the Airhand service isn't reachable from this session",
-        ));
+        return state.send_to_service(winsvc::ipc::ToAgent::SetSoftwareCursor { on });
     }
     tauri::async_runtime::spawn_blocking(move || config::save_software_cursor(on))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
+}
+
+#[tauri::command]
+async fn set_play_remote_sound(state: tauri::State<'_, AppState>, on: bool) -> Result<(), Problem> {
+    state.play_remote_sound.store(on, Ordering::Relaxed);
+    #[cfg(windows)]
+    if state.service_mode {
+        return state.send_to_service(winsvc::ipc::ToAgent::SetPlayRemoteSound { on });
+    }
+    tauri::async_runtime::spawn_blocking(move || config::save_play_remote_sound(on))
         .await
         .map_err(Problem::failed)?
         .map_err(|e| Problem::failed(format!("{e:#}")))
@@ -1386,6 +1431,11 @@ fn popout_close(app: AppHandle, label: String) -> Result<(), Problem> {
     }
 }
 
+#[tauri::command]
+fn popout_app(app: AppHandle, label: String, action: popout::AppAction) -> Result<(), Problem> {
+    popout::app_action(&app, &label, action).map_err(Problem::failed)
+}
+
 /// 自动更新的状态（控制台的设置里显示；之后的变化是 `update-changed` 事件）
 #[tauri::command]
 fn update_status(state: tauri::State<'_, AppState>) -> update::UpdateStatus {
@@ -1582,18 +1632,16 @@ pub fn run() {
             theme: Mutex::new(config::settings().theme),
             keygrab: keygrab::Coordinator::default(),
             software_cursor: AtomicBool::new(config::settings().software_cursor),
-        })
-        // 控制台的麦克风（把本机的麦克风发给对方，见 client/src/lib/mic.ts）：用户在连接里打开了才会用到，
-        // 直接允许，不再弹 WebView 自己的询问（控制台的数据目录是临时的，不然每次打开控制台都要问一遍）
-        .on_permission_request(|_, kind| match kind {
-            PermissionKind::Microphone => PermissionResponse::Allow,
-            _ => PermissionResponse::Default,
+            play_remote_sound: AtomicBool::new(config::settings().play_remote_sound),
         })
         .invoke_handler(tauri::generate_handler![
             console_url,
             set_language,
             set_theme,
+            wallpaper::wallpaper_load,
+            wallpaper::wallpaper_save,
             set_software_cursor,
+            set_play_remote_sound,
             host_state,
             read_terminal,
             virtual_display_gpus,
@@ -1608,6 +1656,7 @@ pub fn run() {
             popout_fullscreen,
             popout_focus,
             popout_close,
+            popout_app,
             devices_load,
             devices_save,
             server_config,

@@ -1,17 +1,26 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { forgetDevice, openSession, openTerminal, openTunnel, renameDevice, restoreDevice } from "../lib/actions";
+import { forgetDevice, openSession, openTerminal, openTunnel, renameDevice, resetDraft, restoreDevice, setAutoPrivacy } from "../lib/actions";
 import { api, type DeviceFiles, type SavedDevice } from "../lib/api";
 import { bestCodec } from "../lib/codec";
-import { deviceTitle, devicesOnRelays, fmtCode, matchDevice, relativeTime, sameDevice, type DeviceId } from "../lib/devices";
+import { devicePlatform, deviceTitle, devicesOnRelays, fmtCode, matchDevice, relativeTime, sameDevice, type DeviceId } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { sendToDevice } from "../lib/device-transfer";
 import { LocalFiles } from "../lib/files";
 import { errorText, sessionStateText } from "../lib/messages";
 import { matchPreset, presetName, presetSettings } from "../lib/presets";
-import type { DesktopMode, RemoteSession } from "../lib/session";
+import type { RemoteSession } from "../lib/session";
 import { isDesktop, store, useSession, useStore } from "../lib/store";
+import type { Draft } from "../lib/store";
+import { ToggleRow } from "./SettingsView";
 import devicesIllustration from "./devices.svg";
-import { IconAppWindow, IconExtension, IconEye, IconHistory, IconMonitor, IconPencil, IconSearch, IconTerminal, IconTrash, IconTunnel } from "./Icons";
+import {
+  IconAndroid, IconApple, IconAppWindow, IconHistory, IconLayers, IconLinux, IconMonitor,
+  IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTerminal, IconTrash, IconTunnel, IconWindows,
+} from "./Icons";
+
+const DEVICE_ICONS = {
+  mac: IconApple, ios: IconApple, windows: IconWindows, linux: IconLinux, android: IconAndroid, unknown: IconMonitor,
+};
 
 /** 网页版的列表只在本次访问中有效；不为显示历史额外存储设备数据。 */
 export function DeviceList() {
@@ -21,10 +30,11 @@ export function DeviceList() {
   const onlyServer = useStore((s) => web ? s.selectedServer : undefined);
   const devices = devicesOnRelays(useStore((s) => s.devices), servers, onlyServer);
   const saved = useStore((s) => s.devicesSaved);
+  const saveFailed = useStore((s) => s.devicesSaveFailed);
   const sessions = useStore((s) => s.sessions);
-  const disabled = useStore((s) => s.draft.busy || s.savingServers);
+  const baseBusy = useStore((s) => s.draft.busy || s.savingServers);
   const preset = useStore((s) => s.draft.preset);
-  const mode = useStore((s) => s.draft.mode === "terminal" || s.draft.mode === "tunnel" ? "desktop" : s.draft.mode);
+  const mode = useStore((s) => s.draft.mode);
   const codec = bestCodec(useStore((s) => s.decoders));
   const [query, setQuery] = useState("");
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
@@ -34,13 +44,13 @@ export function DeviceList() {
   const [hover, setHover] = useState<DeviceId | null>(null);
   const [notice, setNotice] = useState("");
   const [sending, setSending] = useState("");
-  const busy = useRef(false);
-  const canSend = !disabled && mode === "desktop" && !sending;
+  const sendingRef = useRef(false);
+  const canSend = !baseBusy && mode === "desktop" && !sending;
 
   async function send(d: SavedDevice, source: DeviceFiles | "clipboard") {
     const relay = servers.find((r) => r.server === d.server);
-    if (busy.current || !canSend || !relay?.link || relay.status.state !== "connected" || store.get().confirm) return;
-    busy.current = true;
+    if (sendingRef.current || !canSend || !relay?.link || relay.status.state !== "connected" || store.get().confirm) return;
+    sendingRef.current = true;
     setSending(deviceTitle(d));
     setNotice("");
     try {
@@ -60,7 +70,7 @@ export function DeviceList() {
     } catch (err) {
       setNotice(deviceTitle(d) + " · " + errorText(err));
     } finally {
-      busy.current = false;
+      sendingRef.current = false;
       setSending("");
     }
   }
@@ -108,25 +118,30 @@ export function DeviceList() {
     <section className="card devices" aria-labelledby="devices-title">
       <header className="card-head">
         <h2 id="devices-title" className="card-title">
-          <IconHistory size={21} />{t(web ? "devices.recent" : "devices.title")}
+          <IconLayers size={22} />{t(web ? "devices.recent" : "devices.title")}
           {devices.length > 0 && <span className="count">{devices.length}</span>}
         </h2>
-        {(devices.length > 0 || query) && (
-          <search className="device-search">
-            <IconSearch size={16} />
-            <input type="search" name="devices" ref={search} value={query} autoComplete="off" spellCheck={false}
-              placeholder={t("devices.search")} aria-label={t("devices.search")}
-              onChange={(e) => setQuery(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape" && !e.nativeEvent.isComposing) setQuery("");
-              }} />
-          </search>
-        )}
+        <button className="icon-btn" title={t("grid.add")} aria-label={t("grid.add")} disabled={baseBusy}
+          onClick={() => {
+            resetDraft();
+            store.goHome();
+          }}><IconPlus size={24} /></button>
       </header>
       {(notice || sending || (mode === "desktop" && shown.length > 0)) && (
         <p className="device-transfer-hint" role="status">
           {sending ? t("devices.sending", { name: sending }) : notice || t("devices.dropHint")}
         </p>
+      )}
+      {(devices.length > 0 || query) && (
+        <search className="device-search">
+          <IconSearch size={19} />
+          <input type="search" name="devices" ref={search} value={query} autoComplete="off" spellCheck={false}
+            placeholder={t("devices.search")} aria-label={t("devices.search")}
+            onChange={(e) => setQuery(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && !e.nativeEvent.isComposing) setQuery("");
+            }} />
+        </search>
       )}
       {removed && (onlyServer === undefined || removed.server === onlyServer) && (
         <div className="undo-bar" role="status">
@@ -143,14 +158,16 @@ export function DeviceList() {
             <DeviceItem key={`${d.server}/${d.code}`} device={d}
               serverName={!web && servers.length > 1 ? relay.name || d.server : undefined}
               session={mode === "application" ? undefined : open.find((s) => sameDevice(s, d))}
-              disabled={disabled || relay.status.state !== "connected"}
+              disabled={baseBusy || relay.status.state !== "connected"}
               mode={mode}
               canSend={canSend && relay.status.state === "connected"}
               highlighted={canSend && !!hover && sameDevice(hover, d)}
               hover={(on) => setHover(on ? d : null)}
               onFiles={(data) => fromBrowser(d, data)}
               onClipboard={() => void send(d, "clipboard")}
-              onOpen={() => void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode, server: d.server })}
+              onOpen={() => mode === "terminal" ? void openTerminal(d.code, { server: d.server })
+                : mode === "tunnel" ? void openTunnel(d.code, { server: d.server })
+                : void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode, server: d.server })}
               onApp={() => void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode: "application", server: d.server })}
               onForget={() => {
                 forgetDevice(d);
@@ -175,6 +192,7 @@ export function DeviceList() {
           </div>
         </div>
       )}
+      {saveFailed && <p className="field-error" role="alert">{t("devices.saveFailed")}</p>}
       {!saved && <p className="card-foot"><IconHistory size={16} />{t("devices.hintWeb")}</p>}
     </section>
   );
@@ -190,7 +208,7 @@ function DeviceItem({ device, serverName, session, disabled, mode, canSend, high
   serverName?: string;
   session?: RemoteSession;
   disabled: boolean;
-  mode: DesktopMode;
+  mode: Draft["mode"];
   onOpen: () => void;
   onApp: () => void;
   onForget: () => void;
@@ -198,9 +216,17 @@ function DeviceItem({ device, serverName, session, disabled, mode, canSend, high
   const t = useT();
   useSession(session);
   const [editing, setEditing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const more = useRef<HTMLButtonElement>(null);
+  const actions = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (expanded) actions.current?.scrollIntoView({ block: "nearest" });
+  }, [expanded]);
   const title = deviceTitle(device);
   const action = mode === "application" ? t("apps.choose") : mode === "desktop" ? "" : t(`connect.${mode}`);
-  const Icon = mode === "application" ? IconAppWindow : mode === "viewOnly" ? IconEye : mode === "extension" ? IconExtension : IconMonitor;
+  const platform = session?.hostPlatform ?? devicePlatform(device.os);
+  const canUsePrivacy = platform === "windows" || platform === "mac";
+  const Icon = DEVICE_ICONS[platform];
   const preset = device.quality && matchPreset(device.quality);
   const status = session
     ? session.state === "live" ? t("devices.open") : sessionStateText(session)
@@ -210,11 +236,47 @@ function DeviceItem({ device, serverName, session, disabled, mode, canSend, high
   const meta = (
     <span className="device-sub">
       {session && <span className={`dot ${session.state}`} />}
+      {mode === "desktop" && !session && canUsePrivacy && device.autoPrivacy && (
+        <span className="device-auto-privacy" title={t("devices.autoPrivacy")}>
+          <IconShield size={14} /><span className="visually-hidden">{t("devices.autoPrivacy")}</span>
+        </span>
+      )}
       <span>{fmtCode(device.code)}</span>
       {serverName && <span className="device-relay ellipsis" title={serverName}>{serverName}</span>}
       {status && <span className="ellipsis">· {status}</span>}
       {quality && <span className="ellipsis">· {quality}</span>}
     </span>
+  );
+  const summary = (
+    <>
+      <span className="avatar"><Icon size={19} /></span>
+      <span className="device-meta">
+        {editing ? (
+          <input className="device-rename" autoFocus defaultValue={title} maxLength={60} aria-label={t("devices.rename")}
+            autoComplete="off" spellCheck={false} enterKeyHint="done"
+            onFocus={(e) => e.currentTarget.select()}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+              if (e.key === "Escape") e.currentTarget.value = title;
+              if (e.key === "Escape" || e.key === "Enter") {
+                e.preventDefault();
+                e.currentTarget.blur();
+              }
+            }}
+            onBlur={(e) => {
+              if (e.currentTarget.value !== title) renameDevice(device, e.currentTarget.value);
+              setEditing(false);
+            }} />
+        ) : (
+          <>
+            {action && <span className="visually-hidden">{action} </span>}
+            <span className="device-name ellipsis">{title}</span>
+            {device.os && <span className="visually-hidden">{device.os}</span>}
+          </>
+        )}
+        {meta}
+      </span>
+    </>
   );
   return (
     <li className={`device-item ${session ? "open" : ""} ${highlighted ? "drop-target" : ""}`}
@@ -233,64 +295,76 @@ function DeviceItem({ device, serverName, session, disabled, mode, canSend, high
         e.preventDefault();
         hover(false);
         if (canSend && !editing && e.dataTransfer.types.includes("Files")) onFiles(e.dataTransfer);
+      }}
+      // 按下时先别让上一行失焦收起：列表会移动，松手时可能点不到原来的按钮。
+      // 点击标签时也要等浏览器把焦点交给开关。
+      onMouseDown={(e) => {
+        if (e.target instanceof Element && e.target.closest(".device-open, .more, label")) e.preventDefault();
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setExpanded(false);
+      }}
+      onKeyDown={(e) => {
+        if (expanded && e.key === "Escape") {
+          setExpanded(false);
+          more.current?.focus();
+        }
       }}>
       {editing ? (
-        <div className="device-meta">
-          <input className="device-rename" autoFocus defaultValue={title} maxLength={60} aria-label={t("devices.rename")}
-            onFocus={(e) => e.currentTarget.select()}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-              if (e.key === "Escape") e.currentTarget.value = title;
-              if (e.key === "Escape" || e.key === "Enter") {
-                e.preventDefault();
-                e.currentTarget.blur();
-              }
-            }}
-            onBlur={(e) => {
-              if (e.currentTarget.value !== title) renameDevice(device, e.currentTarget.value);
-              setEditing(false);
-            }} />
-          {meta}
-        </div>
+        <div className="device-main">{summary}</div>
       ) : (
-        <>
-          <button className="device-open" title={action ? `${action} · ${detail}` : detail}
-            disabled={disabled && !session} onClick={onOpen}
-            onKeyDown={(e) => {
-              if (api.kind !== "desktop" || !canSend || e.repeat || e.nativeEvent.isComposing || e.altKey || e.shiftKey ||
-                  !(e.ctrlKey || e.metaKey) || e.code !== "KeyV") return;
-              e.preventDefault();
-              onClipboard();
-            }}
-            onPaste={(e) => {
-              if (api.kind !== "web" || !canSend) return;
-              e.preventDefault();
-              onFiles(e.clipboardData);
-            }}>
-            <span className="avatar"><Icon size={19} /></span>
-            <span className="device-meta">
-              {action && <span className="visually-hidden">{action} </span>}
-              <span className="device-name ellipsis">{title}</span>
-              {meta}
-            </span>
-          </button>
-          <div className="device-actions">
-            {mode === "desktop" && /windows/i.test(device.os) && (
-              <button className="icon-btn" title={t("apps.choose")} aria-label={`${t("apps.choose")} ${title}`}
-                disabled={disabled} onClick={onApp}><IconAppWindow size={17} /></button>
-            )}
-            {mode !== "viewOnly" && <button className="icon-btn" title={t("devices.terminal")} aria-label={`${t("devices.terminal")} ${title}`}
-              disabled={disabled} onClick={() => void openTerminal(device.code, { server: device.server })}><IconTerminal size={16} /></button>}
-            {mode !== "viewOnly" && api.kind === "desktop" && api.tunnelAdd && (
-              <button className="icon-btn" title={t("devices.tunnel")} aria-label={`${t("devices.tunnel")} ${title}`}
-                disabled={disabled} onClick={() => void openTunnel(device.code, { server: device.server })}><IconTunnel size={16} /></button>
-            )}
-            <button className="icon-btn" title={t("devices.rename")} aria-label={`${t("devices.rename")} ${title}`}
-              onClick={() => setEditing(true)}><IconPencil size={15} /></button>
-            <button className="icon-btn" title={t("devices.forget")} aria-label={`${t("devices.forget")} ${title}`}
-              onClick={onForget}><IconTrash size={16} /></button>
-          </div>
-        </>
+        <button className="device-main device-open" title={action ? `${action} · ${detail}` : detail}
+          disabled={disabled && !session} onClick={(e) => {
+            e.currentTarget.focus({ preventScroll: true });
+            onOpen();
+          }}
+          onKeyDown={(e) => {
+            if (api.kind !== "desktop" || !canSend || e.repeat || e.nativeEvent.isComposing || e.altKey || e.shiftKey ||
+                !(e.ctrlKey || e.metaKey) || e.code !== "KeyV") return;
+            e.preventDefault();
+            onClipboard();
+          }}
+          onPaste={(e) => {
+            if (api.kind !== "web" || !canSend) return;
+            e.preventDefault();
+            onFiles(e.clipboardData);
+          }}>
+          {summary}
+        </button>
+      )}
+      <button ref={more} className="icon-btn more" aria-label={t("devices.actions", { name: title })}
+        aria-expanded={expanded} onClick={(e) => {
+          e.currentTarget.focus({ preventScroll: true });
+          setExpanded(!expanded);
+        }}><IconMore size={21} /></button>
+      {expanded && (
+        <div className="device-actions" ref={actions} onClick={() => setExpanded(false)}>
+          {canUsePrivacy && (
+            <div className="device-privacy" onClick={(e) => e.stopPropagation()}>
+              <ToggleRow
+                title={t("devices.autoPrivacy")}
+                desc={t("devices.autoPrivacyHint")}
+                checked={device.autoPrivacy === true}
+                onChange={(on) => setAutoPrivacy(device, on)}
+              />
+            </div>
+          )}
+          {mode === "desktop" && platform === "windows" && (
+            <button disabled={disabled} onClick={onApp}><IconAppWindow size={17} />{t("apps.choose")}</button>
+          )}
+          {mode !== "viewOnly" && mode !== "terminal" && (
+            <button disabled={disabled} title={t("devices.terminal")} onClick={() => void openTerminal(device.code, { server: device.server })}>
+              <IconTerminal size={17} />{t("connect.openTerminal")}
+            </button>
+          )}
+          {mode !== "viewOnly" && mode !== "tunnel" && api.kind === "desktop" && api.tunnelAdd && (
+            <button disabled={disabled} title={t("devices.tunnel")} onClick={() => void openTunnel(device.code, { server: device.server })}>
+              <IconTunnel size={17} />{t("devices.tunnel")}
+            </button>
+          )}
+          <button onClick={() => setEditing(true)}><IconPencil size={16} />{t("devices.rename")}</button>
+          <button onClick={onForget}><IconTrash size={16} />{t("devices.forget")}</button>
+        </div>
       )}
     </li>
   );

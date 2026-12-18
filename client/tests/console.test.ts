@@ -152,6 +152,7 @@ function workerHarness(file = "console-worker.ts") {
   const posted: { m: any; transfer: unknown[] }[] = [];
   const sockets: any[] = [];
   const players: any[] = [];
+  const outputs: any[] = [];
   const mics: any[] = [];
   const self: any = { postMessage: (m: any, o?: { transfer: unknown[] }) => posted.push({ m, transfer: o?.transfer ?? [] }) };
   class FakeSocket {
@@ -182,6 +183,19 @@ function workerHarness(file = "console-worker.ts") {
       constructor(out: (pkt: Uint8Array) => void) { this.out = out; mics.push(this); }
       setPort(p: unknown) { this.ports.push(p); }
     },
+    ScreenOutput: class {
+      updates = 0;
+      closed = false;
+      url: string;
+      latest: () => unknown;
+      status: (s: string) => void;
+      constructor(url: string, latest: () => unknown, status: (s: string) => void) {
+        Object.assign(this, { url, latest, status });
+        outputs.push(this);
+      }
+      update() { this.updates++; }
+      close() { this.closed = true; }
+    },
     VideoPlayer: class {
       decodeAvg = 0;
       pushed: number[] = [];
@@ -199,7 +213,7 @@ function workerHarness(file = "console-worker.ts") {
   };
   load(file, sandbox, []);
   const toWorker = (m: unknown) => self.onmessage({ data: m });
-  return { posted, sockets, players, mics, toWorker };
+  return { posted, sockets, players, outputs, mics, toWorker };
 }
 
 /** `ch | 媒体包`（头 24 字节 + 负载） */
@@ -568,4 +582,24 @@ test("两台设备同时接收同名文件时，各自只读对应批次，完�
   await tick();
   assert.equal(h.sent().at(-1).error, "expired");
   h.link.dispose();
+});
+
+
+test("独立解码线程把当前画面送到虚拟摄像头，重连后停止输出", () => {
+  const w = workerHarness("view-worker.ts");
+  const port: any = {};
+  w.toWorker({ t: "init", id: 4, canvas: { getContext: () => ({}) }, port });
+  port.onmessage({ data: { t: "screenOutput", generation: 9, url: "ws://localhost/example" } });
+  const output = w.outputs[0];
+  assert.equal(output.url, "ws://localhost/example");
+  w.players[0].latest = "current";
+  w.players[0].options.presented();
+  assert.equal(output.updates, 1);
+  assert.equal(output.latest(), "current");
+  output.status("ready");
+  assert.deepEqual(plain(w.posted.at(-1)?.m), { t: "screenOutput", id: 4, generation: 9, state: "ready" });
+  port.onmessage({ data: { t: "reset" } });
+  assert.equal(output.closed, true);
+  w.players[0].options.presented();
+  assert.equal(output.updates, 1);
 });

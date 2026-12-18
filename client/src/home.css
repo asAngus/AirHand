@@ -290,7 +290,7 @@
 }
 .code-entry input:placeholder-shown { font-size: clamp(16px, 2.65cqi, 20px); font-weight: 400; letter-spacing: 0; }
 .code-entry input::placeholder, .device-search input::placeholder { color: var(--text-3); opacity: 1; }
-.paste-btn, .copy-action, .device-item .avatar {
+.paste-btn, .device-item .avatar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -307,7 +307,7 @@
   font-weight: 500;
 }
 .paste-btn svg { width: 1.2em; height: auto; }
-.paste-btn:hover, .big-code:hover:enabled .copy-action, .pairing-code:hover { background-color: var(--press); }
+.paste-btn:hover, .pairing-code:hover { background-color: var(--press); }
 .resolution-size input, .connect-form .pairing-input {
   min-width: 0;
   width: 100%;
@@ -447,7 +447,17 @@
 }
 .big-code > span:first-child { user-select: text; white-space: pre; }
 .big-code:disabled { color: var(--text-3); }
-.copy-action { width: clamp(30px, 10cqi, 40px); aspect-ratio: 1; border-radius: 50%; }
+.copy-action {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: clamp(30px, 10cqi, 40px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  color: var(--text-2);
+}
+.big-code:enabled:is(:hover, :focus-visible) .copy-action:not(.done) { color: var(--text); background: var(--press); }
+.big-code:disabled .copy-action { color: inherit; }
 .copy-action.done { color: var(--good); background-color: var(--good-soft); }
 .pairing-code {
   padding: 0 14px 0 18px;

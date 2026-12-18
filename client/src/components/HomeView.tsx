@@ -223,6 +223,7 @@ function Codes({ host }: { host: HostState }) {
     <div className="codes">
       {codes.map((srv) => {
         const key = `code:${srv.server}`;
+        const done = copied === key;
         const tone = srv.state.state === "connected" && srv.code ? "good" : srv.state.state === "disconnected" ? "bad" : "warn";
         return (
           <div key={key} className="code-main">
@@ -236,12 +237,12 @@ function Codes({ host }: { host: HostState }) {
                 <IconRefresh size={16} />
               </button>
             </div>
-            <button className={multi ? "big-code compact" : "big-code"} title={t("host.clickToCopy")} disabled={!srv.code}
+            <button className={multi ? "big-code compact" : "big-code"} title={t(done ? "common.copied" : "host.clickToCopy")} disabled={!srv.code}
               onClick={() => copy(key, srv.code)}>
               <span>{srv.code ? fmtCode(srv.code) : "––– –––"}</span>
-              <span className="copy-action" aria-label={t("host.copyCode")}>
-                {copied === key ? <IconCheck size={17} /> : <IconCopy size={17} />}
-                {t(copied === key ? "common.copied" : "common.copy")}
+              <span className={done ? "copy-action done" : "copy-action"}>
+                {done ? <IconCheck size={20} /> : <IconCopy size={20} />}
+                <span className="visually-hidden">{t("host.copyCode")}</span>
               </span>
             </button>
             {!srv.code && srv.state.state === "disconnected" && <p className="field-error">{problemText(srv.state.reason)}</p>}

@@ -5,6 +5,7 @@ import type { SavedDevice } from "../src/lib/api.ts";
 import {
   MAX_DEVICES,
   deviceTitle,
+  devicesOnRelays,
   forgetDevice,
   matchDevice,
   patchDevice,
@@ -162,4 +163,29 @@ test("隐私屏偏好按设备记住并在重连时保留", () => {
   assert.equal(list[0].privacy, true);
   list = patchDevice(list, "482913", { privacy: false });
   assert.equal(list[0].privacy, false);
+});
+
+test("桌面首页合并已配置服务器，保留顺序、离线设备和各自的同码配对", () => {
+  const relays = [
+    { server: "a:4433", name: "香港", connected: true },
+    { server: "b:4433", name: "长沙", connected: false },
+    { server: "c:4433", name: "韩国", connected: true },
+    { server: "d:4433", name: "备用", connected: true },
+  ];
+  const list = ["a", ...Array(7).fill("b"), "c", "a", "a"].map((name, i) => ({
+    ...seen(i <= 1 ? "123456" : String(100000 + i)),
+    server: name + ":4433", hostKey: String(i), lastUsed: 100 - i,
+  })) as SavedDevice[];
+  const rows = devicesOnRelays(list, relays);
+  assert.equal(rows.length, 11);
+  assert.deepEqual(rows.map((row) => row.device), list);
+  assert.equal(rows[0].relay, relays[0]);
+  assert.equal(rows[1].relay, relays[1]);
+  assert.equal(rows[1].relay.connected, false);
+  assert.equal(rows[1].device.hostKey, "1");
+  assert.equal(rows.filter(({ device, relay }) => matchDevice(device, "长沙", relay.name)).length, 7);
+  assert.equal(devicesOnRelays(list, relays, "a:4433").length, 3);
+  assert.equal(devicesOnRelays(list, relays, "d:4433").length, 0);
+  assert.equal(devicesOnRelays(list, relays.slice(1)).length, 8);
+  assert.equal(devicesOnRelays(list, relays).length, 11);
 });

@@ -518,14 +518,16 @@ export function SessionView({ s }: { s: RemoteSession }) {
               className={`tb-btn icon ${menu === "keys" ? "on" : ""}`}
               aria-expanded={menu === "keys"}
               aria-label={t("session.shortcuts")}
-              title={s.systemKeysWanted ? t("session.shortcutsGrabbing") : t("session.shortcuts")}
+              title={s.systemKeysGrabActive ? t("session.shortcutsGrabbing")
+                : s.systemKeysPermissionMissing ? t("keys.needPermission")
+                : s.systemKeysGrabError ? t("shortcuts.failed") : t("session.shortcuts")}
               onClick={() => toggleMenu("keys")}
             >
               <IconKeyboard size={17} />
-              {s.systemKeysPermissionMissing ? (
+              {s.systemKeysGrabError ? (
                 <span className="tb-dot warn" />
               ) : (
-                s.systemKeysWanted && <span className="tb-dot" />
+                s.systemKeysGrabActive && <span className="tb-dot" />
               )}
             </button>
             {menu === "keys" && (
@@ -579,6 +581,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
                         </span>
                       </button>
                     ))}
+                    {s.systemKeysGrabError === "failed" && (
+                      <div className="dd-foot muted small" role="status">{t("keys.retryGrab")}</div>
+                    )}
                     {s.systemKeysPermissionMissing && (
                       <>
                         <div className="dd-foot muted small">{t("keys.needPermission")}</div>

@@ -8,6 +8,17 @@ export const MAX_DEVICES = 50;
 export type DeviceId = Pick<SavedDevice, "server" | "code">;
 export const sameDevice = (a: DeviceId, b: DeviceId) => a.server === b.server && a.code === b.code;
 
+/** 按最近使用顺序保留每条记录的原服务器。移除服务器只隐藏卡片，不删除配对。 */
+export function devicesOnRelays<R extends { server: string }>(
+  devices: SavedDevice[], relays: R[], onlyServer?: string,
+) {
+  const byServer = new Map(relays.map((r) => [r.server, r]));
+  return devices.flatMap((device) => {
+    const relay = byServer.get(device.server);
+    return relay && (onlyServer === undefined || device.server === onlyServer) ? [{ device, relay }] : [];
+  });
+}
+
 /** 控制码显示成 "123 456" */
 export const fmtCode = (code: string) => (code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code);
 
@@ -91,13 +102,14 @@ export const restoreDevice = (list: SavedDevice[], d: SavedDevice) =>
   sortDevices([d, ...forgetDevice(list, d)]).slice(0, MAX_DEVICES);
 
 /** 搜索：名字（不分大小写）、服务器或控制码（可以带空格） */
-export function matchDevice(d: SavedDevice, query: string): boolean {
+export function matchDevice(d: SavedDevice, query: string, serverName = ""): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
   const digits = q.replace(/\s/g, "");
   return (
     deviceTitle(d).toLowerCase().includes(q) ||
     d.name.toLowerCase().includes(q) ||
+    serverName.toLowerCase().includes(q) ||
     (!!d.server && d.server.toLowerCase().includes(q)) ||
     (/^\d+$/.test(digits) && d.code.includes(digits))
   );

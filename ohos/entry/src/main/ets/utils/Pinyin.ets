@@ -31,7 +31,7 @@ function indexRows(rows: string[], single: boolean): void {
     const group: PinyinGroup = { spelling, words: single ? parts[1].split('') : [parts[1]] };
     let digits = '';
     for (let i = 0; i < spelling.length; i++) {
-      digits += PINYIN_DIGITS[spelling.charCodeAt(i) - 97];
+      digits += PINYIN_DIGITS.charAt(spelling.charCodeAt(i) - 97);
     }
     indexGroup(spelling, group);
     indexGroup(digits, group);

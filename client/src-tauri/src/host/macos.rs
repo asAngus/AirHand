@@ -70,9 +70,14 @@ pub fn screen_allowed() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+/// 快捷键拦截失败时检查辅助功能授权。仅有发送事件的权限不能证明已获辅助功能授权。
+pub(crate) fn accessibility_allowed() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
 /// 能否注入键盘和鼠标事件
 pub fn input_allowed() -> bool {
-    unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() }
+    accessibility_allowed() || unsafe { CGPreflightPostEventAccess() }
 }
 
 /// 启动时只自动请求一次。先请求屏幕录制，再请求辅助功能，避免两个系统提示抢在一起。

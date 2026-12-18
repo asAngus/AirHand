@@ -21,7 +21,7 @@ function keyboard() {
   const sent: any[] = [];
   const timers = new Map<number, () => void>();
   let notify = () => {};
-  let session = { handle: 7, sid: 1, phase: "live" };
+  let session = { handle: 7, sid: 1, kind: "desktop", phase: "live", platform: "mac", viewOnly: false };
   const pad = runInNewContext(code, {
     AirhandController: { get: () => ({
       sendInput: (events: any[]) => sent.push(...events),
@@ -31,6 +31,8 @@ function keyboard() {
     }) },
     XComponentController: class {},
     inputMethod: { getController: () => ({}) },
+    KeyCode: { KEYCODE_TAB: 2049, KEYCODE_GRAVE: 2056, KEYCODE_META_LEFT: 2076, KEYCODE_META_RIGHT: 2077 },
+    KeyType: { Down: 0, Up: 1 },
     setTimeout: (cb: () => void) => { timers.set(1, cb); return 1; },
     clearTimeout: (id: number) => timers.delete(id),
   });
@@ -46,6 +48,81 @@ function keyboard() {
   };
   return { pad, type, timers, changeSession, events: () => JSON.parse(JSON.stringify(sent)) };
 }
+
+test("鸿蒙点击切窗口和切应用分别完整按下、释放 Command 与重音符或 Tab", () => {
+  const { pad, events } = keyboard();
+  pad.aboutToAppear();
+  for (const code of ["Backquote", "Tab", "Tab"]) pad.sendMacSwitch(code);
+  assert.deepEqual(events(), ["Backquote", "Tab", "Tab"].flatMap(code => [
+    { type: "key", code: "MetaLeft", down: true },
+    { type: "key", code, down: true },
+    { type: "key", code, down: false },
+    { type: "key", code: "MetaLeft", down: false },
+  ]));
+});
+
+test("切换目标前先提交九宫格待发字母，未完成的拼音不发往其他窗口", () => {
+  const { pad, type, timers, events } = keyboard();
+  pad.aboutToAppear();
+  pad.onT9KeyPress({ id: "2", digit: "2", lower: ["a", "b", "c"] });
+  pad.sendMacSwitch("Backquote");
+  assert.equal(timers.size, 0);
+  assert.deepEqual(events()[0], { type: "text", text: "a" });
+  pad.toggleChinese();
+  type("644");
+  pad.sendMacSwitch("Tab");
+  assert.equal(pad.pinyin.keys, "");
+  assert.equal(events().length, 9);
+});
+
+test("非 Mac、只读、断线和终端会话均不发送 Mac 切换组合键", () => {
+  const { pad, events } = keyboard();
+  for (const patch of [{ platform: "windows" }, { platform: "linux" }, { viewOnly: true },
+    { phase: "reconnecting" }, { kind: "terminal" }]) {
+    pad.session = { platform: "mac", kind: "desktop", phase: "live", viewOnly: false, ...patch };
+    pad.sendMacSwitch("Tab");
+    pad.sendMacSwitch("Backquote");
+  }
+  assert.deepEqual(events(), []);
+});
+
+test("外接键盘转发左右 Command、重音符和 Tab，焦点移走时松开仍按住的键", () => {
+  const { pad, events } = keyboard();
+  pad.aboutToAppear();
+  const key = (keyCode: number, type: number) => pad.forwardHardwareKey({ keyCode, type });
+  assert.equal(key(9999, 0), false);
+  for (const [meta, target] of [[2076, 2056], [2077, 2049]]) {
+    assert.equal(key(meta, 0), true);
+    assert.equal(key(target, 0), true);
+    assert.equal(key(target, 1), true);
+    assert.equal(key(meta, 1), true);
+  }
+  pad.releaseHardwareKeys();
+  key(2076, 0);
+  pad.releaseHardwareKeys();
+  pad.releaseHardwareKeys();
+  pad.session.viewOnly = true;
+  assert.equal(key(2049, 0), false);
+  assert.deepEqual(events().map((e: any) => [e.code, e.down]), [
+    ["MetaLeft", true], ["Backquote", true], ["Backquote", false], ["MetaLeft", false],
+    ["MetaRight", true], ["Tab", true], ["Tab", false], ["MetaRight", false],
+    ["MetaLeft", true], ["MetaLeft", false],
+  ]);
+});
+
+test("屏幕按钮复用外接键盘按住的 Command，切换连接后不向新会话补发抬键", () => {
+  const { pad, events, changeSession } = keyboard();
+  pad.aboutToAppear();
+  pad.forwardHardwareKey({ keyCode: 2077, type: 0 });
+  pad.sendMacSwitch("Tab");
+  pad.sendMacSwitch("Backquote");
+  changeSession(2);
+  pad.releaseHardwareKeys();
+  pad.forwardHardwareKey({ keyCode: 2077, type: 1 });
+  assert.deepEqual(events().map((e: any) => [e.code, e.down]), [
+    ["MetaRight", true], ["Tab", true], ["Tab", false], ["Backquote", true], ["Backquote", false],
+  ]);
+});
 
 test("鸿蒙 26 键拼音只发送选中的中文，空格和回车选词不多发按键", () => {
   const { pad, type, timers, events } = keyboard();

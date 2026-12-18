@@ -138,6 +138,7 @@ struct RemoteDesktopPage {
   @State pendingChoices: string[] = [];
   @State pendingIndex: number = 0;
   private pendingTimer: number = -1;
+  private hardwareKeys: string[] = [];
 
   private imeController: inputMethod.InputMethodController = inputMethod.getController();
   private imeAttached: boolean = false;
@@ -183,8 +184,9 @@ struct RemoteDesktopPage {
     this.session = this.ctl.getSession();
     this.unsub = this.ctl.subscribe(() => {
       const next = this.ctl.getSession();
-      if (next?.phase !== 'live' || next.sid !== this.session?.sid || next.handle !== this.session?.handle) {
+      if (next?.phase !== 'live' || next.viewOnly || next.sid !== this.session?.sid || next.handle !== this.session?.handle) {
         this.cancelPadInput();
+        this.hardwareKeys = [];
       }
       if (!next || next.phase !== 'live' || next.viewOnly || next.mouseLocked) this.cancelDrop();
       this.session = next;
@@ -202,11 +204,13 @@ struct RemoteDesktopPage {
   }
 
   onPageHide(): void {
+    this.releaseHardwareKeys();
     this.cancelDrop();
     this.cancelPadInput();
   }
 
   aboutToDisappear(): void {
+    this.releaseHardwareKeys();
     this.cancelDrop();
     this.cancelPadInput();
     this.cancelLongTimer();
@@ -1297,6 +1301,35 @@ struct RemoteDesktopPage {
     return !!sess && sess.kind === 'desktop' && sess.phase === 'live' && !sess.viewOnly;
   }
 
+  private forwardHardwareKey(ev: KeyEvent): boolean {
+    const code = mapOhosKeyCodeToW3c(ev.keyCode);
+    if (!code || !this.canSendShortcut()) return false;
+    const down = ev.type === KeyType.Down;
+    const index = this.hardwareKeys.indexOf(code);
+    if (down && index < 0) this.hardwareKeys.push(code);
+    if (!down && index < 0) return false;
+    if (!down) this.hardwareKeys.splice(index, 1);
+    this.ctl.sendInput([InputBuilder.key(code, down)]);
+    return true;
+  }
+
+  private releaseHardwareKeys(): void {
+    // 系统接管焦点时可能收不到抬键事件，逆序松开远端仍按住的键。
+    if (this.hardwareKeys.length && this.canSendShortcut()) {
+      this.ctl.sendInput(this.hardwareKeys.reverse().map((code: string) => InputBuilder.key(code, false)));
+    }
+    this.hardwareKeys = [];
+  }
+
+  private sendMacSwitch(code: 'Backquote' | 'Tab'): void {
+    if (this.session?.platform !== 'mac' || !this.canSendShortcut()) return;
+    this.commitPendingChar();
+    this.clearPinyin();
+    // Mac 的窗口切换使用 ~ 键的原始键码，额外加 Shift 会反向切换。
+    const commandHeld = this.hardwareKeys.includes('MetaLeft') || this.hardwareKeys.includes('MetaRight');
+    this.ctl.sendInput(InputBuilder.chord(commandHeld ? [code] : ['MetaLeft', code]));
+  }
+
   private shortcutModifier(): string {
     return this.session?.platform === 'mac' ? 'MetaLeft' : 'ControlLeft';
   }
@@ -1356,6 +1389,30 @@ struct RemoteDesktopPage {
   }
 
   @Builder
+  MacSwitchKey(code: 'Backquote' | 'Tab', shortLabel: string, label: string, compact: boolean) {
+    Text(compact ? shortLabel : label)
+      .accessibilityText(label)
+      .fontSize(compact ? 10 : 11)
+      .fontColor('#D5E2FF')
+      .textAlign(TextAlign.Center)
+      .width(compact ? 32 : 96)
+      .height(compact ? 22 : 26)
+      .backgroundColor('#293652')
+      .borderRadius(compact ? 5 : 13)
+      .enabled(this.canSendShortcut())
+      .opacity(this.canSendShortcut() ? 1 : 0.5)
+      .onClick(() => this.sendMacSwitch(code))
+  }
+
+  @Builder
+  MacSwitchKeys(compact: boolean) {
+    if (this.session?.platform === 'mac') {
+      this.MacSwitchKey('Backquote', '窗口', '切窗口 Cmd+~', compact)
+      this.MacSwitchKey('Tab', '应用', '切应用 Cmd+Tab', compact)
+    }
+  }
+
+  @Builder
   QwertyShortcuts() {
     Row({ space: 4 }) {
       Text('Esc').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
@@ -1364,6 +1421,7 @@ struct RemoteDesktopPage {
       Text('Tab').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
         .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Tab'])))
+      this.MacSwitchKeys(true)
       Text('←').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
         .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ArrowLeft'])))
@@ -1505,12 +1563,11 @@ struct RemoteDesktopPage {
         if (this.dropBusy && ev.type === TouchType.Down) this.cancelDrop();
         this.handleTouchEvent(ev);
       })
-      .onKeyEvent((ev: KeyEvent) => {
-        const w3c = mapOhosKeyCodeToW3c(ev.keyCode);
-        if (w3c && this.canSendShortcut()) {
-          this.ctl.sendInput([InputBuilder.key(w3c, ev.type === KeyType.Down)]);
-        }
-      })
+      .focusable(true)
+      .defaultFocus(true)
+      .focusOnTouch(true)
+      .onKeyEvent((ev: KeyEvent): boolean => this.forwardHardwareKey(ev))
+      .onBlur(() => this.releaseHardwareKeys())
 
       if (this.dropHover || this.dropBusy) {
         Text(this.dropBusy ? '正在等待远端接收文件…' : '松开，在远程桌面或当前文件夹粘贴')
@@ -1743,6 +1800,7 @@ struct RemoteDesktopPage {
             // 常用快捷键条
             Scroll() {
               Row({ space: 6 }) {
+                this.MacSwitchKeys(false)
                 Button('Esc').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
                   .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Escape'])))
                 Button('Tab').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
@@ -1875,6 +1933,7 @@ struct RemoteDesktopPage {
                     this.commitPendingChar();
                     this.ctl.sendInput(InputBuilder.chord(['Tab']));
                   })
+                this.MacSwitchKeys(true)
                 Text('←')
                   .fontSize(11)
                   .fontColor('#E6EAF2')
@@ -2179,6 +2238,7 @@ struct RemoteDesktopPage {
                 })
               Button('收起键盘').height(28).fontSize(11).backgroundColor('#4D7CFE').fontColor('#FFFFFF')
                 .onClick(() => this.closeIme())
+              this.MacSwitchKeys(false)
               Button('Esc').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
                 .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Escape'])))
               Button('Tab').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')

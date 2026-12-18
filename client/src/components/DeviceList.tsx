@@ -2,42 +2,44 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { forgetDevice, openSession, openTerminal, openTunnel, renameDevice, restoreDevice } from "../lib/actions";
 import { api, type DeviceFiles, type SavedDevice } from "../lib/api";
 import { bestCodec } from "../lib/codec";
-import { deviceTitle, fmtCode, matchDevice, relativeTime } from "../lib/devices";
+import { deviceTitle, devicesOnRelays, fmtCode, matchDevice, relativeTime, sameDevice, type DeviceId } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { sendToDevice } from "../lib/device-transfer";
 import { LocalFiles } from "../lib/files";
 import { errorText, sessionStateText } from "../lib/messages";
 import { matchPreset, presetName, presetSettings } from "../lib/presets";
 import type { DesktopMode, RemoteSession } from "../lib/session";
-import { isDesktop, selectedRelay, store, useSession, useStore } from "../lib/store";
+import { isDesktop, store, useSession, useStore } from "../lib/store";
 import devicesIllustration from "./devices.svg";
 import { IconAppWindow, IconExtension, IconEye, IconHistory, IconMonitor, IconPencil, IconSearch, IconTerminal, IconTrash, IconTunnel } from "./Icons";
 
 /** 网页版的列表只在本次访问中有效；不为显示历史额外存储设备数据。 */
 export function DeviceList() {
   const t = useT();
-  const relay = useStore(selectedRelay);
-  const devices = useStore((s) => s.devices).filter((d) => d.server === relay.server);
+  const web = api.kind === "web";
+  const servers = useStore((s) => s.servers);
+  const onlyServer = useStore((s) => web ? s.selectedServer : undefined);
+  const devices = devicesOnRelays(useStore((s) => s.devices), servers, onlyServer);
   const saved = useStore((s) => s.devicesSaved);
   const sessions = useStore((s) => s.sessions);
-  const disabled = useStore((s) => s.draft.busy || s.savingServers) || relay.status.state !== "connected";
+  const disabled = useStore((s) => s.draft.busy || s.savingServers);
   const preset = useStore((s) => s.draft.preset);
   const mode = useStore((s) => s.draft.mode === "terminal" || s.draft.mode === "tunnel" ? "desktop" : s.draft.mode);
   const codec = bestCodec(useStore((s) => s.decoders));
   const [query, setQuery] = useState("");
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
   const search = useRef<HTMLInputElement>(null);
-  const web = api.kind === "web";
-  const open = new Map(sessions.filter(isDesktop).filter((s) => s.server === relay.server && s.mode === mode).map((s) => [s.code, s]));
-  const shown = devices.filter((d) => matchDevice(d, query));
-  const [hover, setHover] = useState("");
+  const open = sessions.filter(isDesktop).filter((s) => s.mode === mode);
+  const shown = devices.filter(({ device, relay }) => matchDevice(device, query, relay.name));
+  const [hover, setHover] = useState<DeviceId | null>(null);
   const [notice, setNotice] = useState("");
   const [sending, setSending] = useState("");
   const busy = useRef(false);
   const canSend = !disabled && mode === "desktop" && !sending;
 
   async function send(d: SavedDevice, source: DeviceFiles | "clipboard") {
-    if (busy.current || !canSend || !relay.link || relay.server !== d.server || store.get().confirm) return;
+    const relay = servers.find((r) => r.server === d.server);
+    if (busy.current || !canSend || !relay?.link || relay.status.state !== "connected" || store.get().confirm) return;
     busy.current = true;
     setSending(deviceTitle(d));
     setNotice("");
@@ -48,8 +50,10 @@ export function DeviceList() {
         return;
       }
       const current = store.get();
-      if (current.view !== "home" || current.confirm || selectedRelay(current).link !== relay.link ||
-          !current.devices.some((item) => item.server === d.server && item.code === d.code && item.hostKey === d.hostKey)) return;
+      const target = current.servers.find((r) => r.server === d.server);
+      if (current.view !== "home" || current.confirm || current.savingServers || current.draft.busy ||
+          target?.link !== relay.link || target.status.state !== "connected" ||
+          !current.devices.some((item) => sameDevice(item, d) && item.hostKey === d.hostKey)) return;
       const result = await sendToDevice(d, batch, relay.link, current.sessions.filter(isDesktop),
         d.quality ?? presetSettings(preset, codec), current.route);
       setNotice(deviceTitle(d) + " · " + t(`devices.transfer.${result}`));
@@ -74,14 +78,16 @@ export function DeviceList() {
   const nativeTarget = useEffectEvent(({ x, y, paths }: { x?: number; y?: number; paths?: string[] }) => {
     const card = canSend && x !== undefined && y !== undefined
       ? document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-device-code]") : null;
-    const d = card && shown.find((item) => item.code === card.dataset.deviceCode && item.server === card.dataset.deviceServer);
-    setHover(paths ? "" : d?.code ?? "");
+    const row = card && shown.find(({ device }) =>
+      device.code === card.dataset.deviceCode && device.server === card.dataset.deviceServer);
+    const d = row && row.relay.status.state === "connected" ? row.device : null;
+    setHover(paths ? null : d);
     if (d && paths?.length) void send(d, { paths });
   });
 
   useEffect(() => {
     const move = api.onDesktopDragPosition?.((p) => nativeTarget(p));
-    const leave = api.onDesktopDrag?.((dragging) => { if (!dragging) setHover(""); });
+    const leave = api.onDesktopDrag?.((dragging) => { if (!dragging) setHover(null); });
     const drop = api.onDesktopDrop?.((p) => nativeTarget(p));
     return () => { move?.(); leave?.(); drop?.(); };
   }, []);
@@ -122,7 +128,7 @@ export function DeviceList() {
           {sending ? t("devices.sending", { name: sending }) : notice || t("devices.dropHint")}
         </p>
       )}
-      {removed?.server === relay.server && (
+      {removed && (onlyServer === undefined || removed.server === onlyServer) && (
         <div className="undo-bar" role="status">
           <span className="ellipsis">{t("devices.removed", { name: deviceTitle(removed) })}</span>
           <button className="text-btn" onClick={() => {
@@ -133,16 +139,19 @@ export function DeviceList() {
       )}
       {shown.length > 0 ? (
         <ul className="device-grid" role="list">
-          {shown.map((d) => (
-            <DeviceItem key={`${d.server}/${d.code}`} device={d} session={mode === "application" ? undefined : open.get(d.code)} disabled={disabled}
+          {shown.map(({ device: d, relay }) => (
+            <DeviceItem key={`${d.server}/${d.code}`} device={d}
+              serverName={!web && servers.length > 1 ? relay.name || d.server : undefined}
+              session={mode === "application" ? undefined : open.find((s) => sameDevice(s, d))}
+              disabled={disabled || relay.status.state !== "connected"}
               mode={mode}
-              canSend={canSend}
-              highlighted={canSend && hover === d.code}
-              hover={(on) => setHover(on ? d.code : "")}
+              canSend={canSend && relay.status.state === "connected"}
+              highlighted={canSend && !!hover && sameDevice(hover, d)}
+              hover={(on) => setHover(on ? d : null)}
               onFiles={(data) => fromBrowser(d, data)}
               onClipboard={() => void send(d, "clipboard")}
-              onOpen={() => void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode })}
-              onApp={() => void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode: "application" })}
+              onOpen={() => void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode, server: d.server })}
+              onApp={() => void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode: "application", server: d.server })}
               onForget={() => {
                 forgetDevice(d);
                 setRemoved(d);
@@ -171,13 +180,14 @@ export function DeviceList() {
   );
 }
 
-function DeviceItem({ device, session, disabled, mode, canSend, highlighted, hover, onFiles, onClipboard, onOpen, onApp, onForget }: {
+function DeviceItem({ device, serverName, session, disabled, mode, canSend, highlighted, hover, onFiles, onClipboard, onOpen, onApp, onForget }: {
   canSend: boolean;
   highlighted: boolean;
   hover: (on: boolean) => void;
   onFiles: (data: DataTransfer) => void;
   onClipboard: () => void;
   device: SavedDevice;
+  serverName?: string;
   session?: RemoteSession;
   disabled: boolean;
   mode: DesktopMode;
@@ -196,11 +206,12 @@ function DeviceItem({ device, session, disabled, mode, canSend, highlighted, hov
     ? session.state === "live" ? t("devices.open") : sessionStateText(session)
     : relativeTime(device.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
   const quality = !session && device.quality && (preset ? presetName(preset) : t("connect.customQuality"));
-  const detail = [device.name !== title && device.name, device.os, fmtCode(device.code), status, quality].filter(Boolean).join(" · ");
+  const detail = [device.name !== title && device.name, serverName, device.os, fmtCode(device.code), status, quality].filter(Boolean).join(" · ");
   const meta = (
     <span className="device-sub">
       {session && <span className={`dot ${session.state}`} />}
       <span>{fmtCode(device.code)}</span>
+      {serverName && <span className="device-relay ellipsis" title={serverName}>{serverName}</span>}
       {status && <span className="ellipsis">· {status}</span>}
       {quality && <span className="ellipsis">· {quality}</span>}
     </span>
@@ -269,10 +280,10 @@ function DeviceItem({ device, session, disabled, mode, canSend, highlighted, hov
                 disabled={disabled} onClick={onApp}><IconAppWindow size={17} /></button>
             )}
             {mode !== "viewOnly" && <button className="icon-btn" title={t("devices.terminal")} aria-label={`${t("devices.terminal")} ${title}`}
-              disabled={disabled} onClick={() => void openTerminal(device.code)}><IconTerminal size={16} /></button>}
+              disabled={disabled} onClick={() => void openTerminal(device.code, { server: device.server })}><IconTerminal size={16} /></button>}
             {mode !== "viewOnly" && api.kind === "desktop" && api.tunnelAdd && (
               <button className="icon-btn" title={t("devices.tunnel")} aria-label={`${t("devices.tunnel")} ${title}`}
-                disabled={disabled} onClick={() => void openTunnel(device.code)}><IconTunnel size={16} /></button>
+                disabled={disabled} onClick={() => void openTunnel(device.code, { server: device.server })}><IconTunnel size={16} /></button>
             )}
             <button className="icon-btn" title={t("devices.rename")} aria-label={`${t("devices.rename")} ${title}`}
               onClick={() => setEditing(true)}><IconPencil size={15} /></button>

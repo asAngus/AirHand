@@ -682,11 +682,10 @@ export class AirhandController {
   }
 
   pickHandleForServer(preferredServerId?: string): ServerHandleChoice | null {
-    if (preferredServerId && this.handles.has(preferredServerId)) {
+    if (preferredServerId) {
       const h = this.handles.get(preferredServerId) ?? 0;
-      if (h > 0) {
-        return { serverId: preferredServerId, handle: h };
-      }
+      // 控制码和重连凭证都只在原服务器上有效。
+      return h > 0 ? { serverId: preferredServerId, handle: h } : null;
     }
     // 优先选择已连接的服务器
     for (let i = 0; i < this.servers.length; i++) {
@@ -752,8 +751,7 @@ export class AirhandController {
       return false;
     }
 
-    const saved = this.devices.find((d) => d.code === clean && d.serverId === target.serverId) ??
-      this.devices.find((d) => d.code === clean);
+    const saved = this.devices.find((d) => d.code === clean && d.serverId === target.serverId);
     this.pendingConnectResume = saved?.resume;
     this.pendingHostKey = saved?.hostKey;
     this.pendingPairing = pairing;
@@ -787,12 +785,28 @@ export class AirhandController {
     this.activeTerm = 0;
     this.notify();
 
-    return await this.performConnectAttempt();
+    return await this.performConnectAttempt(true);
   }
 
-  private async performConnectAttempt(): Promise<boolean> {
+  private discardResume(sess: ActiveSessionSnapshot): void {
+    const expired = this.pendingConnectResume;
+    this.pendingConnectResume = undefined;
+    if (!expired) return;
+    const saved = this.devices.find((d) => d.code === sess.code && d.serverId === sess.serverId);
+    if (saved && saved.resume === expired) {
+      saved.resume = undefined;
+      this.storage.saveDevices(this.devices);
+    }
+  }
+
+  private canConnect(sess: ActiveSessionSnapshot): boolean {
+    return this.session === sess &&
+      (sess.phase === 'connecting' || sess.phase === 'waitingHost' || sess.phase === 'reconnecting');
+  }
+
+  private async performConnectAttempt(manual: boolean = false): Promise<boolean> {
     const sess = this.session;
-    if (!sess || sess.phase === 'closed') {
+    if (!sess || !this.canConnect(sess)) {
       return false;
     }
     const target = this.pickHandleForServer(sess.serverId);
@@ -820,12 +834,25 @@ export class AirhandController {
     };
 
     try {
-      const rawRes = await bridge.ctlCallAsync(sess.handle, JSON.stringify(cmd));
-      if (!this.session || this.session !== sess || (sess.phase as string) === 'closed') {
+      const rawRes = await bridge.ctlCallAsync(target.handle, JSON.stringify(cmd));
+      const parsed = JSON.parse(rawRes) as CallResultWire;
+      if (!this.canConnect(sess)) {
+        // 等待期间已切换或结束会话，释放迟到的连接，不写入当前设备记录。
+        const stale = parsed.ok as SessionInfoWire;
+        if (stale && typeof stale.sid === 'number') {
+          const disc: SimpleCmdWire = { cmd: 'disconnect', sid: stale.sid };
+          bridge.ctlCall(target.handle, JSON.stringify(disc));
+        }
         return false;
       }
-      const parsed = JSON.parse(rawRes) as CallResultWire;
       if (parsed.err) {
+        if (parsed.err.kind === 'kicked' || parsed.err.kind === 'codeChanged') {
+          this.discardResume(sess);
+          // 手动打开设备时，旧凭证被撤销可用原控制码再试一次。自动重连必须停下。
+          if (manual && parsed.err.kind === 'kicked' && cmd.resume !== null) {
+            return this.performConnectAttempt();
+          }
+        }
         this.handleConnectError(parsed.err);
         return false;
       }
@@ -835,6 +862,7 @@ export class AirhandController {
         return false;
       }
 
+      this.clearReconnectTimer();
       sess.sid = info.sid;
       sess.phase = 'live';
       sess.problem = undefined;
@@ -864,8 +892,12 @@ export class AirhandController {
         sess.handle,
         sess.sid,
         sess.kind === 'desktop' && sess.audioEnabled,
-        (evJson: string) => this.handleSessionEvent(sess, evJson),
-        (metaJson: string, rgba: ArrayBuffer | null) => this.handleCursorUpdate(sess, metaJson, rgba),
+        (evJson: string) => {
+          if (sess.sid === info.sid) this.handleSessionEvent(sess, evJson);
+        },
+        (metaJson: string, rgba: ArrayBuffer | null) => {
+          if (sess.sid === info.sid) this.handleCursorUpdate(sess, metaJson, rgba);
+        },
       );
 
       if (sess.kind === 'desktop' && this.surfaceId.length > 0) {
@@ -876,16 +908,17 @@ export class AirhandController {
       this.notify();
       return true;
     } catch (e) {
-      this.handleConnectError({ kind: 'failed', detail: String(e) });
+      if (this.session === sess) this.handleConnectError({ kind: 'failed', detail: String(e) });
       return false;
     }
   }
 
   private handleConnectError(problem: Problem): void {
     const sess = this.session;
-    if (!sess || sess.phase === 'closed') {
+    if (!sess || sess.phase === 'closed' || sess.phase === 'ended') {
       return;
     }
+    this.clearReconnectTimer();
     sess.problem = problem;
     if (needsPairingInput(problem)) {
       sess.phase = 'failed';
@@ -893,14 +926,14 @@ export class AirhandController {
       this.notify();
       return;
     }
-    if (problem.kind === 'offline') {
+    if (problem.kind === 'offline' || (problem.kind === 'hostOffline' && sess.sid >= 0)) {
       sess.phase = 'waitingHost';
       this.notify();
       this.scheduleReconnect(4000);
       return;
     }
     if (problem.kind === 'invalidCode' || problem.kind === 'codeChanged' || problem.kind === 'kicked' ||
-      problem.kind === 'peerIncompatible') {
+      problem.kind === 'peerIncompatible' || problem.kind === 'codeNotFound' || problem.kind === 'rateLimited') {
       sess.phase = 'failed';
       this.notify();
       return;
@@ -914,7 +947,9 @@ export class AirhandController {
 
   private scheduleReconnect(delayMs: number): void {
     this.clearReconnectTimer();
+    const sess = this.session;
     this.reconnectTimer = setTimeout(() => {
+      if (!sess || this.session !== sess || (sess.phase !== 'reconnecting' && sess.phase !== 'waitingHost')) return;
       this.reconnectTimer = -1;
       this.performConnectAttempt();
     }, delayMs);
@@ -1200,6 +1235,8 @@ export class AirhandController {
       case 'closed': {
         const reason = ev.reason;
         const shouldRetry = ev.retry !== false;
+        this.clearReconnectTimer();
+        if (reason?.kind === 'kicked' || reason?.kind === 'codeChanged') this.discardResume(sess);
         bridge.ctlStopSessionLoop(sess.handle, sess.sid);
         const disc: SimpleCmdWire = { cmd: 'disconnect', sid: sess.sid };
         bridge.ctlCall(sess.handle, JSON.stringify(disc));
@@ -1207,7 +1244,7 @@ export class AirhandController {
         if (!shouldRetry || reason?.kind === 'kicked' || reason?.kind === 'codeChanged') {
           sess.phase = 'ended';
           this.notify();
-        } else if (reason?.kind === 'offline') {
+        } else if (reason?.kind === 'offline' || reason?.kind === 'hostOffline') {
           sess.phase = 'waitingHost';
           this.notify();
           this.scheduleReconnect(4000);

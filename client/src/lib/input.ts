@@ -152,7 +152,7 @@ export class RemoteInput {
   private swallowed = new Set<string>();
   private abort = new AbortController();
 
-  /** 画面焦点变化（用于桌面端按需启用/解除系统快捷键拦截） */
+  /** 画面焦点变化或再次点击已聚焦的画面（可重试未成功的快捷键接管） */
   onFocusChange: ((focused: boolean) => void) | null = null;
 
   // ── 相对移动 ──
@@ -613,7 +613,11 @@ export class RemoteInput {
     on("pointermove", e => { if (this._interactive) this.pointer(e, false, true); });
     on("pointerdown", e => {
       if (!this._interactive) return;
+      const alreadyFocused = this.focused;
       e.preventDefault(); this.focus();
+      // 切回窗口时 WebView 可能保留 activeElement，不会再次发出元素 focus。
+      if (doc?.activeElement === c && doc.hasFocus?.() !== false && !this._focused) setFocus(true);
+      else if (alreadyFocused && this.focused) this.onFocusChange?.(true);
       // 游戏模式没锁定：这一下只是锁定，从按下到松开都不发给对方（游戏里点一下可能就是开枪、选中东西）
       if (this.gamePaused) {
         this.swallowing = true;

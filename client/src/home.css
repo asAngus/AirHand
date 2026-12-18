@@ -380,6 +380,7 @@
 .device-name, .device-rename { font-weight: 600; }
 .device-rename { border-bottom: 2px solid var(--primary); width: 100%; min-height: 26px; }
 .device-sub { gap: 5px; color: var(--text-3); white-space: nowrap; font-size: .85rem; font-variant-numeric: tabular-nums; }
+.device-relay { flex: none; max-width: 45%; padding: 1px 5px; border-radius: 4px; color: var(--primary); background: var(--accent-soft); }
 .device-actions .icon-btn:last-child:enabled:hover { color: var(--bad); background: var(--bad-soft); }
 .undo-bar { justify-content: space-between; gap: 10px; background: var(--accent-soft); padding: 10px 14px; border-radius: 10px; }
 .undo-bar button { flex: none; }

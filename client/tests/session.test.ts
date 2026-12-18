@@ -59,7 +59,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
   const storeState: any = { enhance: "off", decoders: ["h264"], softwareCursor: false };
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, TextEncoder, ConnectionAttempt, oriented,
     fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
-    extractPastePayload,
+    extractPastePayload, OS: "mac",
     codecUsable: () => true, bestCodec: () => "h264",
     RECOVERS: { captureRecovered: "captureFailed", audioRecovered: "audioFailed" },
     store: { get: () => storeState },
@@ -122,7 +122,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
     sandbox.api.view = () => session.view;
     return new sandbox.RemoteSession(target, "123456", {}, { mouse: "game" }, null, mode);
   };
-  return { session, create, calls, timers, store: storeState, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
+  return { session, create, calls, timers, api: sandbox.api, store: storeState, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
 }
 
 /** 已连上且主画面可操作的文件拖放测试会话。 */
@@ -821,6 +821,85 @@ test("系统快捷键默认仅全屏，窗口接管只属于当前连接，不�
   s.hostPlatform = "windows";
   s.state = "reconnecting";
   assert.equal(s.canCaptureKeyboard, false);
+});
+
+function shortcutSession() {
+  const h = sessionHarness();
+  const requests: boolean[] = [];
+  const pending: Array<(status: { active: boolean; permissionMissing: boolean }) => void> = [];
+  const keys: string[] = [];
+  let receive: (event: any) => void;
+  h.api.setKeyboardGrab = (_label: string | null, enabled: boolean) => {
+    requests.push(enabled);
+    return new Promise(resolve => pending.push(resolve));
+  };
+  h.api.onNativeKey = (cb: typeof receive) => { receive = cb; return () => {}; };
+  h.api.command = async (cmd: any) => {
+    if (cmd.cmd === "input") for (const e of cmd.events) if (e.type === "key") keys.push(e.code + (e.down ? "+" : "-"));
+  };
+  const s = h.create("desktop");
+  Object.assign(s, { state: "live", sid: 7, hostPlatform: "mac", foreground: true });
+  s.input.setMode("desktop", false);
+  s.setInteractive(true);
+  s.screen.dispatchEvent(new Event("focus"));
+  s.setSystemKeysMode("always");
+  const reply = async (i: number, active: boolean, permissionMissing = false) => {
+    pending[i]({ active, permissionMissing });
+    await Promise.resolve();
+  };
+  const cmdTab = async () => {
+    for (const [code, down] of [["MetaLeft", true], ["Tab", true], ["Tab", false], ["MetaLeft", false]]) {
+      receive({ window: "main", code, down, repeat: false });
+    }
+    await Promise.resolve();
+  };
+  return { s, requests, reply, keys, cmdTab };
+}
+
+test("Mac 窗口模式：打开菜单保留权限提示，重新聚焦后可接管 Command+Tab，不传递时丢弃迟到的事件", async () => {
+  const { s, requests, reply, keys, cmdTab } = shortcutSession();
+  assert.deepEqual(requests, [true]);
+  await reply(0, false, true);
+  assert.equal(s.systemKeysGrabActive, false);
+  s.setMenuOpen(true);
+  await reply(1, false);
+  assert.equal(s.systemKeysPermissionMissing, true);
+  s.setMenuOpen(false);
+  await reply(2, true);
+  assert.equal(s.systemKeysPermissionMissing, false);
+  assert.equal(s.systemKeysGrabActive, true);
+  await cmdTab();
+  assert.deepEqual(keys.splice(0), ["MetaLeft+", "Tab+", "Tab-", "MetaLeft-"]);
+  s.setSystemKeysMode("off");
+  await cmdTab();
+  assert.deepEqual(keys, []);
+  assert.deepEqual(requests, [true, false, true, false]);
+});
+
+test("快速失焦再聚焦后，同一窗口上一次接管的迟到结果不能覆盖新结果", async () => {
+  const { s, requests, reply } = shortcutSession();
+  s.screen.dispatchEvent(new Event("blur"));
+  s.screen.dispatchEvent(new Event("focus"));
+  assert.deepEqual(requests, [true, false, true]);
+  await reply(2, true);
+  await reply(1, false);
+  await reply(0, false, true);
+  assert.equal(s.systemKeysGrabActive, true);
+  assert.equal(s.systemKeysPermissionMissing, false);
+});
+
+test("原生接管失败后再点已聚焦画面会重试，成功后点击不反复安装", async () => {
+  const { s, requests, reply } = shortcutSession();
+  await reply(0, false);
+  const click = () => s.screen.dispatchEvent(Object.assign(new Event("pointerdown"), {
+    pointerType: "mouse", buttons: 1, clientX: 1, clientY: 1,
+  }));
+  click();
+  assert.deepEqual(requests, [true, true]);
+  await reply(1, true);
+  click();
+  assert.deepEqual(requests, [true, true]);
+  assert.equal(s.systemKeysGrabActive, true);
 });
 
 test("仅观看：主画面、弹出窗口、快捷键、手柄、剪贴板都不能操作，重连仍只接收画面和声音", async () => {

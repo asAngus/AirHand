@@ -95,6 +95,8 @@ export function mapOhosKeyCodeToW3c(keyCode: number): string | null {
       return 'Delete';
     case KeyCode.KEYCODE_TAB:
       return 'Tab';
+    case KeyCode.KEYCODE_GRAVE:
+      return 'Backquote';
     case KeyCode.KEYCODE_ESCAPE:
       return 'Escape';
     case KeyCode.KEYCODE_SPACE:

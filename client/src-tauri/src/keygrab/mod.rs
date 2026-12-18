@@ -75,6 +75,9 @@ pub fn set_grab(app: &AppHandle, window: &WebviewWindow, enabled: bool) -> GrabS
             g.target_window = Some(label.clone());
             if is_focused {
                 g.focused_window = Some(label);
+            } else if g.focused_window.as_deref() == Some(&label) {
+                // 失焦通知可能还在队列里，不能沿用旧焦点接管本机快捷键。
+                g.focused_window = None;
             }
         } else if g.target_window.as_deref() == Some(label.as_str()) || g.target_window.is_none() {
             g.wanted = false;

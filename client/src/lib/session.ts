@@ -31,6 +31,7 @@ import {
   type DeviceFiles,
   type DisplayInfo,
   type InputEvent,
+  type KeyboardGrabStatus,
   type MouseMode,
   type Problem,
   type QualitySettings,
@@ -270,8 +271,9 @@ export class RemoteSession implements GamepadTarget {
   systemKeysMode: SystemKeysMode = "auto";
   /** 原生系统快捷键拦截目前是否已激活 */
   systemKeysGrabActive = false;
-  /** macOS 上因缺少“辅助功能”权限而未能拦截系统快捷键 */
-  systemKeysPermissionMissing = false;
+  /** 临时放开键盘（如打开菜单）时保留上一次接管失败的原因。 */
+  systemKeysGrabError: "permission" | "failed" | null = null;
+  get systemKeysPermissionMissing() { return this.systemKeysGrabError === "permission"; }
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
   onPrivacyChange: ((s: RemoteSession) => void) | null = null;
   /** 系统快捷键只对本次连接生效（包括它的独立窗口），不影响其它电脑。 */
@@ -357,8 +359,8 @@ export class RemoteSession implements GamepadTarget {
   /** 最新一次拖放。较早的异步确认回来后不能再点击或粘贴。 */
   private fileDropSeq = 0;
   private menuOpen = false;
-  private grabKey = "0:";
-  private grabLabel: string | null = null;
+  private grabTarget: string | null = null;
+  private grabRequest: Promise<KeyboardGrabStatus> | null = null;
   private unNativeKey: (() => void) | null = null;
   /** 新会话握手时还没加入标签列表，默认它会被选中。 */
   private mainVideo: VideoMode = store.get().consoleHidden ? "paused" : "active";
@@ -449,7 +451,7 @@ export class RemoteSession implements GamepadTarget {
     this.systemKeysMode = saved?.systemKeys ?? "auto";
     this.unNativeKey =
       api.onNativeKey?.((ev) => {
-        if (this.disposed || this.state !== "live") return;
+        if (ev.window !== this.grabTarget || !this.canCaptureKeyboard) return;
         if (ev.window === "main") {
           if (this.interactive && !this.menuOpen && !store.get().confirm && this.input.focused) {
             this.input.handleNativeKey(ev.code, ev.down, ev.repeat);
@@ -509,7 +511,7 @@ export class RemoteSession implements GamepadTarget {
       this.emit();
       this.onInputSettingsChange?.(this);
     };
-    input.onFocusChange = () => this.syncKeyboardGrab();
+    input.onFocusChange = (focused) => this.syncKeyboardGrab(focused);
     // 网页版：在画面上按粘贴键时，先把这次 paste 事件里的文字、图片或文件发给对方，粘贴键随后才发。
     // 这样不依赖浏览器是否允许后台轮询剪贴板，也不会在文件公告失败时粘贴远端原来的内容。
     // 桌面版的本机剪贴板由 Rust 端自己同步
@@ -2313,20 +2315,12 @@ export class RemoteSession implements GamepadTarget {
     this.emit();
   }
 
-  /** 当前会话在任意窗口中是否正在要求传递系统快捷键 */
-  get systemKeysWanted(): boolean {
-    return (
-      this.systemKeysMode === "always" ||
-      (this.systemKeysMode === "auto" && (store.get().immersive || [...this.popouts.values()].some((d) => d.popout.fullscreen)))
-    );
-  }
-
   setSystemKeysMode(mode: SystemKeysMode) {
     if (this.systemKeysMode === mode) return;
     this.systemKeysMode = mode;
     // 原生钩子和网页 Keyboard Lock 使用同一个用户偏好。
     this.shortcutMode = mode === "off" ? "local" : mode === "always" ? "focus" : "fullscreen";
-    if (mode === "off") this.systemKeysPermissionMissing = false;
+    this.systemKeysGrabError = null;
     this.syncKeyboardGrab();
     this.onInputSettingsChange?.(this);
     this.emit();
@@ -2340,50 +2334,40 @@ export class RemoteSession implements GamepadTarget {
   }
 
   /** 同步桌面端原生系统快捷键拦截（只在目标画面有焦点、无弹窗菜单、且处于对应模式时开启） */
-  syncKeyboardGrab() {
+  syncKeyboardGrab(retry = false) {
     if (!api.setKeyboardGrab) return;
-    let enabled = false;
-    let label: string | null = null;
-    if (!this.disposed && this.state === "live") {
+    let target: string | null = null;
+    if (this.canCaptureKeyboard) {
       for (const d of this.popouts.values()) {
-        const wantPop =
-          d.input.focused && (this.systemKeysMode === "always" || (this.systemKeysMode === "auto" && d.popout.fullscreen));
-        if (wantPop) {
-          enabled = true;
-          label = d.popout.label;
+        if (d.input.focused && (this.systemKeysMode === "always" || d.popout.fullscreen)) {
+          target = d.popout.label;
           break;
         }
       }
-      if (!enabled) {
-        const wantMain =
-          this.interactive &&
-          !this.menuOpen &&
-          !store.get().confirm &&
-          this.input.focused &&
-          (this.systemKeysMode === "always" || (this.systemKeysMode === "auto" && store.get().immersive));
-        if (wantMain) {
-          enabled = true;
-          label = null;
-        }
+      if (!target && this.interactive && this.input.focused && !this.menuOpen && !store.get().confirm
+          && (this.systemKeysMode === "always" || store.get().immersive)) {
+        target = "main";
       }
     }
-    const key = enabled ? `1:${label ?? "main"}` : "0:";
-    if (key === this.grabKey) return;
-    const targetForDisable = label ?? this.grabLabel;
-    this.grabKey = key;
-    this.grabLabel = enabled ? label : null;
-    if (!enabled) this.systemKeysGrabActive = false;
-    void api
-      .setKeyboardGrab(enabled ? label : targetForDisable, enabled)
-      .then((res) => {
-        if (this.grabKey !== key) return;
-        const changed =
-          this.systemKeysGrabActive !== res.active || this.systemKeysPermissionMissing !== res.permissionMissing;
-        this.systemKeysGrabActive = res.active;
-        this.systemKeysPermissionMissing = res.permissionMissing;
-        if (changed) this.emit();
-      })
-      .catch(() => {});
+    if (target === this.grabTarget && !(retry && target && !this.grabRequest && !this.systemKeysGrabActive)) return;
+    const label = target ?? this.grabTarget;
+    this.grabTarget = target;
+    const request = api.setKeyboardGrab(label === "main" ? null : label, target !== null);
+    this.grabRequest = request;
+    if (this.systemKeysGrabActive) {
+      this.systemKeysGrabActive = false;
+      this.emit();
+    }
+    // 切走又切回同一窗口时标签相同，用请求本身判断是否已过期。
+    const complete = (result: KeyboardGrabStatus) => {
+      if (this.grabRequest !== request) return;
+      this.grabRequest = null;
+      if (!target) return;
+      this.systemKeysGrabActive = result.active;
+      this.systemKeysGrabError = result.active ? null : result.permissionMissing ? "permission" : "failed";
+      this.emit();
+    };
+    void request.then(complete, () => complete({ active: false, permissionMissing: false }));
   }
 
   setShortcutMode(mode: ShortcutMode) {

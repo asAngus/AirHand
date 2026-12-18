@@ -50,6 +50,27 @@ struct Shared {
     run_loop: Option<SyncLoop>,
 }
 
+impl Shared {
+    fn set_target(&mut self, target: Option<&str>) {
+        let changed = self.target.as_deref() != target;
+        self.target = target.map(str::to_owned);
+        if target.is_none() {
+            self.status = Some(GrabStatus {
+                active: false,
+                permission_missing: false,
+            });
+        } else if changed || self.status.is_some_and(|status| !status.active) {
+            self.status = None;
+        }
+    }
+
+    fn keep_running(&self, window: &str) -> bool {
+        // 快速失焦再聚焦时窗口名可能没变，但旧 tap 已停用。新的请求没有回执，
+        // 必须重建 tap，同时丢弃上次按住的键，不能继续等旧的 run loop。
+        !self.shutdown && self.target.as_deref() == Some(window) && self.status.is_some()
+    }
+}
+
 struct AppHandleHolder(tauri::AppHandle);
 
 struct Control {
@@ -96,39 +117,33 @@ fn dispatch_loop(rx: mpsc::Receiver<DispatchMsg>) {
 }
 
 pub fn sync(app: &tauri::AppHandle, target: Option<&str>) -> GrabStatus {
-    if target.is_none() {
-        ARMED.store(false, Ordering::Release);
-    }
     let ctrl = control();
     let mut s = ctrl.shared.lock().unwrap();
+    // 与安装成功后的置位共用同一把锁，确保失焦后旧 tap 不能重新抢到键盘。
+    if target.is_none() || s.target.as_deref() != target {
+        ARMED.store(false, Ordering::Release);
+    }
     if s.app.is_none() {
         s.app = Some(AppHandleHolder(app.clone()));
     }
-    let next = target.map(str::to_owned);
-    let changed = s.target != next;
-    s.target = next;
-    if target.is_none() {
-        s.status = Some(GrabStatus {
-            active: false,
-            permission_missing: false,
-        });
-    } else if changed {
-        s.status = None;
-    }
+    s.set_target(target);
     if let Some(rl) = &s.run_loop {
         rl.0.stop();
     }
     ctrl.cv.notify_all();
+    if target.is_none() {
+        ctrl.status_cv.notify_all();
+    }
     if target.is_some() && s.status.is_none() {
         let (guard, _) = ctrl
             .status_cv
             .wait_timeout_while(s, Duration::from_millis(500), |st| {
-                !st.shutdown && st.status.is_none()
+                !st.shutdown && st.target.as_deref() == target && st.status.is_none()
             })
             .unwrap();
         return guard.status.unwrap_or(GrabStatus {
             active: false,
-            permission_missing: !macos::input_allowed(),
+            permission_missing: !macos::accessibility_allowed(),
         });
     }
     s.status.unwrap_or(GrabStatus {
@@ -175,15 +190,18 @@ fn run_tap(window: &str) {
         Err(permission_missing) => {
             ARMED.store(false, Ordering::Release);
             let mut s = ctrl.shared.lock().unwrap();
+            if s.target.as_deref() != Some(window) || s.shutdown {
+                return;
+            }
             s.status = Some(GrabStatus {
                 active: false,
                 permission_missing,
             });
             ctrl.status_cv.notify_all();
             // 权限缺失时先退出等待，避免空转；用户重新请求或打开权限后会再次 sync
-            while s.target.as_deref() == Some(window) && !s.shutdown {
+            while s.keep_running(window) {
                 s = ctrl.cv.wait_timeout(s, Duration::from_secs(2)).unwrap().0;
-                if macos::input_allowed() {
+                if macos::accessibility_allowed() {
                     break;
                 }
             }
@@ -208,7 +226,7 @@ fn run_tap(window: &str) {
     loop {
         {
             let s = ctrl.shared.lock().unwrap();
-            if s.shutdown || s.target.as_deref() != Some(window) {
+            if !s.keep_running(window) {
                 break;
             }
         }
@@ -260,8 +278,11 @@ impl Tap {
         let port = create(CGEventTapLocation::HIDEventTap)
             .or_else(|| create(CGEventTapLocation::SessionEventTap))
             .ok_or_else(|| {
-                let missing = !macos::input_allowed();
-                warn!(permission_missing = missing, "can't create macOS keyboard event tap");
+                let missing = !macos::accessibility_allowed();
+                warn!(
+                    permission_missing = missing,
+                    "can't create macOS keyboard event tap"
+                );
                 missing
             })?;
         ctx.port
@@ -357,4 +378,38 @@ unsafe extern "C-unwind" fn filter(
         repeat,
     });
     null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refocusing_the_same_window_restarts_a_disarmed_tap() {
+        let mut s = Shared::default();
+        s.set_target(Some("main"));
+        s.status = Some(GrabStatus {
+            active: true,
+            permission_missing: false,
+        });
+        s.set_target(Some("main"));
+        assert!(s.keep_running("main"));
+        // The worker has not yet returned from CFRunLoop when focus comes back.
+        s.set_target(None);
+        s.set_target(Some("main"));
+        assert!(!s.keep_running("main"));
+        assert!(s.status.is_none());
+    }
+
+    #[test]
+    fn retrying_a_failed_tap_requests_a_fresh_install() {
+        let mut s = Shared::default();
+        s.set_target(Some("main"));
+        s.status = Some(GrabStatus {
+            active: false,
+            permission_missing: true,
+        });
+        s.set_target(Some("main"));
+        assert!(s.status.is_none());
+    }
 }

@@ -175,7 +175,12 @@ export function formatProblem(p?: Problem): string {
     case 'invalidCode':
       return '控制码格式不正确（6 位数字）';
     case 'offline':
+    case 'hostOffline':
       return '对方当前不在线';
+    case 'codeNotFound':
+      return '控制码不存在或对方当前不在线';
+    case 'rateLimited':
+      return '尝试过于频繁，请稍后再试';
     case 'notConnected':
       return '尚未连上中转服务器';
     case 'pairingRequired':
@@ -189,7 +194,7 @@ export function formatProblem(p?: Problem): string {
     case 'codeChanged':
       return '对方的控制码已更换';
     case 'kicked':
-      return '连接已被对方断开';
+      return '连接已被对方断开，可从首页手动重连';
     case 'busy':
       return '对方正在被其他设备控制，不允许同时接入';
     case 'peerIncompatible':

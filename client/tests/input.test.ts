@@ -688,6 +688,28 @@ test("焦点离开 canvas 或点击外部时立即更新 focused 状态", () => 
   input.dispose();
 });
 
+test("切回 Mac 窗口时 WebView 保留焦点元素但没有重新触发 focus，点画面能恢复接管", () => {
+  const { canvas, fire } = fakeCanvas();
+  const win = new EventTarget();
+  let front = true;
+  canvas.ownerDocument = Object.assign(new EventTarget(), {
+    defaultView: win, activeElement: canvas, hasFocus: () => front,
+  });
+  const input = new RemoteInput(canvas, () => true, () => {});
+  input.interactive = true;
+  assert.equal(input.focused, true);
+  front = false;
+  win.dispatchEvent(new Event("blur"));
+  assert.equal(input.focused, false);
+  const click = () => fire("pointerdown", { pointerType: "mouse", buttons: 1, clientX: 1, clientY: 1 });
+  click();
+  assert.equal(input.focused, false);
+  front = true;
+  click();
+  assert.equal(input.focused, true);
+  input.dispose();
+});
+
 test("Mac 连 Windows 开启互换时 Command+A/C/V 映射为 Control+A/C/V", async () => {
   const { canvas, fire } = fakeCanvas();
   const sent: string[] = [];

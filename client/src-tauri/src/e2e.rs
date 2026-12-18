@@ -449,7 +449,7 @@ async fn e2e_roundtrip() {
                     started = Instant::now();
                 }
             }
-            HostMsg::Camera { .. } | HostMsg::Annotation { .. } => {}
+            HostMsg::Camera { .. } | HostMsg::Annotation { .. } | HostMsg::DisplayModes { .. } => {}
             HostMsg::Mic { state, detail } => {
                 println!("麦克风: {state:?} {detail:?}");
                 rep.mic = Some(state);

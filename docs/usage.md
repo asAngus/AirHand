@@ -326,6 +326,12 @@ On desktop, the host keeps running, so this computer can still be controlled whi
 
 **Quality panel**: presets from Data saver (720p / 24 fps / 1.2 Mbps) through Balanced (1080p / 30 fps / 4 Mbps), Smooth (1080p / 60 fps / 8 Mbps) and HD (1440p / 60 fps / 16 Mbps) to Original (native resolution / 60 fps / 30 Mbps), or set the resolution cap, frame rate (15–120), bitrate cap (0.5–100 Mbps), codec and adaptive bitrate yourself. The console only offers codecs this computer can hardware-decode; if the host has no matching hardware encoder it falls back automatically, and the toolbar shows the encoder actually in use.
 
+In the desktop **Quality** panel, choosing a resolution limit or quality preset fits the active window to the video and your available desktop space. Fullscreen, maximized, background and multi-display views keep their window size. By default the setting affects only the stream and your local window.
+
+To change the host display, check **Also change the remote system resolution** and choose a supported size from the list. Only selecting a size changes the host. Its screen may flicker briefly. Your window follows once the host confirms the new mode. Uncheck the box to keep subsequent changes local. When you disconnect or switch to view-only, AirHand tries to restore the previous resolution, leaving any later manual adjustment intact.
+
+The checkbox resets for each connection. It requires a compatible Mac or Windows host and control of a single physical display. Stream quality controls remain available in view-only, privacy and extension modes and on older hosts.
+
 **View style menu**: to see the whole desktop in a small window while receiving a high-resolution stream, choose **Original** under **Quality**, then **Fit window (keep stream resolution)**. All view styles respect the resolution cap under Quality.
 
 The desktop app remembers the view style and zoom level per device for both remote desktop and view-only sessions. The web console remembers them until you refresh or close the page. Remote apps and second displays don’t use this preference.

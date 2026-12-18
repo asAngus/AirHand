@@ -295,6 +295,8 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>, server: String) -> Resul
     result
 }
 
+mod display_modes;
+
 /// 桌面版一个会话里的东西
 struct Desktop {
     session_id: u64,
@@ -329,6 +331,7 @@ struct Desktop {
     /// 注入输入的线程：注入可能很慢（X11 上输入文字），会话的任务不等它
     injector: Option<InjectorThread>,
     annotations: Annotations,
+    display_modes: display_modes::DisplayModes,
     /// Wayland：握手确认之后才向本机用户请求授权，等待时照常处理 Ping 和断开。
     #[cfg(target_os = "linux")]
     sharing: Option<wayland::Sharing>,
@@ -470,6 +473,7 @@ impl Desktop {
             pipelines: (0..MAX_STREAMS).map(|_| None).collect(),
             injector: None,
             annotations: Annotations::default(),
+            display_modes: Default::default(),
             #[cfg(target_os = "linux")]
             sharing: None,
             sound: None,
@@ -829,8 +833,8 @@ impl Desktop {
         Ok(())
     }
 
-    /// 只有普通桌面允许标注。锁屏、防窥和仅观看期间不能把笔迹盖到本机屏幕上。
-    fn sync_annotations(&mut self, reset: bool) -> Result<()> {
+    /// 只有可操作的普通桌面才能标注或更改实体屏幕的分辨率。
+    fn ordinary_desktop(&self) -> bool {
         let allowed = self.identity.is_none()
             && !self.view_only
             && self.injector.is_some()
@@ -849,6 +853,11 @@ impl Desktop {
         let allowed = allowed && !self.missing.0 && super::macos::screen_locked() != Some(true);
         #[cfg(target_os = "linux")]
         let allowed = allowed && self.sharing.is_none();
+        allowed
+    }
+
+    fn sync_annotations(&mut self, reset: bool) -> Result<()> {
+        let allowed = self.ordinary_desktop();
         if let Some(msg) = self.annotations.update(allowed, reset) {
             self.out.send(&msg)?;
         }
@@ -886,6 +895,9 @@ impl Desktop {
             // 丢掉注入线程会取消未执行的操作，松开已按下的键。
             self.injector = None;
             self.sync_annotations(false)?;
+            if let Some(lease) = self.display_modes.lease.take() {
+                tokio::task::spawn_blocking(move || drop(lease)).await?;
+            }
             self.clip = None;
             self.host_mute = None;
             self.mic.wanted = false;
@@ -1142,7 +1154,20 @@ impl Platform for Desktop {
             return Ok(());
         }
         match req {
-            Request::ViewOnly(on) => self.change_mode(on).await?,
+            Request::ViewOnly(on) => {
+                self.change_mode(on).await?;
+                self.sync_display_modes().await?;
+            }
+            Request::SetResolution {
+                display,
+                width,
+                height,
+                generation,
+                request,
+            } => {
+                self.set_resolution(display, (width, height), generation, request)
+                    .await?;
+            }
             Request::Annotate { generation, action } => {
                 self.sync_annotations(false)?;
                 self.annotations
@@ -1213,6 +1238,7 @@ impl Platform for Desktop {
                 if view != self.view && self.apply_view(view).await {
                     self.out.send(&self.displays_msg())?;
                     self.sync_annotations(true)?;
+                    self.sync_display_modes().await?;
                 }
             }
             Request::Clipboard(text) => {
@@ -1445,6 +1471,7 @@ impl Platform for Desktop {
                     return Ok(None);
                 }
                 self.refresh_displays().await?;
+                self.sync_display_modes().await?;
             }
             Tick::Mic(status) => self.send_mic(status)?,
             Tick::Camera(state) => {
@@ -1461,6 +1488,7 @@ impl Platform for Desktop {
             Tick::Privacy => {
                 self.send_privacy()?;
                 self.sync_annotations(false)?;
+                self.sync_display_modes().await?;
             }
             Tick::Gamepad => {
                 let status = self.gamepad_changes.borrow_and_update().clone();
@@ -1540,6 +1568,21 @@ mod tests {
             height: h,
             primary: index == 0,
         }
+    }
+
+    #[test]
+    fn resolution_requires_a_current_offer_for_the_selected_display() {
+        let display = d(1, "second", 1920, 1600, 900);
+        let mut offer = display_modes::DisplayModes::default();
+        offer.target = Some(display.clone());
+        offer.generation = 7;
+        offer.modes = vec![(1280, 720)];
+        assert!(offer.accepts(Some(&display), 1, (1280, 720), 7));
+        assert!(!offer.accepts(None, 1, (1280, 720), 7));
+        assert!(!offer.accepts(Some(&display), 0, (1280, 720), 7));
+        assert!(!offer.accepts(Some(&display), 1, (1280, 720), 6));
+        assert!(!offer.accepts(Some(&display), 1, (2560, 1440), 7));
+        assert!(!offer.accepts(Some(&d(1, "new", 1920, 1600, 900)), 1, (1280, 720), 7));
     }
 
     fn view(displays: &[u8]) -> Vec<StreamView> {

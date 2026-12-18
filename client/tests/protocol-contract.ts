@@ -127,6 +127,15 @@ export const contract = {
       "sid": 3
     },
     {
+      "cmd": "setResolution",
+      "display": 1,
+      "generation": 7,
+      "height": 1080,
+      "request": 9,
+      "sid": 3,
+      "width": 1920
+    },
+    {
       "cmd": "clipboard",
       "sid": 3,
       "text": "hi"

@@ -288,6 +288,7 @@ impl Platform for Phone {
             | Request::Extend(_)
             | Request::OrientExtension(_)
             | Request::VirtualDisplay(_)
+            | Request::SetResolution { .. }
             | Request::HostMute(_)
             | Request::Annotate { .. } => {}
             // 手机开不了终端（Gate::terminal 默认不提供，终端会话进不来；终端的请求也不会到平台）

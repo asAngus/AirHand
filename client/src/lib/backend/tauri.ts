@@ -36,6 +36,7 @@ function unlistenLater(p: Promise<UnlistenFn>): () => void {
 function windowFrame(): WindowFrame {
   const w = getCurrentWindow();
   return {
+    fitSessionWindow: (size, viewport) => invoke<void>("fit_session_window", { size, viewport }),
     visibilityWindow: async (label) => label ? TauriWindow.getByLabel(label) : w,
     monitorSize: async () => {
       const monitor = await currentMonitor();

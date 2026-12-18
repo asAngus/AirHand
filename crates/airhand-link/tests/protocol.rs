@@ -205,6 +205,17 @@ fn commands() -> Vec<(Value, Command)> {
             },
         ),
         (
+            json!({ "cmd": "setResolution", "sid": 3, "display": 1, "width": 1920, "height": 1080, "generation": 7, "request": 9 }),
+            Command::SetResolution {
+                sid: 3,
+                display: 1,
+                width: 1920,
+                height: 1080,
+                generation: 7,
+                request: 9,
+            },
+        ),
+        (
             json!({ "cmd": "clipboard", "sid": 3, "text": "hi" }),
             Command::Clipboard {
                 sid: 3,

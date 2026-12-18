@@ -190,6 +190,14 @@ pub enum Request {
     /// 切换独立扩展屏方向（true 横屏，false 竖屏）
     OrientExtension(bool),
     VirtualDisplay(airhand_proto::session::VirtualDisplaySettings),
+    /// 切换物理显示器的系统分辨率。平台必须核对 `generation` 和显示模式列表。
+    SetResolution {
+        display: u8,
+        width: u32,
+        height: u32,
+        generation: u32,
+        request: u32,
+    },
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
     /// 端口映射转发请求：会话自己处理（[`super::tunnel`]），不会到平台
@@ -976,6 +984,13 @@ mod tests {
             ControllerMsg::Extend { on: true },
             ControllerMsg::OrientExtension { landscape: false },
             ControllerMsg::VirtualDisplay(Default::default()),
+            ControllerMsg::SetResolution {
+                display: 0,
+                width: 1920,
+                height: 1080,
+                generation: 1,
+                request: 1,
+            },
             ControllerMsg::Mic { enabled: true },
             ControllerMsg::Camera { generation: 1 },
             ControllerMsg::Annotate {

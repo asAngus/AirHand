@@ -65,6 +65,7 @@ use i18n::Lang;
 use status::StatusHub;
 
 const CONSOLE: &str = "main";
+const CONSOLE_MIN_SIZE: (f64, f64) = (780., 540.);
 
 /// 登录时自动启动用的命令行参数：只在托盘里运行，不打开主窗口（Windows 的 Run 项带着它，见 `winsvc`）
 pub(crate) const BACKGROUND_ARG: &str = "--background";
@@ -370,7 +371,7 @@ fn show_console_window(app: &AppHandle) {
                 theme.code()
             ))
             .inner_size(1240.0, 820.0)
-            .min_inner_size(780.0, 540.0)
+            .min_inner_size(CONSOLE_MIN_SIZE.0, CONSOLE_MIN_SIZE.1)
             .center()
             .incognito(true)
             // 启用窗口文件拖放事件（WindowEvent::DragDrop），用于把拖入文件放进远端剪贴板
@@ -1372,6 +1373,16 @@ fn window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, Problem> {
     fullscreen::is_on(&window).map_err(Problem::failed)
 }
 
+/// Make the ordinary console follow the remote desktop's physical resolution without stealing focus.
+#[tauri::command]
+fn fit_session_window(
+    window: tauri::WebviewWindow,
+    size: [u32; 2],
+    viewport: [u32; 2],
+) -> Result<(), Problem> {
+    popout::fit_session_window(&window, size, viewport).map_err(Problem::failed)
+}
+
 /// 开启 / 关闭指定窗口（主窗口或弹出窗口）的系统快捷键捕获并传递到远端（见 [`keygrab`]）
 #[tauri::command]
 fn set_keyboard_grab(
@@ -1650,6 +1661,7 @@ pub fn run() {
             clipboard_files,
             set_fullscreen,
             window_fullscreen,
+            fit_session_window,
             set_keyboard_grab,
             warp_pointer,
             popout_set_fullscreen,

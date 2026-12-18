@@ -131,6 +131,120 @@ fn fit([width, height]: [u32; 2], area: PhysicalSize<u32>, max_scale: f64) -> Ph
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ConsoleFit {
+    inner: PhysicalSize<u32>,
+    outer: PhysicalSize<u32>,
+    position: PhysicalPosition<i32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_console(
+    [image_w, image_h]: [u32; 2],
+    [viewport_w, viewport_h]: [u32; 2],
+    inner: PhysicalSize<u32>,
+    outer: PhysicalSize<u32>,
+    position: PhysicalPosition<i32>,
+    area_position: PhysicalPosition<i32>,
+    area: PhysicalSize<u32>,
+    scale_factor: f64,
+) -> Option<ConsoleFit> {
+    if image_w == 0
+        || image_h == 0
+        || viewport_w == 0
+        || viewport_h == 0
+        || viewport_w > inner.width
+        || viewport_h > inner.height
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.
+    {
+        return None;
+    }
+    let chrome_w = inner.width - viewport_w;
+    let chrome_h = inner.height - viewport_h;
+    let frame_w = outer.width.saturating_sub(inner.width);
+    let frame_h = outer.height.saturating_sub(inner.height);
+    let fixed_w = chrome_w.saturating_add(frame_w);
+    let fixed_h = chrome_h.saturating_add(frame_h);
+    let available_w = area.width.saturating_sub(fixed_w);
+    let available_h = area.height.saturating_sub(fixed_h);
+    if available_w == 0 || available_h == 0 {
+        return None;
+    }
+
+    let minimum_inner_w = (crate::CONSOLE_MIN_SIZE.0 * scale_factor).ceil() as u32;
+    let minimum_inner_h = (crate::CONSOLE_MIN_SIZE.1 * scale_factor).ceil() as u32;
+    let min_scale = (f64::from(minimum_inner_w.saturating_sub(chrome_w)) / f64::from(image_w))
+        .max(f64::from(minimum_inner_h.saturating_sub(chrome_h)) / f64::from(image_h));
+    let canvas = fit(
+        [image_w, image_h],
+        PhysicalSize::new(available_w, available_h),
+        1_f64.max(min_scale),
+    );
+    // A portrait image may hit the desktop height before reaching the minimum
+    // window width. Account for its side margins when clamping the position.
+    let inner = PhysicalSize::new(
+        (canvas.width + chrome_w).max(minimum_inner_w.min(area.width.saturating_sub(frame_w))),
+        (canvas.height + chrome_h).max(minimum_inner_h.min(area.height.saturating_sub(frame_h))),
+    );
+    let outer = PhysicalSize::new(
+        inner.width.saturating_add(frame_w),
+        inner.height.saturating_add(frame_h),
+    );
+    let clamp_axis = |current: i32, start: i32, available: u32, used: u32| {
+        current.clamp(start, start + available.saturating_sub(used) as i32)
+    };
+    let position = PhysicalPosition::new(
+        clamp_axis(position.x, area_position.x, area.width, outer.width),
+        clamp_axis(position.y, area_position.y, area.height, outer.height),
+    );
+    Some(ConsoleFit {
+        inner,
+        outer,
+        position,
+    })
+}
+
+/// Resize the ordinary console so its remote canvas follows a changed host resolution.
+pub(crate) fn fit_session_window(
+    window: &WebviewWindow,
+    size: [u32; 2],
+    viewport: [u32; 2],
+) -> tauri::Result<()> {
+    if window.label() != crate::CONSOLE
+        || crate::fullscreen::is_on(window)?
+        || window.is_maximized()?
+        || window.is_minimized()?
+    {
+        return Ok(());
+    }
+    let Some(monitor) = window.current_monitor()? else {
+        return Ok(());
+    };
+    let area = monitor.work_area();
+    let Some(target) = fit_console(
+        size,
+        viewport,
+        window.inner_size()?,
+        window.outer_size()?,
+        window.outer_position()?,
+        area.position,
+        area.size,
+        window.scale_factor()?,
+    ) else {
+        return Ok(());
+    };
+    if window.inner_size()? != target.inner {
+        window.set_size(target.inner)?;
+    }
+    // Some window managers reposition a growing window. Move it after resizing so the final
+    // outer rectangle still remains inside the monitor work area.
+    if window.outer_position()? != target.position {
+        window.set_position(target.position)?;
+    }
+    Ok(())
+}
+
 /// 应用在控制台所在的显示器上打开；多屏桌面优先使用空闲的其他显示器。
 fn place(app: &AppHandle, window: &WebviewWindow) {
     let monitors = window.available_monitors().unwrap_or_default();
@@ -259,6 +373,83 @@ mod tests {
         assert_eq!(
             label(&format!("about:blank#popout-{}", "a".repeat(64))),
             None
+        );
+    }
+
+    #[test]
+    fn console_fit_keeps_the_canvas_ratio_and_work_area() {
+        let got = fit_console(
+            [1920, 1080],
+            [1000, 600],
+            PhysicalSize::new(1040, 700),
+            PhysicalSize::new(1056, 738),
+            PhysicalPosition::new(1500, 700),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1040),
+            1.,
+        )
+        .unwrap();
+        assert_eq!(got.inner, PhysicalSize::new(1644, 1002));
+        assert_eq!(got.outer, PhysicalSize::new(1660, 1040));
+        assert_eq!(got.position, PhysicalPosition::new(260, 0));
+        let ratio_error = ((got.inner.width - 40) as i64 * 1080
+            - (got.inner.height - 100) as i64 * 1920)
+            .unsigned_abs();
+        assert!(ratio_error <= 1080);
+    }
+
+    #[test]
+    fn console_fit_respects_the_logical_minimum_on_hidpi() {
+        let got = fit_console(
+            [800, 600],
+            [600, 450],
+            PhysicalSize::new(700, 550),
+            PhysicalSize::new(716, 588),
+            PhysicalPosition::new(20, 30),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(2560, 1600),
+            2.,
+        )
+        .unwrap();
+        assert!(got.inner.width >= 1560);
+        assert!(got.inner.height >= 1080);
+        assert_eq!(
+            (got.inner.width - 100) * 600,
+            (got.inner.height - 100) * 800
+        );
+    }
+
+    #[test]
+    fn console_fit_keeps_a_portrait_window_on_the_left_hand_monitor() {
+        let got = fit_console(
+            [1080, 1920],
+            [1000, 600],
+            PhysicalSize::new(1000, 680),
+            PhysicalSize::new(1000, 680),
+            PhysicalPosition::new(-350, 120),
+            PhysicalPosition::new(-1920, -100),
+            PhysicalSize::new(1920, 1080),
+            1.,
+        )
+        .unwrap();
+        assert_eq!(got.inner, PhysicalSize::new(780, 1080));
+        assert_eq!(got.position, PhysicalPosition::new(-780, -100));
+    }
+
+    #[test]
+    fn console_fit_rejects_invalid_viewport_measurements() {
+        assert!(
+            fit_console(
+                [1920, 1080],
+                [1200, 700],
+                PhysicalSize::new(1000, 600),
+                PhysicalSize::new(1016, 638),
+                PhysicalPosition::new(0, 0),
+                PhysicalPosition::new(0, 0),
+                PhysicalSize::new(1920, 1040),
+                1.,
+            )
+            .is_none()
         );
     }
 }

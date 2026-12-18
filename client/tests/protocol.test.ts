@@ -95,6 +95,7 @@ test("输入事件、命令和连接选项的 JSON 形状与 Rust 一致", () =>
     "mic",
     "orientExtension",
     "privacy",
+    "setResolution",
     "settings",
     "terminalAck",
     "terminalClose",
@@ -114,6 +115,16 @@ test("输入事件、命令和连接选项的 JSON 形状与 Rust 一致", () =>
     cmd: "settings",
     sid: 3,
     settings: { fps: 60, bitrateKbps: 8000, maxShort: 1080, adaptive: true, codec: "h265" },
+  });
+  const setResolution = commands.find((c) => c.cmd === "setResolution");
+  assert.deepEqual(setResolution, {
+    cmd: "setResolution",
+    sid: 3,
+    display: 1,
+    width: 1920,
+    height: 1080,
+    generation: 7,
+    request: 9,
   });
   // 连接选项：字段和 ConnectOptions 一样
   const opts = contract.connectOptions;

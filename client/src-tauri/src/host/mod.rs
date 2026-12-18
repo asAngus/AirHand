@@ -24,6 +24,7 @@ pub(crate) mod mic;
 mod pace;
 mod pipeline;
 mod power;
+pub(super) mod resolution;
 #[cfg(target_os = "macos")]
 pub(crate) mod sck;
 mod session;

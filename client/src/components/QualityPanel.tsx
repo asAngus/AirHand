@@ -7,6 +7,7 @@ import { CODEC_LABEL, PRESETS, codecHint, matchPreset, presetDesc, presetName, p
 import type { RemoteSession } from "../lib/session";
 import { store, useSession, useStore } from "../lib/store";
 import { IconInfo } from "./Icons";
+import { GlassSelect } from "./LiquidGlass";
 import { Popover } from "./Popover";
 
 const FPS = [15, 24, 30, 60, 90, 120];
@@ -56,6 +57,10 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
   const [draftKbps, setDraftKbps] = useState(s.settings.bitrateKbps);
   const timer = useRef<number | undefined>(undefined);
   const adaptiveId = useId();
+  const resolutionId = useId();
+  const remote = s.changeRemoteResolution && s.canChangeResolution ? s.displayModes : null;
+  const pending = s.pendingResolution;
+  const size = s.streamSize(s.settings.maxShort);
   const cur = s.settings;
   const preset = matchPreset(cur);
 
@@ -84,7 +89,8 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
               key={p.id}
               className={preset === p.id ? "active" : ""}
               title={presetDesc(p.id)}
-              onClick={() => s.updateSettings(presetSettings(p.id, cur.codec))}
+              disabled={!!pending}
+              onClick={() => s.chooseQuality(presetSettings(p.id, cur.codec))}
             >
               {presetName(p.id)}
             </button>
@@ -95,14 +101,52 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
         </div>
 
         <div className="qp-grid">
-          <Label text={t("quality.resolution")} />
-          <div className="segmented">
-            {RES.map((r) => (
-              <button key={r.v} className={cur.maxShort === r.v ? "active" : ""} onClick={() => apply({ maxShort: r.v })}>
-                {r.label ?? t("quality.native")}
-              </button>
-            ))}
-          </div>
+          {remote ? (
+            <>
+              <Label text={t("quality.remoteSize")} htmlFor={resolutionId} />
+              <GlassSelect
+                id={resolutionId}
+                disabled={!!pending}
+                value={pending ? `${pending.width}×${pending.height}` : ""}
+                onChange={(e) => {
+                  const mode = remote.modes.find((m) => m.join("×") === e.target.value);
+                  if (mode) s.chooseRemoteResolution(mode);
+                }}
+              >
+                <option value="" disabled>{t("quality.currentSize", { size: remote.current.join("×") })}</option>
+                {remote.modes.map((m) => (
+                  <option key={m.join("×")} value={m.join("×")}>{m.join(" × ")}</option>
+                ))}
+              </GlassSelect>
+            </>
+          ) : (
+            <>
+              <Label text={t("quality.resolution")} />
+              <div className="segmented" role="group" aria-label={t("quality.resolution")}>
+                {RES.map((r) => (
+                  <button key={r.v} className={cur.maxShort === r.v ? "active" : ""}
+                    title={s.streamSize(r.v)?.join(" × ")} onClick={() => s.chooseResolution(r.v)}>
+                    {r.label ?? t("quality.native")}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          {!s.application && !s.extension && (
+            <div className="qp-resolution">
+              <label title={!s.canChangeResolution ? t("quality.remoteUnavailable") : undefined}>
+                <input type="checkbox" checked={!!remote} disabled={!s.canChangeResolution || !!pending}
+                  onChange={(e) => s.setChangeRemoteResolution(e.target.checked)} />
+                {t("quality.remoteResolution")}
+              </label>
+              {!remote && size && s.shown.length === 1 && <span>{size.join(" × ")}</span>}
+              {!s.canChangeResolution && !s.resolutionError && <small>{t("quality.remoteUnavailable")}</small>}
+              {remote && <small role="status">{t(pending ? "quality.remoteApplying" : "quality.remoteHint")}</small>}
+              {s.resolutionError && (
+                <small role="alert">{t(s.resolutionError === "window" ? "quality.windowFailed" : "quality.remoteFailed")}</small>
+              )}
+            </div>
+          )}
 
           <Label text={t("quality.fps")} />
           <div className="segmented">

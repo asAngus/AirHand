@@ -370,6 +370,23 @@ pub enum HostMsg {
         #[n(0)]
         generation: u32,
     },
+    /// 被控端当前可切换的物理显示模式。`generation` 随显示器布局变化，防止晚到的请求切错屏幕。
+    /// `request = 0` 是主动发布能力或撤回（空列表），非零是对应设置请求的结果。
+    #[n(102)]
+    DisplayModes {
+        #[n(0)]
+        display: u8,
+        #[n(1)]
+        current: (u32, u32),
+        #[n(2)]
+        modes: Vec<(u32, u32)>,
+        #[n(3)]
+        generation: u32,
+        #[n(4)]
+        request: u32,
+        #[n(5)]
+        failed: bool,
+    },
 }
 
 open_enum! {
@@ -674,6 +691,7 @@ impl HostMsg {
             | HostMsg::Mic { .. }
             | HostMsg::Camera { .. }
             | HostMsg::Annotation { .. }
+            | HostMsg::DisplayModes { .. }
             | HostMsg::Privacy { .. }
             | HostMsg::HostMute { .. }
             | HostMsg::ViewOnly { .. }
@@ -1163,6 +1181,20 @@ pub enum ControllerMsg {
         #[n(1)]
         action: Annotation,
     },
+    /// 切换被控端的物理显示模式。`generation` 必须与最近一次 [`HostMsg::DisplayModes`] 一致。
+    #[n(102)]
+    SetResolution {
+        #[n(0)]
+        display: u8,
+        #[n(1)]
+        width: u32,
+        #[n(2)]
+        height: u32,
+        #[n(3)]
+        generation: u32,
+        #[n(4)]
+        request: u32,
+    },
 }
 
 impl ControllerMsg {
@@ -1184,6 +1216,7 @@ impl ControllerMsg {
             | Self::Mic { .. }
             | Self::Camera { .. }
             | Self::Annotate { .. }
+            | Self::SetResolution { .. }
             | Self::Privacy { .. }
             | Self::Extend { .. }
             | Self::OrientExtension { .. }
@@ -1820,6 +1853,48 @@ mod tests {
         assert_eq!(stricter_short(0, 720), 720);
         assert_eq!(stricter_short(1080, 0), 1080);
         assert_eq!(stricter_short(1080, 720), 720);
+
+        let modes = HostMsg::DisplayModes {
+            display: 1,
+            current: (1920, 1080),
+            modes: vec![(3840, 2160), (1920, 1080), (1280, 720)],
+            generation: 7,
+            request: 9,
+            failed: false,
+        };
+        let back: HostMsg = minicbor::decode(&minicbor::to_vec(&modes).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            HostMsg::DisplayModes {
+                display: 1,
+                current: (1920, 1080),
+                ref modes,
+                generation: 7,
+                request: 9,
+                failed: false,
+            } if modes == &[(3840, 2160), (1920, 1080), (1280, 720)]
+        ));
+        assert_eq!(modes.lane(), SessionLane::Control);
+        let set_resolution = ControllerMsg::SetResolution {
+            display: 1,
+            width: 1920,
+            height: 1080,
+            generation: 7,
+            request: 9,
+        };
+        let back: ControllerMsg =
+            minicbor::decode(&minicbor::to_vec(&set_resolution).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            ControllerMsg::SetResolution {
+                display: 1,
+                width: 1920,
+                height: 1080,
+                generation: 7,
+                request: 9,
+            }
+        ));
+        assert_eq!(set_resolution.lane(), SessionLane::Control);
 
         // 麦克风的状态：新版本加的状态留着原值（控制端当作接不了），没有说明的不带 detail
         let mic = HostMsg::Mic {

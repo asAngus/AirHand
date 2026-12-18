@@ -7,7 +7,7 @@ import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
 import { ApplicationWindow } from "../src/lib/application-window.ts";
 import { extensionResolution, oriented } from "../src/lib/connection-form.ts";
 import { renderPlan } from "../src/lib/enhance.ts";
-import { fitSize, stricter, viewMaxShort } from "../src/lib/fit.ts";
+import { fitSize, stricter, targetSize, viewMaxShort } from "../src/lib/fit.ts";
 import * as media from "../src/lib/media.ts";
 import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
 import { RemoteInput } from "../src/lib/input.ts";
@@ -64,7 +64,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
       screenChanged = cb;
       return () => { screenChanged = undefined; };
     },
-    fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
+    fitSize, stricter, targetSize, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
     extractPastePayload, OS: "mac",
     codecUsable: () => true, bestCodec: () => "h264",
     RECOVERS: { captureRecovered: "captureFailed", audioRecovered: "audioFailed" },
@@ -88,6 +88,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
         calls.push(
           c.cmd === "settings" || c.cmd === "virtualDisplay" ? [c.cmd, c.sid, c.settings]
           : c.cmd === "mic" || c.cmd === "audio" ? [c.cmd, c.sid, c.enabled]
+          : c.cmd === "setResolution" ? [c.cmd, plain(c)]
           : c.cmd === "camera" ? [c.cmd, c.sid, c.generation]
           : c.cmd === "annotate" ? [c.cmd, c.sid, c.generation, plain(c.action)]
           : c.cmd === "orientExtension" ? [c.cmd, c.sid, c.landscape]
@@ -2404,4 +2405,116 @@ test("后台标签降至 1fps/400kbps，总览网格降帧省解码，回到主�
   s.setInteractive(true);
   assert.equal(sentSettings().at(-1).fps, 60);
   assert.equal(sentSettings().at(-1).bitrateKbps, 8000);
+});
+
+const displayOffer = {
+  type: "displayModes", display: 0, modes: [[1280, 720], [1920, 1080], [2560, 1440]],
+  current: [2560, 1440], generation: 1, request: 0, failed: false,
+};
+
+async function resolutionHarness(mode = "desktop") {
+  const h = sessionHarness(async () => granted);
+  const s = h.create(mode);
+  const fits: unknown[] = [];
+  h.api.frame = { fitSessionWindow: async (...args: unknown[]) => { fits.push(plain(args)); } };
+  s.setForeground(true);
+  await s.start();
+  const displays = ["A", "B"].map((name, index) => ({ index, name, width: 2560, height: 1440 }));
+  h.event({ ...windowsHello, displays, maxStreams: 2 });
+  s.setInteractive(true);
+  s.viewport = { w: 1600, h: 900 };
+  const requests = () => h.calls.filter((c) => c[0] === "setResolution").map((c) => c[1]);
+  return { h, s, fits, requests, displays };
+}
+
+test("分辨率默认只调整画质与活动窗口，旧被控端、仅观看也不能改系统", async () => {
+  for (const mode of ["desktop", "viewOnly"]) {
+    const { h, s, fits, requests } = await resolutionHarness(mode);
+    s.setChangeRemoteResolution(true);
+    assert.equal(s.changeRemoteResolution, false);
+    h.event(displayOffer);
+    assert.equal(s.canChangeResolution, mode === "desktop");
+    assert.equal(s.changeRemoteResolution, false);
+    s.chooseRemoteResolution([1280, 720]);
+    s.chooseResolution(1080);
+    assert.equal(s.settings.maxShort, 1080);
+    assert.deepEqual(fits, [[[1920, 1080], [1600, 900]]]);
+    assert.deepEqual(requests(), []);
+    s.chooseQuality({ ...s.settings, maxShort: 720, fps: 24 });
+    assert.deepEqual(fits.at(-1), [[1280, 720], [1600, 900]]);
+    h.store.immersive = true;
+    s.chooseResolution(720);
+    h.store.immersive = false;
+    s.setForeground(false);
+    s.chooseResolution(0);
+    assert.equal(fits.length, 2);
+  }
+});
+
+test("远端分辨率必须明确选择，等同一请求的系统读回确认后才调整本机", async () => {
+  const { h, s, fits, requests, displays } = await resolutionHarness();
+  h.event(displayOffer);
+  s.setChangeRemoteResolution(true);
+  s.chooseQuality({ ...s.settings, maxShort: 1440 });
+  s.chooseRemoteResolution([640, 480]);
+  assert.deepEqual(requests(), []);
+  s.chooseRemoteResolution([1280, 720]);
+  s.chooseRemoteResolution([1920, 1080]);
+  assert.deepEqual(requests(), [{ cmd: "setResolution", sid: 7, display: 0, width: 1280,
+    height: 720, generation: 1, request: 1 }]);
+  const ack = { ...displayOffer, request: 1, generation: 2, current: [1280, 720] };
+  h.event({ ...ack, request: 5 });
+  h.event({ ...ack, display: 1 });
+  h.event({ type: "displays", current: 0, shown: [0], displays: [{ ...displays[0], width: 1280, height: 720 }, displays[1]] });
+  assert.deepEqual(fits, []);
+  h.event(ack);
+  h.event(ack);
+  assert.equal(s.settings.maxShort, 720);
+  assert.equal(s.pendingResolution, null);
+  assert.equal(s.resolutionError, null);
+  assert.deepEqual(fits, [[[1280, 720], [1600, 900]]]);
+  s.setChangeRemoteResolution(false);
+  s.chooseResolution(0);
+  assert.equal(requests().length, 1);
+});
+
+test("远端拒绝、实际尺寸不符、超时后迟到及后台会话的确认不改变活动窗口", async () => {
+  const { h, s, fits } = await resolutionHarness();
+  h.event(displayOffer);
+  s.setChangeRemoteResolution(true);
+  for (const request of [1, 2, 3]) {
+    s.chooseRemoteResolution([1280, 720]);
+    if (request === 3) h.timers.at(-1)!();
+    h.event({ ...displayOffer, generation: request + 1, request, failed: request === 1,
+      current: request === 2 ? [1920, 1080] : [1280, 720] });
+    assert.equal(s.resolutionError, "remote");
+    assert.equal(s.pendingResolution, null);
+    assert.notEqual(s.settings.maxShort, 720);
+  }
+  s.chooseRemoteResolution([1280, 720]);
+  s.setForeground(false);
+  h.event({ ...displayOffer, generation: 5, request: 4, current: [1280, 720] });
+  assert.equal(s.settings.maxShort, 720);
+  assert.deepEqual(fits, []);
+});
+
+test("换屏、仅观看、防窥和断开连接都会清除远端分辨率授权与在途请求", async () => {
+  for (const action of ["switch", "viewOnly", "privacy", "disconnect", "withdraw", "all"]) {
+    const { h, s, fits, requests } = await resolutionHarness();
+    h.event(displayOffer);
+    s.setChangeRemoteResolution(true);
+    s.chooseRemoteResolution([1280, 720]);
+    if (action === "switch") s.selectDisplay(1);
+    if (action === "viewOnly") h.event({ type: "viewOnly", on: true, locked: false });
+    if (action === "privacy") s.setPrivacy(true);
+    if (action === "disconnect") h.event({ type: "closed", retry: true, reason: { kind: "serverLost" } });
+    if (action === "withdraw") h.event({ ...displayOffer, modes: [], generation: 0 });
+    if (action === "all") s.setAllDisplays(true);
+    assert.equal(s.pendingResolution, null, action);
+    assert.equal(s.changeRemoteResolution, false, action);
+    h.event({ ...displayOffer, generation: 2, request: 1, current: [1280, 720] });
+    s.chooseRemoteResolution([1920, 1080]);
+    assert.equal(requests().length, 1, action);
+    assert.deepEqual(fits, [], action);
+  }
 });

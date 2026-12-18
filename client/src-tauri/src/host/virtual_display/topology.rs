@@ -306,6 +306,24 @@ fn extension_path<'a>(
     local_primary.then_some(vd)
 }
 
+/// A GDI source name (e.g. DISPLAY1) can be reassigned after hotplug. Require one
+/// active, connected, non-AirHand monitor before switching or restoring its mode.
+pub(in crate::host) fn physical_monitor_id(name: &str) -> Option<String> {
+    let cfg = query(QDC_ONLY_ACTIVE_PATHS).ok()?;
+    let mut paths = cfg
+        .paths
+        .iter()
+        .filter(|p| source_name(p.sourceInfo.adapterId, p.sourceInfo.id).as_deref() == Some(name));
+    let p = paths.next()?;
+    if paths.next().is_some()
+        || !p.targetInfo.targetAvailable.as_bool()
+        || Displays::new().is_virtual(p)
+    {
+        return None;
+    }
+    monitor_path(p.targetInfo.adapterId, p.targetInfo.id).filter(|path| !path.is_empty())
+}
+
 pub(super) fn extended_name() -> Option<String> {
     let cfg = query(QDC_ONLY_ACTIVE_PATHS).ok()?;
     let p = extension_path(&cfg, &mut Displays::new())?;

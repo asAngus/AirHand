@@ -741,6 +741,8 @@ export type SessionEvent =
   | { type: "hostMute"; on: boolean; failed: boolean }
   | { type: "annotation"; generation: number }
   | { type: "viewOnly"; on: boolean; locked: boolean }
+  | { type: "displayModes"; display: number; current: [number, number]; modes: [number, number][];
+      generation: number; request: number; failed: boolean }
   | { type: "virtualDisplay"; status: VirtualDisplayStatus | null }
   /** 被控端的防窥模式：会话开始时一次，之后有变化再来；对方不支持（Linux、手机、版本旧）时没有。detail：没能打开的原因 */
   | { type: "privacy"; state: PrivacyState; detail: string | null }
@@ -837,6 +839,7 @@ export type Command =
   | { cmd: "annotate"; sid: number; generation: number; action: Annotation }
   | { cmd: "viewOnly"; sid: number; on: boolean }
   | { cmd: "orientExtension"; sid: number; landscape: boolean }
+  | { cmd: "setResolution"; sid: number; display: number; width: number; height: number; generation: number; request: number }
   | { cmd: "virtualDisplay"; sid: number; settings: VirtualDisplaySettings }
   /** 打开 / 关闭本机的麦克风（打开之后 Worker 把编好的声音包发给控制端服务，见 media.ts 的 micMessage） */
   | { cmd: "mic"; sid: number; enabled: boolean }
@@ -1008,6 +1011,8 @@ export interface Backend {
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */
 export interface WindowFrame {
+  /** 目标画面和现有显示区域均为物理像素，窗口边框和工具栏由桌面端计算。 */
+  fitSessionWindow(size: [number, number], viewport: [number, number]): Promise<void>;
   /** 不传 label 是控制台，传了是对应的弹出窗口。 */
   visibilityWindow(label?: string): Promise<VisibilityWindow | null>;
   /** 当前窗口所在显示器的物理像素，不受 WebView 缩放影响。 */

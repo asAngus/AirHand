@@ -279,6 +279,15 @@ pub enum SessionEvent {
         current: u8,
         shown: Vec<u8>,
     },
+    /// 被控端可切换的物理显示模式。元组序列化成 `[width, height]`。
+    DisplayModes {
+        display: u8,
+        current: (u32, u32),
+        modes: Vec<(u32, u32)>,
+        generation: u32,
+        request: u32,
+        failed: bool,
+    },
     /// 每秒一次，媒体换路时立即更新。`fps`：最快的那一路的帧率；`kbps`：所有的画面和声音；`width` / `height`：第 0 路画面的大小；
     /// `frames`：一共收到了几帧（所有的路）；`jitter_ms`：往返时延前后两次差多少（毫秒，平滑过，还没量过两次时没有）；
     /// `stall_pct`：最近收到的画面里受丢包影响的占百分之几（等重传卡住过的，或者收到了却解不了、跳过的；平滑过）
@@ -895,6 +904,23 @@ pub(super) async fn run(
                         displays,
                         current,
                         shown,
+                    });
+                }
+                HostMsg::DisplayModes {
+                    display,
+                    current,
+                    modes,
+                    generation,
+                    request,
+                    failed,
+                } => {
+                    let _ = out.event(SessionEvent::DisplayModes {
+                        display,
+                        current,
+                        modes,
+                        generation,
+                        request,
+                        failed,
                     });
                 }
                 HostMsg::Notice(Some(n)) => {
@@ -1686,6 +1712,26 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&d).unwrap(),
             json!({ "type": "displays", "displays": [], "current": 1, "shown": [1, 0] })
+        );
+        let modes = SessionEvent::DisplayModes {
+            display: 1,
+            current: (1920, 1080),
+            modes: vec![(3840, 2160), (1920, 1080)],
+            generation: 7,
+            request: 9,
+            failed: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&modes).unwrap(),
+            json!({
+                "type": "displayModes",
+                "display": 1,
+                "current": [1920, 1080],
+                "modes": [[3840, 2160], [1920, 1080]],
+                "generation": 7,
+                "request": 9,
+                "failed": false
+            })
         );
         let e = SessionEvent::Encoder {
             stream: 1,

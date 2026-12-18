@@ -312,6 +312,24 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             }
             Request::VirtualDisplay(settings)
         }
+        ControllerMsg::SetResolution {
+            display,
+            width,
+            height,
+            generation,
+            request,
+        } => {
+            if width == 0 || height == 0 || generation == 0 || request == 0 {
+                return None;
+            }
+            Request::SetResolution {
+                display,
+                width,
+                height,
+                generation,
+                request,
+            }
+        }
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
         ControllerMsg::Tunnel(Some(t)) => Request::Tunnel(t),
         // 直连的回答交给直连任务，剪贴板里的文件和图片交给 Files（都在读任务里）；对方版本新增的终端或端口映射消息跳过
@@ -937,6 +955,31 @@ mod tests {
             )),
             None
         );
+        let set_resolution = |width, height, generation, request| ControllerMsg::SetResolution {
+            display: 1,
+            width,
+            height,
+            generation,
+            request,
+        };
+        assert_eq!(
+            request(set_resolution(1920, 1080, 7, 9)),
+            Some(Request::SetResolution {
+                display: 1,
+                width: 1920,
+                height: 1080,
+                generation: 7,
+                request: 9,
+            })
+        );
+        for invalid in [
+            set_resolution(0, 1080, 7, 9),
+            set_resolution(1920, 0, 7, 9),
+            set_resolution(1920, 1080, 0, 9),
+            set_resolution(1920, 1080, 7, 0),
+        ] {
+            assert_eq!(request(invalid), None);
+        }
         let wild = QualitySettings {
             fps: 0,
             ..QualitySettings::default()

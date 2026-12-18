@@ -70,6 +70,8 @@ pub(crate) mod saver;
 pub(crate) mod settings;
 #[cfg(windows)]
 mod topology;
+#[cfg(windows)]
+pub(super) use topology::physical_monitor_id;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, LazyLock, Mutex};

@@ -73,7 +73,7 @@ import type { MediaView } from "./console";
 import { RECOVERS, type SessionNotice } from "./messages";
 import { CODEC_LABEL } from "./presets";
 import { store } from "./store";
-import { fitSize, viewMaxShort } from "./fit";
+import { fitSize, targetSize, viewMaxShort } from "./fit";
 import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
 import { hitTest, layoutTiles, placeDisplays, type Rect } from "./screens";
 import { Popout } from "./popout";
@@ -257,6 +257,14 @@ export class RemoteSession implements GamepadTarget {
   privacyWarning = false;
   /** 要防窥模式（开关）：重连时在连接选项里带上，对方就一直保持防窥。跟着对方说的状态变 */
   privacyWanted = false;
+  // 修改实体屏是会话内的一次性选择，不能随设备的画质偏好在重连时自动执行。
+  displayModes: Extract<SessionEvent, { type: "displayModes" }> | null = null;
+  changeRemoteResolution = false;
+  resolutionError: "remote" | "window" | null = null;
+  pendingResolution: Extract<Command, { cmd: "setResolution" }> | null = null;
+  private resolutionSequence = 0;
+  private resolutionTimer?: number;
+
   virtualDisplay: VirtualDisplayStatus | null = null;
   /** 用户的选择和被控端的报告分开。每次连接只恢复一次，不用读回值覆盖偏好。 */
   private virtualDisplayChoice: VirtualDisplaySettings | null = null;
@@ -633,6 +641,7 @@ export class RemoteSession implements GamepadTarget {
     this.privacyDetail = null;
     this.privacyWarning = false;
     this.extensionState = null;
+    this.resetResolution();
     this.syncVirtualDisplay(null);
     this.restoreDisplayPending = !!this.virtualDisplayChoice;
     this.extensionRotatable = this.extensionShared = false;
@@ -847,6 +856,7 @@ export class RemoteSession implements GamepadTarget {
     this.annotating = false;
     this.annotationGeneration = 0;
     this.stopUsbVideo();
+    this.resetResolution();
     this.syncVirtualDisplay(null);
     this.attempt.invalidate();
     clearTimeout(this.retryTimer);
@@ -978,9 +988,15 @@ export class RemoteSession implements GamepadTarget {
         this.privacyWanted = ev.state === "on" || ev.state === "screenOnly" || ev.state === "starting";
         this.privacyWarning = (requested && !this.privacyWanted) || ev.state === "screenOnly"
           || ev.state === "failed" || (ev.state === "unavailable" && !!ev.detail);
-        if (this.privacyWanted) this.setAnnotating(false);
+        if (this.privacyWanted) {
+          this.setAnnotating(false);
+          this.resetResolution();
+        }
         break;
       }
+      case "displayModes":
+        this.receiveDisplayModes(ev);
+        break;
       case "virtualDisplay":
         if (this.viewOnly || this.application) return;
         this.syncVirtualDisplay(ev.status);
@@ -1053,6 +1069,7 @@ export class RemoteSession implements GamepadTarget {
         if (this.disposed) return;
         this.annotationGeneration = 0;
         this.annotating = false;
+        this.resetResolution();
         this.syncVirtualDisplay(null);
         this.attempt.invalidate();
         clearTimeout(this.retryTimer);
@@ -1423,6 +1440,8 @@ export class RemoteSession implements GamepadTarget {
 
   /** 对方说了现在的显示器列表和每一路画面是哪个显示器（对方没说的时候只有第 0 路） */
   private setShown(displays: DisplayInfo[], current: number, shown: number[] | undefined) {
+    if (current !== this.currentDisplay || displays[current]?.name !== this.displays[current]?.name
+      || (shown && shown.length > 1)) this.resetResolution();
     this.displays = displays;
     this.currentDisplay = current;
     this.shown = shown?.length ? shown : [current];
@@ -1804,7 +1823,10 @@ export class RemoteSession implements GamepadTarget {
    */
   setPrivacy(on: boolean) {
     if (this.mode !== "desktop") return;
-    if (on) this.setAnnotating(false);
+    if (on) {
+      this.setAnnotating(false);
+      this.resetResolution();
+    }
     this.privacyWanted = on;
     if (this.sid !== null && this.privacyState !== null) {
       this.command({ cmd: "privacy", sid: this.sid, on });
@@ -1917,6 +1939,109 @@ export class RemoteSession implements GamepadTarget {
     if (this.gridVideo !== wasGridVideo) this.pushSettings();
   }
 
+  private get singleDesktop() {
+    return this.mode === "desktop" && !this.disposed && !this.extension && !this.privacyWanted
+      && !this.viewOnlyPending && !this.allDisplays && this.shown.length === 1
+      && this.shown[0] === this.currentDisplay && !!this.displays[this.currentDisplay];
+  }
+
+  get canChangeResolution() {
+    return this.singleDesktop && this.state === "live" && this.sid !== null
+      && this.displayModes?.display === this.currentDisplay && this.displayModes.modes.length > 0;
+  }
+
+  private resetResolution() {
+    clearTimeout(this.resolutionTimer);
+    this.pendingResolution = null;
+    this.displayModes = null;
+    this.resolutionError = null;
+    this.changeRemoteResolution = false;
+  }
+
+  setChangeRemoteResolution(on: boolean) {
+    if (this.pendingResolution || (on && !this.canChangeResolution)) return;
+    this.changeRemoteResolution = on;
+    this.resolutionError = null;
+    this.emit();
+  }
+
+  private resolutionFailed(request: number) {
+    if (this.pendingResolution?.request !== request) return;
+    clearTimeout(this.resolutionTimer);
+    this.pendingResolution = null;
+    this.resolutionError = "remote";
+    this.emit();
+  }
+
+  chooseRemoteResolution([width, height]: [number, number]) {
+    const offer = this.displayModes;
+    if (!this.changeRemoteResolution || !this.canChangeResolution || !offer || this.sid === null
+      || this.pendingResolution || !offer.modes.some(([w, h]) => w === width && h === height)) return;
+    this.resolutionSequence = ((this.resolutionSequence + 1) >>> 0) || 1;
+    const request = this.resolutionSequence;
+    this.resolutionError = null;
+    this.pendingResolution = { cmd: "setResolution", sid: this.sid, display: offer.display,
+      generation: offer.generation, width, height, request };
+    this.resolutionTimer = window.setTimeout(() => this.resolutionFailed(request), 12000);
+    void this.link.command(this.pendingResolution).catch(() => this.resolutionFailed(request));
+    this.emit();
+  }
+
+  private receiveDisplayModes(ev: Extract<SessionEvent, { type: "displayModes" }>) {
+    if (!this.singleDesktop || ev.display !== this.currentDisplay) return;
+    const pending = this.pendingResolution;
+    if (ev.request && ev.request !== pending?.request) return;
+    if (!ev.generation || !ev.modes.length) {
+      this.resetResolution();
+      if (pending) this.resolutionError = "remote";
+      return;
+    }
+    this.displayModes = ev;
+    if (!ev.request || !pending) return;
+    clearTimeout(this.resolutionTimer);
+    this.pendingResolution = null;
+    const [w, h] = ev.current;
+    if (ev.failed || w !== pending.width || h !== pending.height || pending.display !== ev.display) {
+      this.resolutionError = "remote";
+      return;
+    }
+    this.updateSettings({ ...this.settings, maxShort: Math.min(w, h, 2160) });
+    this.fitWindow(targetSize(w, h, 0));
+  }
+
+  streamSize(maxShort: number) {
+    const d = this.displays[this.currentDisplay];
+    return d && d.width && d.height ? targetSize(d.width, d.height, maxShort) : null;
+  }
+
+  /** 只有用户明确选择分辨率时调整窗口。初始化、重连和被动的显示器通知都不动本机。 */
+  chooseResolution(maxShort: number) {
+    if (this.changeRemoteResolution || this.pendingResolution) return;
+    this.chooseQuality({ ...this.settings, maxShort });
+  }
+
+  chooseQuality(settings: QualitySettings) {
+    if (this.pendingResolution) return;
+    this.resolutionError = null;
+    this.updateSettings(settings);
+    const size = this.streamSize(settings.maxShort);
+    if (size && !this.changeRemoteResolution) this.fitWindow(size);
+  }
+
+  private fitWindow(size: [number, number]) {
+    const vp = this.viewport;
+    if (!api.frame || !vp || !this.foreground || !this.interactive || this.disposed
+      || this.state !== "live" || this.application || this.extension || this.allDisplays
+      || this.shown.length !== 1 || store.get().immersive) return;
+    const sid = this.sid;
+    void api.frame.fitSessionWindow(size, [vp.w, vp.h]).catch(() => {
+      if (!this.disposed && this.sid === sid) {
+        this.resolutionError = "window";
+        this.emit();
+      }
+    });
+  }
+
   updateSettings(s: QualitySettings) {
     this.settings = s;
     this.pushSettings();
@@ -1973,6 +2098,7 @@ export class RemoteSession implements GamepadTarget {
     if (d && this.isPopped(index)) this.dockDisplay(index);
     if (!d || (!this.allDisplays && this.wantName === d.name && this.currentDisplay === index)) return;
     this.releaseAll();
+    this.resetResolution();
     this.allDisplays = false;
     this.wantName = d.name;
     this.updateView(true);
@@ -1988,6 +2114,7 @@ export class RemoteSession implements GamepadTarget {
   setAllDisplays(on: boolean) {
     if (this.extension || this.allDisplays === on) return;
     this.releaseAll();
+    this.resetResolution();
     this.allDisplays = on;
     this.updateView(true);
     this.emit();
@@ -2268,6 +2395,7 @@ export class RemoteSession implements GamepadTarget {
       this.clipboardSync = false;
       this.micEnabled = this.privacyWanted = this.hostMuteWanted = false;
       this.micState = this.gamepadState = this.privacyState = this.hostMute = null;
+      this.resetResolution();
       this.syncVirtualDisplay(null);
       this.hostMuteFailed = this.privacyWarning = false;
       this.syncMic();

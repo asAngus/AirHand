@@ -69,7 +69,7 @@ export function remember(
     systemKeys: seen.systemKeys !== undefined ? seen.systemKeys : (old?.systemKeys ?? null),
     privacy: seen.privacy ?? old?.privacy ?? false,
     // 只在用户更改时更新，连接和重连（包括终端、扩展屏）不覆盖。
-    autoPrivacy: old?.autoPrivacy ?? false,
+    autoPrivacy: old?.autoPrivacy ?? old?.privacy ?? false,
     viewStyle: old?.viewStyle ?? null,
     virtualDisplay: old?.virtualDisplay ?? null,
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的

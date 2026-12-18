@@ -84,6 +84,14 @@ test("系统快捷键模式按设备记住：默认为自动（null），修改�
   assert.equal(remember(list, seen("482913"), 3)[0].systemKeys, null);
 });
 
+test("旧版保存的防窥偏好只在没有新开关时迁移，显式关闭后不再恢复", () => {
+  const a = seen("482913");
+  const old = { ...remember([], a, 1)[0], privacy: true, autoPrivacy: undefined };
+  const updated = remember([old], a, 2);
+  assert.equal(updated[0].autoPrivacy, true);
+  assert.equal(remember(patchDevice(updated, a, { autoPrivacy: false }), a, 3)[0].autoPrivacy, false);
+});
+
 test("自动防窥按中转和设备保存，桌面和终端连接不覆盖，移除设备后清除", () => {
   const a = seen("482913");
   const b = { ...a, server: "b:4433" };

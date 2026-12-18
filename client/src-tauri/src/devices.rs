@@ -250,7 +250,12 @@ fn from_table(t: &Table) -> Option<Device> {
         server: (!server.is_empty()).then_some(server),
         privacy: t.get("privacy").and_then(Item::as_bool) == Some(true),
         swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool),
-        auto_privacy: t.get("auto_privacy").and_then(Item::as_bool) == Some(true),
+        // 旧版只保存 privacy。新开关明确关闭后，不再从旧值恢复。
+        auto_privacy: t
+            .get("auto_privacy")
+            .or_else(|| t.get("privacy"))
+            .and_then(Item::as_bool)
+            == Some(true),
         view_style: t.get("view_style").and_then(view_style_from),
         virtual_display: t.get("virtual_display").and_then(virtual_display_from),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
@@ -385,8 +390,8 @@ pub fn to_table(d: &Device) -> Option<Table> {
         }
         t["server"] = toml_edit::value(s);
     }
-    if d.auto_privacy {
-        t["auto_privacy"] = toml_edit::value(true);
+    if d.auto_privacy || d.privacy {
+        t["auto_privacy"] = toml_edit::value(d.auto_privacy);
     }
     if let Some(style) = d.view_style.filter(ViewStyle::valid) {
         let mut it = InlineTable::new();
@@ -575,15 +580,25 @@ mod tests {
         assert_eq!(from_table(&bare_table), Some(bare));
         assert_eq!(serde_json::to_value(&d).unwrap()["autoPrivacy"], true);
         assert!(t.to_string().contains("mouse = \"game\""));
-        assert!(!t.to_string().contains("privacy"));
+        assert!(!t.contains_key("privacy"));
+        assert_eq!(t.get("auto_privacy").and_then(Item::as_bool), Some(true));
 
         let priv_dev = Device {
             privacy: true,
             ..d.clone()
         };
         let priv_table = to_table(&priv_dev).unwrap();
-        assert!(priv_table.to_string().contains("privacy = true"));
+        assert_eq!(
+            priv_table.get("privacy").and_then(Item::as_bool),
+            Some(true)
+        );
         assert_eq!(from_table(&priv_table), Some(priv_dev));
+        let mut legacy = priv_table.clone();
+        legacy.remove("auto_privacy");
+        let mut migrated = from_table(&legacy).unwrap();
+        assert!(migrated.auto_privacy);
+        migrated.auto_privacy = false;
+        assert_eq!(from_table(&to_table(&migrated).unwrap()), Some(migrated));
         // 自动（默认）和不认识的鼠标模式不写进文件，读回来是自动
         for m in ["auto", "warp"] {
             let other = Device {

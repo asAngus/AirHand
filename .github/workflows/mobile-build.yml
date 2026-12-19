@@ -17,6 +17,10 @@ on:
           - all
           - android
           - ios
+      version:
+        description: "Build version (X.Y.Z or X.Y.Z-rc.N, defaults to source version)"
+        type: string
+        default: ""
       server:
         description: "Relay server host:port (optional; defaults to vars.AIRHAND_SERVER)"
         type: string
@@ -56,15 +60,20 @@ jobs:
         id: meta
         env:
           INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           ver="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
           set_ver=false
           if [[ "$GITHUB_REF" == refs/tags/mobile-v* ]]; then
-            tag_ver="${GITHUB_REF_NAME#mobile-v}"
-            if [[ "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-              ver="$tag_ver"
-              set_ver=true
+            INPUT_VERSION="${GITHUB_REF_NAME#mobile-v}"
+          fi
+          if [[ -n "$INPUT_VERSION" ]]; then
+            if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+              echo "::error::Expected mobile version X.Y.Z or X.Y.Z-rc.N"
+              exit 1
             fi
+            ver="$INPUT_VERSION"
+            set_ver=true
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "set_version=$set_ver" >> "$GITHUB_OUTPUT"

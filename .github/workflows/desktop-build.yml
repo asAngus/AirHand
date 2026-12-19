@@ -1,3 +1,4 @@
+# 手动选择 linux 时只构建、验证 Ubuntu 安装包，保存在 Actions Artifacts。
 # 构建并发布桌面端（macOS ARM64 / Intel 与 Windows x64），使用 GitHub 托管的标准 Runner（macos-15、windows-latest）。
 # 保留上游 release.yml 不变，方便日后合并上游更新。
 #
@@ -20,6 +21,11 @@ on:
           - macos-arm64
           - macos-x64
           - windows-x64
+          - linux
+      version:
+        description: "Build version (X.Y.Z or X.Y.Z-rc.N, defaults to source version)"
+        type: string
+        default: ""
       server:
         description: "Relay server host:port (optional; defaults to vars.AIRHAND_SERVER)"
         type: string
@@ -61,18 +67,20 @@ jobs:
         id: meta
         env:
           INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           ver="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
           set_ver=false
           if [[ "$GITHUB_REF" == refs/tags/desktop-v* || "$GITHUB_REF" == refs/tags/build-desktop-v* ]]; then
-            tag_ver="${GITHUB_REF_NAME#*desktop-v}"
-            if [[ "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-              ver="$tag_ver"
-              set_ver=true
-            else
+            INPUT_VERSION="${GITHUB_REF_NAME#*desktop-v}"
+          fi
+          if [[ -n "$INPUT_VERSION" ]]; then
+            if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
               echo "::error::Expected desktop version X.Y.Z or X.Y.Z-rc.N"
               exit 1
             fi
+            ver="$INPUT_VERSION"
+            set_ver=true
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "set_version=$set_ver" >> "$GITHUB_OUTPUT"
@@ -105,6 +113,94 @@ jobs:
             echo 'macos_matrix={"include":[]}' >> "$GITHUB_OUTPUT"
           fi
           echo "windows=$win" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: prepare
+    if: inputs.targets == 'linux'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # 在 Debian 12 里编译（glibc 2.36、PipeWire 0.3.65）：装得上 Debian 12+、Ubuntu 24.04+。
+    # Ubuntu 22.04 的 PipeWire 是 0.3.48，低于要求的 0.3.49，本来就不支持
+    container: debian:bookworm
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      DEBIAN_FRONTEND: noninteractive
+      AIRHAND_UPDATE_REPO: ${{ github.repository }}
+      AIRHAND_SERVER: ${{ inputs.server || vars.AIRHAND_SERVER || '39.105.40.56:4433' }}
+      AIRHAND_SERVER_FP: ${{ inputs.server_fp || vars.AIRHAND_SERVER_FP || '5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe' }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git file build-essential cmake pkg-config nasm \
+            libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libxkbcommon-dev libpulse-dev libpipewire-0.3-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Set version
+        if: needs.prepare.outputs.set_version == 'true'
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      - name: Build
+        working-directory: client
+        run: |
+          npm ci --no-audit --no-fund
+          npx tauri build
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp client/src-tauri/target/release/bundle/deb/*.deb "dist/Airhand_${VERSION}_linux-${{ matrix.arch }}.deb"
+          dpkg-deb --info dist/*.deb
+          test "$(dpkg-deb -f dist/*.deb Version)" = "$VERSION"
+          test "$(dpkg-deb -f dist/*.deb Architecture)" = "$(dpkg --print-architecture)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  ubuntu-test:
+    name: Ubuntu ${{ matrix.ubuntu }} / ${{ matrix.arch }}
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["24.04", "24.10", "25.04", "25.10", "26.04", "26.10"]
+        arch: [x64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist
+      - name: Install the DEB and launch on a virtual X display without network access
+        run: |
+          docker build --build-arg UBUNTU=${{ matrix.ubuntu }} -t airhand-test -f .github/scripts/ubuntu-test.Dockerfile dist
+          docker run --rm --network none airhand-test
 
   windows:
     name: Windows x64

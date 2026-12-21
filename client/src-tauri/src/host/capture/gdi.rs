@@ -263,7 +263,10 @@ impl Capturer for GdiCapturer {
         let mut update = CaptureUpdate::default();
         // SAFETY: `self.dib_bits` holds `width * height * 4` bytes until `DrawIconEx` below.
         let dib = unsafe {
-            std::slice::from_raw_parts(self.dib_bits, self.width as usize * self.height as usize * 4)
+            std::slice::from_raw_parts(
+                self.dib_bits,
+                self.width as usize * self.height as usize * 4,
+            )
         };
         if self.first || dib != self.prev_buf.as_slice() {
             self.prev_buf.copy_from_slice(dib);
@@ -305,11 +308,7 @@ impl Capturer for GdiCapturer {
         let cursor_moved = pos != self.cursor_pos;
         self.cursor_pos = pos;
 
-        let cursor_id = if has_cursor {
-            ci.hCursor.0 as isize
-        } else {
-            0
-        };
+        let cursor_id = if has_cursor { ci.hCursor.0 as isize } else { 0 };
         let mut cursor_changed = false;
         if has_cursor && cursor_id != self.last_cursor {
             self.last_cursor = cursor_id;
@@ -454,7 +453,12 @@ fn read_cursor_shape(icon: HICON) -> Option<(CursorShape, (i32, i32))> {
                 )
             } > 0
             {
-                for (px, m) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.as_chunks::<4>().0) {
+                for (px, m) in rgba
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask.as_chunks::<4>().0)
+                {
                     if m[0] != 0 && px[0] == 0 && px[1] == 0 && px[2] == 0 {
                         px[3] = 0;
                     }

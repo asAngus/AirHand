@@ -1091,7 +1091,7 @@ where
     // 配对：解开了第 3 条，配对码就是对的、这次握手也是新鲜的（第 3 条离不开本端这次的临时密钥）：现在就按需记住它（临时码或非保存连接不写入已配对）。
     // 配对码可能在这期间换掉了：本机在自己的锁里检查，换掉了就不认（见 airhand_proto::handshake 的"配对"）
     if let (None, Some(attempt)) = (refused, pairing) {
-        let remember = !intro.ephemeral;
+        let remember = intro.preference != airhand_proto::handshake::IntroPreference::Ephemeral;
         if !attempt.complete(secured.peer, &intro.name, used_temp, remember) {
             fail(send, HandshakeError::PairingUnavailable).await;
             bail!("pairing was revoked during the handshake");
@@ -1171,7 +1171,8 @@ pub fn controller_intro(
         privacy,
         mode: SessionMode::Desktop,
         route: None,
-        ephemeral: false,
+        preference: Default::default(),
+        extension_position: None,
     }
 }
 
@@ -1754,7 +1755,7 @@ mod tests {
 
         // 3. 永久配对码 + ephemeral = true：本次成功，但也不加入 known
         let ephemeral_intro = ControllerIntro {
-            ephemeral: true,
+            preference: airhand_proto::handshake::IntroPreference::Ephemeral,
             ..test_intro()
         };
         let (c, h) = run_with(&gate, &guest, None, Some("123456"), ephemeral_intro).await;

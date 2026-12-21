@@ -24,12 +24,16 @@ const APP_PREFIX: &str = "popout-app-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
 
-/// 控制台窗口里的网页要开新窗口：只认界面开的弹出窗口（`about:blank#popout-…`），别的一律不开
+/// 只为 `about:blank#popout-…` 创建窗口。“关于”里的项目链接交给系统浏览器，其他地址一律拒绝。
 pub fn on_new_window(
     app: &AppHandle,
     url: Url,
     features: NewWindowFeatures,
 ) -> NewWindowResponse<tauri::Wry> {
+    if url.as_str() == "https://github.com/sqlpxc/airhand" {
+        crate::update::open_url(url.as_str());
+        return NewWindowResponse::Deny;
+    }
     let Some(label) = label_of(&url) else {
         warn!(%url, "refusing to open a window");
         return NewWindowResponse::Deny;
@@ -172,8 +176,8 @@ fn fit_console(
         return None;
     }
 
-    let minimum_inner_w = (crate::CONSOLE_MIN_SIZE.0 * scale_factor).ceil() as u32;
-    let minimum_inner_h = (crate::CONSOLE_MIN_SIZE.1 * scale_factor).ceil() as u32;
+    let minimum_inner_w = (f64::from(crate::window_size::MIN.width) * scale_factor).ceil() as u32;
+    let minimum_inner_h = (f64::from(crate::window_size::MIN.height) * scale_factor).ceil() as u32;
     let min_scale = (f64::from(minimum_inner_w.saturating_sub(chrome_w)) / f64::from(image_w))
         .max(f64::from(minimum_inner_h.saturating_sub(chrome_h)) / f64::from(image_h));
     let canvas = fit(
@@ -207,7 +211,7 @@ fn fit_console(
 
 /// Resize the ordinary console so its remote canvas follows a changed host resolution.
 pub(crate) fn fit_session_window(
-    window: &WebviewWindow,
+    window: &tauri::Window,
     size: [u32; 2],
     viewport: [u32; 2],
 ) -> tauri::Result<()> {

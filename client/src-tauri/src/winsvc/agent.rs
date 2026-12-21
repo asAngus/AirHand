@@ -2,7 +2,7 @@
 //!
 //! 和直接运行时进程内的被控端是同一套代码（[`HostService`]），区别只是没有托盘：
 //! 状态和命令经命名管道交给各个托盘（[`super::ipc`]）。服务通过全局命名事件通知它退出；
-//! 服务进程意外退出时它也退出。
+//! 服务进程意外退出时它也退出。关闭开机自动启动时，必须先有托盘接入才能上线。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +20,9 @@ use windows::core::w;
 
 use crate::host::{HostCode, HostService};
 use crate::{config, status};
+
+/// 没有托盘，不允许无人值守。服务也应正常停止，不当成被控端崩溃重启。
+pub(super) const NO_TRAY: i32 = 2;
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter()
@@ -56,14 +59,14 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     // 服务给的退出事件、服务进程本身：任何一个有信号就退出
-    let mut handles: Vec<HANDLE> = Vec::new();
+    let mut handles: Vec<usize> = Vec::new();
     if let Some(value) = arg(args, "--stop-id") {
         let Ok(id) = u128::from_str_radix(value, 16) else {
             warn!("invalid service stop event ID");
             return 1;
         };
         match open_stop_event(id) {
-            Ok(h) => handles.push(h),
+            Ok(h) => handles.push(h.0 as usize),
             Err(e) => {
                 warn!("can't open the service stop event ({e}), exiting");
                 return 1;
@@ -72,7 +75,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     if let Some(pid) = arg(args, "--parent").and_then(|v| v.parse::<u32>().ok()) {
         match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-            Ok(h) => handles.push(h),
+            Ok(h) => handles.push(h.0 as usize),
             Err(e) => {
                 warn!("the service process is gone ({e}), exiting");
                 return 1;
@@ -80,50 +83,74 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    info!(version = config::VERSION, "host started");
     // 安装版的配置文件由这里维护：不存在时按默认配置生成，运行中被删掉了也会重新生成（控制码、我的设备不丢）
     if let Err(e) = config::ensure_file() {
         warn!("can't create config.toml: {e:#}");
     }
     config::keep_file();
-    let hub = status::new_hub();
-    let host = HostService::start(hub.clone(), HostCode::default());
-    let agent = super::ipc::Agent {
-        cmds: host.commands(),
-        targeted_new_code: Some(host.targeted_new_code()),
-        autostart: Arc::new(watch::Sender::new(config::settings().autostart)),
-        gate: host.gate().clone(),
-    };
-    tauri::async_runtime::spawn(super::ipc::serve(hub, agent));
-    // 剪贴板里的文件交给托盘（见 super::clip）
-    tauri::async_runtime::spawn(super::clip::serve());
-
-    if handles.is_empty() {
-        // 手动运行（调试）：一直运行到进程被结束
-        loop {
-            std::thread::park();
+    let code = tauri::async_runtime::block_on(async {
+        // 服务要求停止时，即使还在等托盘也马上退出。取消 hosting 会 drop HostService：
+        // 断开所有会话、关闭到服务器的连接，再做下面的锁屏和显示器恢复。
+        tokio::select! {
+            biased;
+            () = service_stopped(handles) => 0,
+            code = hosting() => code,
         }
-    }
-    if unsafe { WaitForMultipleObjects(&handles, false, INFINITE) } == WAIT_FAILED {
-        warn!(
-            "can't wait for the service stop signal: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    info!("stopping the host");
-    // 中止被控端：断开所有会话、关闭到服务器的连接（给 QUIC 一点时间把关闭帧发出去）
-    drop(host);
+    });
+    info!(code, "stopping the host");
     // 还有远程控制（连着的、断线了在等的）就当它结束了：先锁屏，再恢复本机的显示器（见 host::ending）
     crate::host::ending::shutdown();
     // 虚拟显示器恢复原样：停用它，防窥撤下的本机显示器放回去（服务最多等 5 秒，这里最多等 5 秒）
     crate::host::virtual_display::shutdown();
     std::thread::sleep(Duration::from_millis(300));
-    for h in handles {
-        unsafe {
+    code
+}
+
+async fn hosting() -> i32 {
+    let autostart = config::settings().autostart;
+    let listener = match super::ipc::Listener::listen(autostart).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            warn!("the tray can't reach the host: {e:#}");
+            return if autostart { 1 } else { NO_TRAY };
+        }
+    };
+    info!(version = config::VERSION, "host started");
+    let hub = status::new_hub();
+    let host = HostService::start(hub.clone(), HostCode::default());
+    let agent = super::ipc::Agent {
+        cmds: host.commands(),
+        targeted_new_code: Some(host.targeted_new_code()),
+        autostart: Arc::new(watch::Sender::new(autostart)),
+        gate: host.gate().clone(),
+    };
+    // 剪贴板里的文件交给托盘（见 super::clip）
+    tauri::async_runtime::spawn(super::clip::serve());
+    listener.serve(hub, agent).await;
+    NO_TRAY
+}
+
+async fn service_stopped(raw: Vec<usize>) {
+    if raw.is_empty() {
+        // 手动运行（调试）：没有服务进程
+        return std::future::pending().await;
+    }
+    // 两个句柄由等待线程独占，托盘先退出时这个线程随 --agent 进程结束。
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || unsafe {
+        let handles: Vec<_> = raw.into_iter().map(|h| HANDLE(h as _)).collect();
+        if WaitForMultipleObjects(&handles, false, INFINITE) == WAIT_FAILED {
+            warn!(
+                "can't wait for the service stop signal: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        for h in handles {
             let _ = CloseHandle(h);
         }
-    }
-    0
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 #[cfg(test)]

@@ -16,13 +16,14 @@
 //! 顺序：先全屏再停用边缘，先恢复边缘再退出全屏。Windows 退出全屏时如果窗口回到最大化，
 //! 要靠退出全屏引起的 WM_SIZE 让 Tauri 收起拖动区，所以要先恢复。
 
+#[cfg(not(target_os = "macos"))]
 use tauri::WebviewWindow;
 
 #[cfg(target_os = "macos")]
 pub use mac::{reset, set};
 
 /// 窗口是不是全屏（Tauri 的 `is_fullscreen` 不知道 macOS 上自己做的全屏）
-pub fn is_on(window: &WebviewWindow) -> tauri::Result<bool> {
+pub fn is_on(window: &tauri::Window) -> tauri::Result<bool> {
     #[cfg(target_os = "macos")]
     if mac::ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(true);

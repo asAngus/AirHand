@@ -15,6 +15,7 @@ import { CODEC_LABEL, PRESETS, presetDesc, presetName, presetSettings } from "..
 import { selectedRelay, store, useStore } from "../lib/store";
 import { IconAppWindow, IconArrowRight, IconChevron, IconClipboard, IconClose, IconExtension, IconEye, IconInfo, IconMonitor, IconServer, IconShield, IconShieldOff, IconTerminal, IconTunnel, IconWarn } from "./Icons";
 import { GlassSelect, LiquidChoices } from "./LiquidGlass";
+import { ExtensionPositionPicker } from "./ExtensionPositionPicker";
 import crystal from "./crystal.svg";
 
 const MODES = [
@@ -126,7 +127,7 @@ function ResolutionFields() {
 
 export function ConnectCard() {
   const t = useT();
-  const { code, preset, mode, pairing, rememberPairing, privacy, busy, error } = useStore((s) => s.draft);
+  const { code, preset, mode, pairing, rememberPairing, privacy, busy, error, resolution } = useStore((s) => s.draft);
   const terminal = mode === "terminal";
   const tunnel = mode === "tunnel";
   const application = mode === "application";
@@ -325,9 +326,13 @@ export function ConnectCard() {
           </div>
         )}
 
-        {mode === "extension" && <ResolutionFields />}
+        {mode === "extension" && <>
+          <ResolutionFields />
+          <ExtensionPositionPicker value={resolution.position} disabled={busy}
+            onChange={(position) => store.patchDraft({ resolution: { ...resolution, position } })} />
+        </>}
         {terminal || tunnel ? (
-          <div className="terminal-explainer"><IconInfo size={17} /><p>{t(tunnel ? "connect.tunnelTip" : "connect.terminalTip")}</p></div>
+          <div className="terminal-explainer"><IconInfo size={20} /><p>{t(tunnel ? "connect.tunnelTip" : "connect.terminalTip")}</p></div>
         ) : (
           <div className="field quality-field">
             <div className="field-label">

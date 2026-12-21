@@ -11,7 +11,7 @@
 //! * macOS 的登录时自动启动是系统的登录项（见 [`login_item`]），第一次从"应用程序"文件夹运行时默认打开；
 //! * `config.toml`（见 [`config`]）保存服务器设置、本机的控制码、控制台的"我的设备"
 //!   （见 [`devices`]）。Windows 在安装目录，macOS 在 `~/Library/Application Support/app.airhand.client/`，
-//!   Linux 在 `~/.config/airhand/`；被删掉了会自动重新生成。主页背景和防窥图片单独存放，临时文件退出时删除（见 [`ephemeral`]）；
+//!   Linux 在 `~/.config/airhand/`；被删掉了会自动重新生成。主窗口大小、主页背景和防窥图片单独存放，临时文件退出时删除（见 [`ephemeral`]）；
 //! * 界面支持中文 / 英文，默认跟随系统语言，选过的记在 `config.toml` 里（见 [`i18n`]）；
 //! * macOS 可以在远程控制时暂停 AWDL（隔空投送等用的 Wi-Fi 直连），走 Wi-Fi 时不再周期性地卡顿（见 `awdl`）；
 //! * 自动检查更新（GitHub Releases，正式版 / 预发布版两个通道），托盘菜单、控制台里一键更新（见 [`update`]）。
@@ -34,6 +34,8 @@ pub mod host;
 mod keygrab;
 #[cfg(target_os = "macos")]
 mod login_item;
+#[cfg(any(target_os = "macos", test))]
+mod metal;
 mod pointer;
 mod popout;
 mod single_instance;
@@ -45,6 +47,7 @@ mod tray;
 mod uninstall;
 mod update;
 mod wallpaper;
+mod window_size;
 // 会话选择只依赖枚举结果，也在非 Windows 的测试机上覆盖开机和注销场景。
 #[cfg(all(test, not(windows)))]
 #[path = "winsvc/target.rs"]
@@ -60,6 +63,8 @@ use std::time::Duration;
 use airhand_link::Problem;
 use airhand_link::secure::Identity;
 use serde::Serialize;
+#[cfg(windows)]
+use tauri::Listener;
 use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tracing::{info, warn};
@@ -69,7 +74,6 @@ use i18n::Lang;
 use status::StatusHub;
 
 const CONSOLE: &str = "main";
-const CONSOLE_MIN_SIZE: (f64, f64) = (780., 540.);
 
 /// 登录时自动启动用的命令行参数：只在托盘里运行，不打开主窗口（Windows 的 Run 项带着它，见 `winsvc`）
 pub(crate) const BACKGROUND_ARG: &str = "--background";
@@ -81,6 +85,7 @@ pub struct AppState {
     hub: StatusHub,
     services: Mutex<Services>,
     console_opening: AtomicBool,
+    console_size: std::sync::OnceLock<Mutex<window_size::WindowSize>>,
     webview_dirs: Mutex<Vec<PathBuf>>,
     /// Windows 安装版：被控端在系统服务里运行（托盘只负责显示和操作）
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -256,6 +261,19 @@ impl Hosting {
 
 // ───────────────────────────── 控制台 ─────────────────────────────
 
+/// 控制台按登录用户保存的文件。Windows 为所有用户安装时，config.toml 由服务维护，且所有账户共用。
+fn user_file(_app: &AppHandle, name: &str) -> Result<PathBuf, Problem> {
+    #[cfg(windows)]
+    {
+        let dir = _app.path().app_local_data_dir().map_err(Problem::failed)?;
+        Ok(dir.join(name))
+    }
+    #[cfg(not(windows))]
+    config::path()
+        .map(|p| p.with_file_name(name))
+        .ok_or_else(|| Problem::failed("no configuration directory"))
+}
+
 /// 启停控制端服务（不涉及窗口）。被控端不受影响：它一直运行（本进程里，或者 Windows 安装版的系统服务里），
 /// 控制台开着时本机照样能被控制——以前 macOS / Linux 上打开控制台时被控端停下，忘了关控制台本机就连不上了
 fn set_console_service(app: &AppHandle, on: bool) {
@@ -315,18 +333,16 @@ fn show_in_dock(app: &AppHandle, visible: bool) {
 fn show_console_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     show_in_dock(app, true);
+    // 托盘双击可能请求打开两次。正在建窗或等首帧时，既不能再建一个，也不能提前显示空窗口。
+    let opening = &app.state::<AppState>().console_opening;
+    if opening.swap(true, Ordering::AcqRel) {
+        return;
+    }
     if let Some(w) = app.get_webview_window(CONSOLE) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
-        return;
-    }
-    // 双击后的松键也会请求打开控制台；前一次还在异步建窗时不再创建。
-    if app
-        .state::<AppState>()
-        .console_opening
-        .swap(true, Ordering::AcqRel)
-    {
+        opening.store(false, Ordering::Release);
         return;
     }
     let app = app.clone();
@@ -337,6 +353,8 @@ fn show_console_window(app: &AppHandle) {
     // Windows 上在主线程同步创建 WebView2 可能死锁，放到异步任务中创建
     tauri::async_runtime::spawn(async move {
         let handle = app.clone();
+        let size = window_size::initial(&app);
+        let min = window_size::MIN.cast::<f64>();
         let builder =
             WebviewWindowBuilder::new(&app, CONSOLE, WebviewUrl::App("index.html".into()))
                 // 控制台用临时数据目录，WebView 记不住授权。用户在连接里主动打开转发后，
@@ -374,8 +392,9 @@ fn show_console_window(app: &AppHandle) {
                 i18n::current().code(),
                 theme.code()
             ))
-            .inner_size(1240.0, 820.0)
-            .min_inner_size(CONSOLE_MIN_SIZE.0, CONSOLE_MIN_SIZE.1)
+            .inner_size(size.width, size.height)
+            .min_inner_size(min.width, min.height)
+            .prevent_overflow()
             .center()
             .incognito(true)
             // 启用窗口文件拖放事件（WindowEvent::DragDrop），用于把拖入文件放进远端剪贴板
@@ -383,18 +402,40 @@ fn show_console_window(app: &AppHandle) {
         // 网页画出来之前的底色和界面的背景一样。跟随系统、又问不到系统时，窗口建好之后再按窗口的外观定
         let builder = match theme.dark() {
             Some(dark) => builder.background_color(theme::background(dark)),
+            // Wry 指定背景色后，WebKit 不再自己填白底。建好窗口后再应用实际系统外观。
+            #[cfg(target_os = "macos")]
+            None => builder.background_color(theme::background(false)),
+            #[cfg(not(target_os = "macos"))]
             None => builder,
         };
         // 无边框：标题栏就是控制台顶部的标签栏（拖动、双击最大化、窗口按钮都由界面处理）。
-        // macOS 保留系统的红绿灯按钮，叠在标签栏左侧（垂直居中于 40px 高的标签栏）
+        // macOS 保留系统的红绿灯按钮，叠在标签栏左侧（与 styles.css 的 40px 标题栏对齐）
         #[cfg(target_os = "macos")]
         let builder = builder
+            .initialization_script(metal::decoder_script())
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
             .traffic_light_position(tauri::LogicalPosition::new(16.0, 22.0));
         #[cfg(not(target_os = "macos"))]
         let builder = builder.decorations(false);
+        // WebView2 的导航完成、React 挂载都可能早于实际绘制。先监听再建窗，避免漏掉首帧（#326）。
+        #[cfg(windows)]
+        let (builder, painted, listener) = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let id = app.once("console-painted", move |_| {
+                let _ = tx.send(());
+            });
+            (builder.visible(false), rx, id)
+        };
         let built = builder.build();
+        #[cfg(windows)]
+        {
+            // 页面出错或隐藏时不绘制也不能让窗口一直藏着。
+            if built.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), painted).await;
+            }
+            app.unlisten(listener);
+        }
         match built {
             Ok(w) => {
                 if theme.dark().is_none()
@@ -403,6 +444,10 @@ fn show_console_window(app: &AppHandle) {
                     let _ =
                         w.set_background_color(Some(theme::background(t == tauri::Theme::Dark)));
                 }
+                #[cfg(target_os = "macos")]
+                metal::clear_webview_background(&w);
+                #[cfg(windows)]
+                let _ = w.show();
                 let _ = w.set_focus();
             }
             Err(e) => warn!("can't open the console: {e}"),
@@ -428,6 +473,8 @@ fn apply_theme(app: &AppHandle, theme: theme::Theme) {
             .or_else(|| w.theme().ok().map(|t| t == tauri::Theme::Dark));
         if let Some(dark) = dark {
             let _ = w.set_background_color(Some(theme::background(dark)));
+            #[cfg(target_os = "macos")]
+            metal::clear_webview_background(&w);
         }
     }
 }
@@ -463,61 +510,41 @@ fn save_language(state: &AppState, lang: Lang) {
     });
 }
 
-/// 换更新通道 / 打开、关掉自动检查更新（托盘菜单、控制台），马上生效，记进 config.toml
-fn set_update_prefs(
-    app: &AppHandle,
-    channel: Option<update::Channel>,
-    auto_check: Option<bool>,
-    auto_install: Option<bool>,
-) {
-    let state = app.state::<AppState>();
-    if let Some(u) = state.updater.get() {
-        if let Some(c) = channel {
-            u.set_channel(c);
-        }
-        if let Some(on) = auto_check {
-            u.set_auto_check(on);
-        }
-        if let Some(on) = auto_install {
-            u.set_auto_install(on);
-        }
-        let (channel, check, auto_inst) = {
-            let st = state.hub.borrow();
-            (
-                st.update.channel,
-                st.update.auto_check,
-                st.update.auto_install,
-            )
-        };
-        save_update_prefs(&state, channel, check, auto_inst);
-    }
-    // 勾选项被点击时系统会自动翻转勾选状态：按现在的设置重建菜单
-    state.hub.send_modify(|_| {});
-}
-
 /// 把更新的设置记进 config.toml。Windows 安装版：配置文件由服务里的被控端维护，经命名管道交给它写
-fn save_update_prefs(state: &AppState, channel: update::Channel, check: bool, auto_install: bool) {
+fn save_update_prefs(state: &AppState) {
+    let (channel, check, proxy, auto_install) = {
+        let st = state.hub.borrow();
+        (
+            st.update.channel,
+            st.update.auto_check,
+            st.update.proxy.clone(),
+            st.update.auto_install,
+        )
+    };
     #[cfg(windows)]
     if state.service_mode {
         if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
             link.send(winsvc::ipc::ToAgent::SetUpdate {
                 channel,
                 check,
+                proxy,
                 auto_install: Some(auto_install),
             });
         }
         return;
     }
-    #[cfg(not(windows))]
-    let _ = state;
     std::thread::spawn(move || {
-        if let Err(e) = config::save_update_prefs(channel, check, Some(auto_install)) {
+        if let Err(e) =
+            config::save_update_prefs(channel, check, proxy.as_deref(), Some(auto_install))
+        {
             warn!("can't save the update settings: {e:#}");
         }
     });
 }
 
 fn on_console_destroyed(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || window_size::save(&handle));
     // 关掉控制台：控制端服务和它的会话停下。被控端照常运行
     set_console_service(app, false);
     // 弹出窗口里的画面是控制台画的，控制台没了它们也就没用了
@@ -854,10 +881,10 @@ fn set_autostart(app: &AppHandle, on: bool) {
 fn quit(app: &AppHandle) {
     let state = app.state::<AppState>();
     #[cfg(windows)]
-    if state.service_mode
-        && let Err(e) = winsvc::stop()
-    {
-        warn!("can't stop the Airhand service: {e:#}");
+    if state.service_mode {
+        let app = app.clone();
+        winsvc::quit(move || app.exit(0));
+        return;
     }
     let mut sv = state.services.lock().unwrap();
     sv.host = None;
@@ -1373,14 +1400,14 @@ async fn set_privacy_image(
 
 /// 控制台窗口是不是全屏（包括 macOS 上自己铺满屏幕的全屏，见 [`fullscreen`]）
 #[tauri::command]
-fn window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, Problem> {
+fn window_fullscreen(window: tauri::Window) -> Result<bool, Problem> {
     fullscreen::is_on(&window).map_err(Problem::failed)
 }
 
 /// Make the ordinary console follow the remote desktop's physical resolution without stealing focus.
 #[tauri::command]
 fn fit_session_window(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     size: [u32; 2],
     viewport: [u32; 2],
 ) -> Result<(), Problem> {
@@ -1530,18 +1557,39 @@ fn save_export_file(filename: String, content: String) -> Result<String, Problem
 }
 
 #[tauri::command]
-fn update_set_channel(app: AppHandle, channel: update::Channel) {
-    set_update_prefs(&app, Some(channel), None, None);
+fn update_set_channel(state: tauri::State<'_, AppState>, channel: update::Channel) {
+    if let Some(u) = state.updater.get() {
+        u.set_source(Some(channel), None);
+        save_update_prefs(&state);
+    }
 }
 
 #[tauri::command]
-fn update_set_auto_check(app: AppHandle, on: bool) {
-    set_update_prefs(&app, None, Some(on), None);
+fn update_set_proxy(state: tauri::State<'_, AppState>, proxy: String) -> Result<(), ()> {
+    let prefix = update::normalize_proxy(&proxy).ok_or(())?;
+    let u = state.updater.get().ok_or(())?;
+    if state.hub.borrow().update.proxy.is_none() {
+        return Err(());
+    }
+    u.set_source(None, Some(prefix));
+    save_update_prefs(&state);
+    Ok(())
 }
 
 #[tauri::command]
-fn update_set_auto_install(app: AppHandle, on: bool) {
-    set_update_prefs(&app, None, None, Some(on));
+fn update_set_auto_check(state: tauri::State<'_, AppState>, on: bool) {
+    if let Some(u) = state.updater.get() {
+        u.set_auto_check(on);
+        save_update_prefs(&state);
+    }
+}
+
+#[tauri::command]
+fn update_set_auto_install(state: tauri::State<'_, AppState>, on: bool) {
+    if let Some(u) = state.updater.get() {
+        u.set_auto_install(on);
+        save_update_prefs(&state);
+    }
 }
 
 // ───────────────────────────── 入口 ─────────────────────────────
@@ -1593,6 +1641,11 @@ pub fn run() {
     let update_target = update::Target::detect(service_mode, false);
     // 登录时自动启动的（Windows 的 Run 项带着它）：只在托盘里，不打开主窗口
     let background = std::env::args().skip(1).any(|a| a == BACKGROUND_ARG);
+    // 旧的登录启动项不能代替用户主动打开托盘，否则被控端会把它当成允许上线的依据。
+    #[cfg(windows)]
+    if service_mode && background && !config::settings().autostart {
+        return;
+    }
     let Some(instance) = single_instance::acquire(!background) else {
         // 已经有一个实例在运行（托盘里）：请它打开主窗口（用户打开的话），这一个退出
         return;
@@ -1640,6 +1693,7 @@ pub fn run() {
             hub: hub.clone(),
             services: Mutex::default(),
             console_opening: AtomicBool::new(false),
+            console_size: Default::default(),
             webview_dirs: Mutex::default(),
             service_mode,
             console: Default::default(),
@@ -1689,6 +1743,7 @@ pub fn run() {
             update_install,
             update_open_page,
             update_set_channel,
+            update_set_proxy,
             update_set_auto_check,
             update_set_auto_install,
         ])
@@ -1742,11 +1797,12 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             {
-                // 只当控制端时用不到被控端的权限
+                // 辅助功能即使只是查询也可能先在系统设置里登记。等录屏请求发出后再启动监视，
+                // 托盘和主页都用它发出的状态。只当控制端时不查询、不请求被控端权限。
                 if !dev_controller {
-                    host::macos::request_permissions();
+                    let h = hub.clone();
+                    host::macos::request_screen_then(move || watch_permissions(h));
                 }
-                watch_permissions(hub.clone());
                 login_item_startup(hub.clone());
             }
 
@@ -1789,6 +1845,7 @@ pub fn run() {
                 return;
             }
             match event {
+                WindowEvent::Resized(size) => window_size::resized(window, *size),
                 WindowEvent::Destroyed => on_console_destroyed(window.app_handle()),
                 WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. }) => {
                     let _ = window.emit("desktop-file-drag", true);
@@ -1864,6 +1921,8 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => open_console(app),
         RunEvent::Exit => {
+            // 直接退出时主窗口可能还开着，不能等 Destroyed 的后台任务。
+            window_size::save(app);
             EXITING.store(true, Ordering::Release);
             keygrab::shutdown();
             let state = app.state::<AppState>();
@@ -1978,19 +2037,20 @@ fn start_service_link(_app: &AppHandle, _hub: &StatusHub) -> Hosting {
 #[cfg(target_os = "macos")]
 fn watch_permissions(hub: StatusHub) {
     tauri::async_runtime::spawn(async move {
-        let mut last = host::macos::permissions();
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut last = None;
+        let mut startup = host::macos::StartupPrompt::default();
+        while !EXITING.load(Ordering::Acquire) {
             let now = host::macos::permissions();
-            if now != last {
-                info!(
-                    screen = now.screen,
-                    input = now.input,
-                    "macOS permissions changed"
-                );
-                last = now;
-                hub.send_modify(|_| {});
+            if last != Some(now) {
+                info!(screen = now.screen, input = now.input, "macOS permissions");
+                last = Some(now);
+                hub.send_modify(|st| st.missing_permissions = status::Permissions::missing(now));
+                if startup.should_request_input(now) {
+                    dispatch2::DispatchQueue::main()
+                        .exec_async(host::macos::request_input_if_needed);
+                }
             }
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
 }

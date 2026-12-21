@@ -68,7 +68,13 @@ pub fn sync(_app: &tauri::AppHandle, target: Option<&str>) -> GrabStatus {
     }
     let grabbed = x
         .conn
-        .grab_keyboard(true, focus.focus, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+        .grab_keyboard(
+            true,
+            focus.focus,
+            CURRENT_TIME,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )
         .ok()
         .and_then(|c| c.reply().ok())
         .is_some_and(|r| r.status == x11rb::protocol::xproto::GrabStatus::SUCCESS);

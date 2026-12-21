@@ -1,7 +1,7 @@
 //! 当前 v10 格式的固定字节样例，覆盖握手、流头、CBOR 消息和媒体包头。
 use airhand_proto::handshake::{
-    Confirm, ControllerIntro, DeviceAction, HandshakeInit, HostVerdict, Pattern, Refusal,
-    SessionMode,
+    Confirm, ControllerIntro, DeviceAction, ExtensionPosition, ExtensionResolution, HandshakeInit,
+    HostVerdict, IntroPreference, Pattern, Refusal, SessionMode,
 };
 use airhand_proto::media::VideoHeader;
 use airhand_proto::minicbor::{Decode, Encode};
@@ -84,7 +84,8 @@ fn signal_and_handshake_layout() {
             privacy: false,
             mode: SessionMode::Desktop,
             route: None,
-            ephemeral: false,
+            preference: IntroPreference::Remember,
+            extension_position: None,
         },
         "8601625043615785181e190fa0190438f500f580",
     );
@@ -100,7 +101,8 @@ fn signal_and_handshake_layout() {
             privacy: false,
             mode: SessionMode::Terminal,
             route: None,
-            ephemeral: false,
+            preference: IntroPreference::Remember,
+            extension_position: None,
         },
         "8801625043615785181e190fa0190438f500f480f4f5",
     );
@@ -115,7 +117,8 @@ fn signal_and_handshake_layout() {
             privacy: false,
             mode: SessionMode::Application,
             route: None,
-            ephemeral: false,
+            preference: IntroPreference::Remember,
+            extension_position: None,
         },
         "8801625043615785181e190fa0190438f500f480f402",
     );
@@ -130,16 +133,68 @@ fn signal_and_handshake_layout() {
             privacy: false,
             mode: SessionMode::ViewOnly,
             route: None,
-            ephemeral: false,
+            preference: IntroPreference::Remember,
+            extension_position: None,
         },
         "8801625043615785181e190fa0190438f500f580f403",
     );
+    let mode = SessionMode::Extension(ExtensionResolution {
+        width: 1080,
+        height: 1920,
+    });
+    golden(mode, "8304190438190780");
+    let mut extension = ControllerIntro {
+        version: SESSION_VERSION,
+        name: "PC".into(),
+        os: "W".into(),
+        settings: QualitySettings::default(),
+        audio: true,
+        view: vec![],
+        privacy: false,
+        mode,
+        route: None,
+        preference: IntroPreference::Position(ExtensionPosition::Left),
+        extension_position: None,
+    };
+    // 来自上游的方向仍可识别。旧版 AirHand 只认识第 9 项的布尔值。
+    assert_eq!(
+        extension.requested_position(),
+        Some(ExtensionPosition::Left)
+    );
     golden(
-        SessionMode::Extension(airhand_proto::handshake::ExtensionResolution {
-            width: 1080,
-            height: 1920,
-        }),
-        "8304190438190780",
+        extension.clone(),
+        "8a01625043615785181e190fa0190438f500f580f48304190438190780f601",
+    );
+    extension.preference = IntroPreference::Ephemeral;
+    golden(
+        extension.clone(),
+        "8a01625043615785181e190fa0190438f500f580f48304190438190780f6f5",
+    );
+    extension.extension_position = Some(ExtensionPosition::Left);
+    // 用 0.5.4 的字段类型读取带方向的新握手，验证旧端不会误存临时配对。
+    #[derive(Decode)]
+    struct LegacyIntro {
+        #[cbor(n(9), default)]
+        ephemeral: bool,
+    }
+    for preference in [IntroPreference::Ephemeral, IntroPreference::Remember] {
+        let mut intro = extension.clone();
+        intro.preference = preference;
+        let bytes = framing::to_vec(&intro);
+        let old: LegacyIntro = framing::decode_known(&bytes).unwrap();
+        assert_eq!(old.ephemeral, preference == IntroPreference::Ephemeral);
+        let new: ControllerIntro = framing::decode_known(&bytes).unwrap();
+        assert_eq!(new.preference, preference);
+        assert_eq!(new.requested_position(), Some(ExtensionPosition::Left));
+    }
+    golden(
+        extension.clone(),
+        "8b01625043615785181e190fa0190438f500f580f48304190438190780f6f501",
+    );
+    extension.preference = IntroPreference::Remember;
+    golden(
+        extension,
+        "8b01625043615785181e190fa0190438f500f580f48304190438190780f6f401",
     );
     golden(
         SessionMode::DeviceAction(DeviceAction::LockScreen),
@@ -162,7 +217,8 @@ fn signal_and_handshake_layout() {
             privacy: true,
             mode: SessionMode::Desktop,
             route: None,
-            ephemeral: false,
+            preference: IntroPreference::Remember,
+            extension_position: None,
         },
         "8701625043615785181e190fa0190438f500f580f5",
     );
@@ -440,10 +496,15 @@ fn session_messages_layout() {
         "821281f5",
     );
     golden(
+        ControllerMsg::PositionExtension(ExtensionPosition::Above),
+        "82178102",
+    );
+    golden(
         HostMsg::Extension {
             state: ExtensionState::On,
             landscape: None,
             shared: false,
+            position: None,
         },
         "82128103",
     );
@@ -452,8 +513,18 @@ fn session_messages_layout() {
             state: ExtensionState::On,
             landscape: Some(false),
             shared: true,
+            position: None,
         },
         "82128303f4f5",
+    );
+    golden(
+        HostMsg::Extension {
+            state: ExtensionState::On,
+            landscape: None,
+            shared: false,
+            position: Some(ExtensionPosition::Below),
+        },
+        "82128403f6f403",
     );
     golden(
         HostMsg::Gamepad {

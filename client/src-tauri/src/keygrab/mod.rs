@@ -54,7 +54,10 @@ struct Inner {
 impl Inner {
     fn effective_target(&self) -> Option<&str> {
         if self.wanted
-            && let (Some(t), Some(f)) = (self.target_window.as_deref(), self.focused_window.as_deref())
+            && let (Some(t), Some(f)) = (
+                self.target_window.as_deref(),
+                self.focused_window.as_deref(),
+            )
             && t == f
         {
             Some(t)

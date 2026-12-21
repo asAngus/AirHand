@@ -444,6 +444,7 @@ mod tests {
             view: Vec::new(),
             privacy: false,
             mode: airhand_proto::handshake::SessionMode::Desktop,
+            extension_position: None,
         };
         gate.admitted(
             7,

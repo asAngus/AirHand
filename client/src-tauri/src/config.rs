@@ -13,7 +13,7 @@
 //!   （固定不变，见 `airhand_proto::signal` 的"固定控制码"）、控制台的"我的设备"（见 [`crate::devices`]），
 //!   Windows 上还有开机自动启动（macOS 上是登录时自动启动的记录，见 [`autostart_default_pending`]），
 //!   托盘菜单、控制台里选的界面语言（`language`，见 [`crate::i18n`]），托盘菜单里切换的结束远程后锁屏（`lock_on_end`）、允许远程终端（`remote_terminal`）、不自动睡眠（`prevent_sleep`，macOS）、远程控制时暂停隔空投送（`pause_awdl`，macOS），
-//!   托盘菜单、控制台里选的更新通道和要不要自动检查更新（`update_channel`、`check_updates`，见 [`crate::update`]）。主页背景和防窥图片另存。配置文件位置（见 [`path`]）：
+//!   更新通道、加速源和自动检查（`update_channel`、`update_proxy`、`check_updates`，见 [`crate::update`]）。主窗口大小、主页背景和防窥图片另存。配置文件位置（见 [`path`]）：
 //!   * Windows：程序所在目录（安装目录）。为所有用户安装时文件由系统服务里的被控端维护（见 [`crate::winsvc`]），
 //!     托盘进程没有写权限，控制台保存设备时经命名管道交给它写；仅为当前用户安装时（见 `crate::winsvc::user`）
 //!     安装目录在用户自己的目录里，由托盘进程维护；
@@ -248,8 +248,10 @@ pub struct Settings {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub pause_awdl: bool,
     /// 更新通道（`update_channel`，见 [`crate::update`]）：正式版（默认）或者预发布版。模板里没有它：在托盘菜单、
-    /// 控制台里切换时写入（[`save_update`]，马上生效）
+    /// 控制台里切换时写入（[`save_update_prefs`]，马上生效）
     pub update_channel: crate::update::Channel,
+    /// 更新加速 HTTPS 前缀；空串直连。只有编入了更新公钥才使用。
+    pub update_proxy: String,
     /// 自动检查更新（`check_updates`）。同上
     pub check_updates: bool,
     /// 发现新版本且空闲时自动下载安装（`auto_update`）。同上
@@ -299,6 +301,7 @@ impl Default for Settings {
             prevent_sleep: false,
             pause_awdl: false,
             update_channel: crate::update::Channel::Stable,
+            update_proxy: String::new(),
             check_updates: true,
             auto_update: false,
             #[cfg(target_os = "linux")]
@@ -506,6 +509,12 @@ fn parse(text: &str) -> Result<Settings> {
         match crate::update::Channel::from_code(v) {
             Some(c) => s.update_channel = c,
             None => warn!("config.toml: unknown update_channel {v:?}, using the stable channel"),
+        }
+    }
+    if let Some(v) = doc.get("update_proxy").and_then(Item::as_str) {
+        match crate::update::normalize_proxy(v) {
+            Some(prefix) => s.update_proxy = prefix,
+            None => warn!("config.toml: invalid update_proxy, using GitHub directly"),
         }
     }
     if let Some(v) = doc.get("check_updates").and_then(|v| v.as_bool()) {
@@ -1553,6 +1562,13 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     {
         put_update_channel(&mut doc, c);
     }
+    if let Some(prefix) = old
+        .get("update_proxy")
+        .and_then(Item::as_str)
+        .and_then(crate::update::normalize_proxy)
+    {
+        put_update_proxy(&mut doc, &prefix);
+    }
     if let Some(on) = old.get("check_updates").and_then(Item::as_bool) {
         put_check_updates(&mut doc, on);
     }
@@ -1654,7 +1670,7 @@ fn edit_at(path: &Path, f: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Resul
     Ok(())
 }
 
-/// 先写临时文件再改名，配置文件和当前用户的主页背景都不能被写到一半的文件覆盖。
+/// 先写临时文件再改名，避免用写到一半的文件覆盖原件。
 /// 调用方串行写同一文件；macOS / Linux 上新目录为 700，文件为 600。
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
@@ -2270,20 +2286,20 @@ fn pause_awdl_note() -> String {
     )
 }
 
-/// 保存更新的设置：更新通道、要不要自动检查（托盘菜单、控制台里切换的，见 [`crate::update`]）
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn save_update(channel: crate::update::Channel, check: bool) -> Result<()> {
-    save_update_prefs(channel, check, None)
-}
-
-/// 保存更新的设置：包含自动下载安装开关
+/// 保存更新偏好。服务也校验托盘传来的加速源，`None` 表示保留原值。
 pub fn save_update_prefs(
     channel: crate::update::Channel,
     check: bool,
+    proxy: Option<&str>,
     auto_install: Option<bool>,
 ) -> Result<()> {
     edit(|doc| {
         put_update_channel(doc, channel);
+        if let Some(value) = proxy {
+            let prefix = crate::update::normalize_proxy(value)
+                .ok_or_else(|| anyhow::anyhow!("invalid update_proxy"))?;
+            put_update_proxy(doc, &prefix);
+        }
         put_check_updates(doc, check);
         if let Some(on) = auto_install {
             put_auto_update(doc, on);
@@ -2302,6 +2318,15 @@ fn auto_update_note() -> String {
         "# 发现新版本且本机没有正在进行的远程会话时，自动下载并安装更新。在主窗口的设置 → 更新里切换时记下\n",
         "# Automatically download and install updates when a new version is found and no remote session is active. Saved when you switch it in the main window's Settings → Updates\n"
     )
+}
+
+fn put_update_proxy(doc: &mut DocumentMut, proxy: &str) {
+    put_setting(doc, "update_proxy", toml_edit::value(proxy), || {
+        tr!(
+            "# 更新加速：空串直连 GitHub，或填受信任的 HTTPS 前缀。只在内置了更新公钥时生效\n",
+            "# Update proxy: leave empty for GitHub or enter a trusted HTTPS prefix. Requires a built-in update public key\n"
+        )
+    });
 }
 
 /// 写入 `update_channel`（模板里没有：默认正式版。加上时带一段说明）
@@ -3309,9 +3334,11 @@ mod tests {
         assert!(!tpl.contains("update_channel") && !tpl.contains("check_updates"));
         let s = parse(&tpl).unwrap();
         assert_eq!((s.update_channel, s.check_updates), (Channel::Stable, true));
+        assert!(s.update_proxy.is_empty());
 
         let mut doc: DocumentMut = tpl.parse().unwrap();
         put_update_channel(&mut doc, Channel::Prerelease);
+        put_update_proxy(&mut doc, "https://example.org/gh/");
         put_check_updates(&mut doc, false);
         let text = doc.to_string();
         let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
@@ -3333,13 +3360,18 @@ mod tests {
 
         put_update_channel(&mut doc, Channel::Prerelease);
         let again = parse(&regenerate(Some(&doc.to_string())).unwrap().to_string()).unwrap();
+        assert_eq!(again.update_proxy, "https://example.org/gh/");
         assert_eq!(
             (again.update_channel, again.check_updates),
             (Channel::Prerelease, false)
         );
 
-        let odd = parse(&format!("update_channel = \"beta\"\n{tpl}")).unwrap();
+        let odd = parse(&format!(
+            "update_channel = \"beta\"\nupdate_proxy = \"http://example.org\"\n{tpl}"
+        ))
+        .unwrap();
         assert_eq!(odd.update_channel, Channel::Stable);
+        assert!(odd.update_proxy.is_empty());
     }
 
     #[test]
@@ -3391,6 +3423,7 @@ mod tests {
             privacy: false,
             swap_ctrl_command: None,
             auto_privacy: true,
+            auto_host_mute: true,
             view_style: Some(crate::devices::ViewStyle::Native { percent: 75 }),
             virtual_display: Some(airhand_proto::session::VirtualDisplaySettings {
                 scale: 125,

@@ -43,6 +43,7 @@ fn inputs() -> Vec<InputEvent> {
         InputEvent::Key {
             code: "KeyA".into(),
             down: false,
+            caps_lock: None,
         },
         InputEvent::Text {
             text: "你好".into(),
@@ -193,6 +194,13 @@ fn commands() -> Vec<(Value, Command)> {
             },
         ),
         (
+            json!({ "cmd": "positionExtension", "sid": 3, "position": "above" }),
+            Command::PositionExtension {
+                sid: 3,
+                position: airhand_proto::handshake::ExtensionPosition::Above,
+            },
+        ),
+        (
             json!({ "cmd": "virtualDisplay", "sid": 3, "settings": { "width": 1600, "height": 2560, "scale": 150, "follow": true } }),
             Command::VirtualDisplay {
                 sid: 3,
@@ -319,6 +327,7 @@ fn connect_options() -> (Value, ConnectOptions) {
             application: false,
             view_only: false,
             extension: None,
+            extension_position: None,
         },
     )
 }
@@ -527,10 +536,14 @@ fn json_shapes_roundtrip() {
     let events: Vec<InputEvent> = serde_json::from_value(f["input"].clone()).unwrap();
     assert_eq!(events, inputs());
     for (json, cmd) in commands() {
-        let parsed: Command =
+        let mut parsed: Command =
             serde_json::from_value(json.clone()).unwrap_or_else(|e| panic!("{json}: {e}"));
         assert_eq!(parsed, cmd);
         assert_eq!(parsed.sid(), 3);
+        parsed.set_sid(42);
+        assert_eq!(parsed.sid(), 42);
+        parsed.set_sid(3);
+        assert_eq!(parsed, cmd);
     }
     // 同一个临时开关可经初始握手或实时画质命令传递，不要求客户端额外提供 drawCursor。
     let paused = json!({"fps":5, "bitrateKbps":417, "maxShort":0, "adaptive":true, "codec":"h265", "videoPaused":true});
@@ -562,6 +575,18 @@ fn json_shapes_roundtrip() {
     .unwrap();
     let size = ext.extension.unwrap();
     assert_eq!((size.width, size.height), (1080, 2400));
+    assert_eq!(ext.extension_position, None);
+    let placed: ConnectOptions = serde_json::from_value(json!({
+        "extension": {"width": 1080, "height": 2400}, "extensionPosition": "left"
+    }))
+    .unwrap();
+    assert_eq!(
+        placed.extension_position,
+        Some(airhand_proto::handshake::ExtensionPosition::Left)
+    );
+    assert!(
+        serde_json::from_value::<ConnectOptions>(json!({"extensionPosition": "diagonal"})).is_err()
+    );
     assert!(!ext.view_only && !ext.terminal && !ext.application);
     // 都可以不带（第一次连、默认画质、不要声音）
     assert_eq!(

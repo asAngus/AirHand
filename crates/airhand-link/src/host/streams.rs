@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::datagram;
 use airhand_proto::framing;
-use airhand_proto::handshake::{Confirm, PublicKey, SessionMode};
+use airhand_proto::handshake::{Confirm, ExtensionPosition, PublicKey, SessionMode};
 use airhand_proto::session::{
     ControllerDatagram, ControllerMsg, DirectOffer, HostDatagram, InputEvent, MAX_CLIPBOARD_TEXT,
     QualitySettings, StreamView,
@@ -306,6 +306,7 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Privacy { on } => Request::Privacy(on),
         ControllerMsg::Extend { on } => Request::Extend(on),
         ControllerMsg::OrientExtension { landscape } => Request::OrientExtension(landscape),
+        ControllerMsg::PositionExtension(position) => Request::PositionExtension(position),
         ControllerMsg::VirtualDisplay(settings) => {
             if !settings.valid() {
                 return None;
@@ -393,6 +394,7 @@ pub struct Admitted {
     /// 开始时要不要防窥模式（见 `airhand_proto::session` 的"防窥模式"）
     pub privacy: bool,
     pub mode: SessionMode,
+    pub extension_position: Option<ExtensionPosition>,
 }
 
 impl HostStreams {
@@ -428,6 +430,7 @@ impl HostStreams {
             admission: r.admission,
             settings: r.intro.settings.sanitized(),
             audio: r.intro.audio,
+            extension_position: r.intro.requested_position(),
             view: r
                 .intro
                 .view
@@ -938,6 +941,10 @@ mod tests {
             request(ControllerMsg::OrientExtension { landscape: false }),
             Some(Request::OrientExtension(false))
         );
+        assert_eq!(
+            request(ControllerMsg::PositionExtension(ExtensionPosition::Above)),
+            Some(Request::PositionExtension(ExtensionPosition::Above))
+        );
         let settings = airhand_proto::session::VirtualDisplaySettings {
             scale: 1,
             ..Default::default()
@@ -996,6 +1003,7 @@ mod tests {
         let key = InputEvent::Key {
             code: "KeyA".into(),
             down: true,
+            caps_lock: Some(true),
         };
         let pad = InputEvent::Gamepad {
             pad: 1,

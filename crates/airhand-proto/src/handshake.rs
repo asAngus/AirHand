@@ -246,9 +246,61 @@ pub struct ControllerIntro {
     /// 只在建立会话时商定。省略仍按时延自动选路。
     #[n(8)]
     pub route: Option<RoutePolicy>,
-    /// 本次连接不要求被控端记住本机（临时连接 / 未勾选保存配对）：即使配对码正确，也不写入已配对列表。false 时不写进线上的数组
-    #[cbor(n(9), default, skip_if = "crate::session::is_false")]
-    pub ephemeral: bool,
+    /// 0.5.4 及以前用第 9 项的布尔值表示不保存配对。上游在同一项发送扩展屏方向（整数）。
+    #[cbor(n(9), default, skip_if = "IntroPreference::is_default")]
+    pub preference: IntroPreference,
+    /// 本分支把方向追加到第 10 项，旧版仍能读取第 9 项的配对选择。
+    #[n(10)]
+    pub extension_position: Option<ExtensionPosition>,
+}
+
+impl ControllerIntro {
+    pub fn requested_position(&self) -> Option<ExtensionPosition> {
+        self.extension_position.or(match self.preference {
+            IntroPreference::Position(position) => Some(position),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum IntroPreference {
+    #[default]
+    Remember,
+    Ephemeral,
+    Position(ExtensionPosition),
+}
+
+impl IntroPreference {
+    fn is_default(&self) -> bool {
+        *self == Self::Remember
+    }
+}
+
+impl<C> Encode<C> for IntroPreference {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        match self {
+            Self::Position(pos) => pos.encode(e, ctx),
+            _ => e.bool(*self == Self::Ephemeral).map(|_| ()),
+        }
+    }
+}
+
+impl<'b, C> Decode<'b, C> for IntroPreference {
+    fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        if d.datatype()? == minicbor::data::Type::Bool {
+            return Ok(if d.bool()? {
+                Self::Ephemeral
+            } else {
+                Self::Remember
+            });
+        }
+        ExtensionPosition::decode(d, ctx).map(Self::Position)
+    }
 }
 
 #[derive(
@@ -264,6 +316,23 @@ pub enum RoutePolicy {
     PreferDirect,
     #[n(2)]
     RelayOnly,
+}
+
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
+#[cbor(index_only)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtensionPosition {
+    #[default]
+    #[n(0)]
+    Right,
+    #[n(1)]
+    Left,
+    #[n(2)]
+    Above,
+    #[n(3)]
+    Below,
 }
 
 /// 扩展屏的实际像素数，与视频编码的短边上限无关。允许竖屏，最多一块 8K 屏。

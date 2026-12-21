@@ -70,6 +70,7 @@ export function remember(
     privacy: seen.privacy ?? old?.privacy ?? false,
     // 只在用户更改时更新，连接和重连（包括终端、扩展屏）不覆盖。
     autoPrivacy: old?.autoPrivacy ?? old?.privacy ?? false,
+    autoHostMute: old?.autoHostMute ?? false,
     viewStyle: old?.viewStyle ?? null,
     virtualDisplay: old?.virtualDisplay ?? null,
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
@@ -81,7 +82,7 @@ export function remember(
 /** 更新设备名或会话偏好（列表里没有就什么也不变） */
 type DevicePatch = Partial<Pick<SavedDevice,
   "alias" | "quality" | "mouse" | "swapCtrlCommand" | "systemKeys" | "privacy" |
-  "autoPrivacy" | "viewStyle" | "virtualDisplay"
+  "autoPrivacy" | "autoHostMute" | "viewStyle" | "virtualDisplay"
 >>;
 const exactId = (id: DeviceId | string, server?: string | null): DeviceId | null =>
   typeof id !== "string" ? id : server == null ? null : { code: id, server };

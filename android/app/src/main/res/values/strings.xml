@@ -48,6 +48,21 @@
     <string name="server_offline">Offline</string>
     <string name="server_connecting">Connecting to the server…</string>
     <string name="server_connected">Connected to the server</string>
+    <string name="server_automatic">Automatic · first online server</string>
+    <string name="server_none_enabled">No relay servers enabled</string>
+    <string name="server_manage">Manage servers</string>
+    <string name="server_enabled">Use this server</string>
+    <string name="server_enabled_desc">Connect while Airhand is in the foreground.</string>
+    <string name="server_disabled_desc">Paused. Saved devices stay on this phone.</string>
+    <string name="server_import">Import configuration</string>
+    <string name="server_export">Copy export JSON</string>
+    <string name="server_exported">Server JSON copied</string>
+    <string name="server_import_hint">Accepts Airhand JSON, desktop config.toml, or one host:port per line. Learned certificates and saved device credentials are never exported.</string>
+    <string name="server_import_data">Configuration text</string>
+    <string name="server_import_replace">Replace the current server list</string>
+    <string name="server_import_in_use">Disconnect sessions and stop screen sharing before replacing server configuration.</string>
+    <string name="server_import_invalid">No valid server configuration was found.</string>
+    <string name="server_imported">Imported %1$d servers and %2$d devices</string>
 
     <!-- Remote tab -->
     <string name="connect_title">Connect to a device</string>
@@ -100,6 +115,7 @@
     <string name="share_intro_body">Others enter your control code in Airhand to see your screen. They also need a pairing code the first time. Only share these codes with people you trust.</string>
     <string name="share_control_active">Remote control is on. Others can operate this phone.</string>
     <string name="share_start">Start sharing screen</string>
+    <string name="share_server_disabled">Enable the primary server in Settings before sharing this phone.</string>
     <string name="share_cancelled">Cancelled, sharing didn\'t start</string>
     <string name="share_your_code">Your control code</string>
     <string name="share_ready">Waiting for someone to connect</string>
@@ -200,10 +216,10 @@
     <string name="server_edit">Edit server</string>
     <string name="server_name">Label (optional)</string>
     <string name="server_duplicate">This server address is already configured.</string>
-    <string name="server_multi_hint">Switch servers and device lists on the Remote tab without interrupting open sessions. Screen sharing always uses the primary server.</string>
+    <string name="server_multi_hint">Enabled servers stay connected together. Devices remain assigned to their original server. Screen sharing always uses the primary server.</string>
     <string name="server_in_use">Close sessions on this server or stop sharing before changing connection settings or removing the server.</string>
     <string name="server_remove">Remove server</string>
-    <string name="server_remove_text">Remove %1$s and its certificate record? Saved devices will reappear if you add the same address again.</string>
+    <string name="server_remove_text">Remove %1$s and its certificate record? Saved devices will stay in the list. Add this address again to reconnect.</string>
     <string name="server_forget">Forget remembered certificate</string>
     <string name="server_address">Server address</string>
     <string name="server_address_hint">The relay server\'s host:port, e.g. relay.example.com:4433</string>

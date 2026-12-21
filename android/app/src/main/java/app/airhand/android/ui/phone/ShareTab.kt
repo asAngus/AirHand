@@ -80,6 +80,7 @@ import app.airhand.android.AirhandApp
 import app.airhand.android.R
 import app.airhand.android.core.Code
 import app.airhand.android.core.ServerState
+import app.airhand.android.data.Relay
 import app.airhand.android.host.HostService
 import app.airhand.android.host.HostState
 import app.airhand.android.host.InputService
@@ -136,6 +137,10 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
         perms.refresh()
     }
     fun start() {
+        if (!settings.primaryEnabled || !Relay.validAddress(settings.server)) {
+            scope.launch { snackbar.showSnackbar(ctx.getString(R.string.share_server_disabled)) }
+            return
+        }
         HostState.update { it.copy(stoppedReason = null) }
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= 33 && !perms.notifications) add(Manifest.permission.POST_NOTIFICATIONS)
@@ -184,9 +189,12 @@ fun ShareTab(modifier: Modifier, snackbar: SnackbarHostState) {
                         Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                     }
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = { start() }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                    Button(onClick = { start() }, enabled = settings.primaryEnabled && Relay.validAddress(settings.server),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
                         Text(stringResource(R.string.share_start), style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center)
                     }
+                    if (!settings.primaryEnabled || !Relay.validAddress(settings.server)) Text(stringResource(R.string.share_server_disabled),
+                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
             }
         } else {

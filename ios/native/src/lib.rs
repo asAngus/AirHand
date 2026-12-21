@@ -44,7 +44,10 @@ unsafe fn read_str(s: *const c_char) -> Option<String> {
     if s.is_null() {
         return None;
     }
-    unsafe { CStr::from_ptr(s) }.to_str().ok().map(str::to_owned)
+    unsafe { CStr::from_ptr(s) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
 }
 
 fn out_str(s: Option<String>) -> *mut c_char {
@@ -214,6 +217,23 @@ pub unsafe extern "C" fn ah_check_fingerprint(fp: *const c_char) -> *mut c_char 
     )
 }
 
+/// # Safety
+/// 两个输入均为空指针或以 0 结尾的 UTF-8 字符串。返回值用 ah_string_free 释放。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_import_relays(
+    raw: *const c_char,
+    current: *const c_char,
+    replace: bool,
+) -> *mut c_char {
+    let (Some(raw), Some(current)) = (unsafe { read_str(raw) }, unsafe { read_str(current) })
+    else {
+        return std::ptr::null_mut();
+    };
+    out_str(guard(None, || {
+        airhand_mobile::relays::import(&raw, &current, replace)
+    }))
+}
+
 // ───────────────────────────── 控制端 ─────────────────────────────
 
 /// 开始连接服务器（自动重连）。配置见 `airhand_mobile::ctl::LinkSettings`。失败返回 0，原因写进 `err`
@@ -366,7 +386,11 @@ pub unsafe extern "C" fn ah_ctl_mic(h: i64, sid: u32, data: *const u8, len: usiz
 /// # Safety
 /// `path` 是以 0 结尾的字符串
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ah_files_list(key: i64, path: *const c_char, recursive: bool) -> *mut c_char {
+pub unsafe extern "C" fn ah_files_list(
+    key: i64,
+    path: *const c_char,
+    recursive: bool,
+) -> *mut c_char {
     let path = unsafe { read_str(path) }.unwrap_or_default();
     out_str(Some(guard(r#"{"error":"io"}"#.to_string(), || {
         files::list(key, &path, recursive)
@@ -378,7 +402,12 @@ pub unsafe extern "C" fn ah_files_list(key: i64, path: *const c_char, recursive:
 /// # Safety
 /// `path` 是以 0 结尾的字符串
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ah_files_open(key: i64, path: *const c_char, size: i64, mtime: i64) -> i64 {
+pub unsafe extern "C" fn ah_files_open(
+    key: i64,
+    path: *const c_char,
+    size: i64,
+    mtime: i64,
+) -> i64 {
     let path = unsafe { read_str(path) }.unwrap_or_default();
     guard(0, || files::open(key, &path, size, mtime))
 }

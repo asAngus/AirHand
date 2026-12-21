@@ -41,6 +41,11 @@ enum Native {
     /// 指纹合法返回 nil，否则返回原因
     static func checkFingerprint(_ fp: String) -> String? { take(ah_check_fingerprint(fp)) }
 
+    static func importRelays(_ raw: String, current: String, replace: Bool) -> String? {
+        guard !raw.utf8.contains(0) else { return nil }
+        return take(ah_import_relays(raw, current, replace))
+    }
+
     struct StartError: Error, CustomStringConvertible { let description: String }
 
     // ── 控制端 ──

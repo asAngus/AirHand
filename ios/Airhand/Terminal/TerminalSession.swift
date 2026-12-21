@@ -114,9 +114,8 @@ final class TerminalSession {
     private static let inputChunk = 16 * 1024
     static let fontRange = 8...28
 
-    init(app: AppModel, code: String, pairing: String?) {
+    init(app: AppModel, client: ControllerClient, code: String, pairing: String?) {
         self.app = app
-        let client = app.controller
         self.client = client
         self.code = code
         self.pairing = pairing

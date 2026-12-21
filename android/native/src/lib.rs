@@ -108,6 +108,24 @@ pub extern "system" fn Java_app_airhand_android_core_Native_checkFingerprint(
     new_string(&mut env, r)
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_importRelays(
+    mut env: JNIEnv,
+    _: JClass,
+    raw: JString,
+    current: JString,
+    replace: jboolean,
+) -> jstring {
+    let result = get_string(&mut env, &raw)
+        .zip(get_string(&mut env, &current))
+        .and_then(|(raw, current)| {
+            guard(None, || {
+                airhand_mobile::relays::import(&raw, &current, replace != JNI_FALSE)
+            })
+        });
+    new_string(&mut env, result)
+}
+
 // ───────────────────────────── 控制端 ─────────────────────────────
 
 #[unsafe(no_mangle)]

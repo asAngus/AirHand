@@ -8,6 +8,7 @@ struct SettingsView: View {
         var id: String { original ?? "new" }
     }
     @State private var editingServer: ServerTarget?
+    @State private var importingServers = false
     @State private var name = ""
     @State private var confirmNewCode = false
     @State private var confirmForget = false
@@ -145,6 +146,7 @@ struct SettingsView: View {
         .onAppear(perform: load)
         .onChange(of: app.settings.server) { hostCode = SavedHostCode.load() }
         .sheet(item: $editingServer) { target in ServerEditor(app: app, original: target.original) }
+        .sheet(isPresented: $importingServers) { ServerImportView(app: app) }
         .onChange(of: app.settings.updateChannel) { _, _ in app.updater.channelChanged() }
         .onChange(of: app.settings.checkUpdates) { _, on in if on { app.updater.autoCheck() } }
         .confirmationDialog(L.t("share_new_code_title"), isPresented: $confirmNewCode, titleVisibility: .visible) {
@@ -177,13 +179,15 @@ struct SettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             let primary = relay.server == app.settings.server
-                            Text(primary ? L.t("server_primary") : relay.label).foregroundStyle(Theme.text)
+                            Text(primary ? (relay.name.isEmpty ? L.t("server_primary") : "\(relay.label) · \(L.t("server_primary"))") : relay.label)
+                                .foregroundStyle(Theme.text)
                             if primary || !relay.name.isEmpty {
                                 Text(relay.server.isEmpty ? L.t("server_not_set") : relay.server).font(.caption).foregroundStyle(Theme.sub)
                             }
                         }
                         Spacer()
-                        if relay.server == app.controller.address && !relay.server.isEmpty { Image(systemName: "checkmark") }
+                        Circle().fill(serverColor(relay)).frame(width: 8, height: 8)
+                        if !relay.enabled { Text(L.t("server_disabled")).font(.caption).foregroundStyle(Theme.sub) }
                         Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.sub)
                     }
                 }
@@ -191,10 +195,25 @@ struct SettingsView: View {
             if !app.settings.server.isEmpty && app.settings.relays.count < Relay.maxExtra {
                 Button { editingServer = ServerTarget(original: nil) } label: { Label(L.t("server_add"), systemImage: "plus") }
             }
+            Button { importingServers = true } label: { Label(L.t("server_import"), systemImage: "square.and.arrow.down") }
+            Button {
+                guard let text = app.exportRelays() else { return }
+                UIPasteboard.general.string = text
+                app.show(L.t("copied"))
+            } label: { Label(L.t("server_export"), systemImage: "doc.on.doc") }
         } header: {
             Text(L.t("settings_server"))
         } footer: {
             Text(L.t("server_multi_hint"))
+        }
+    }
+
+    private func serverColor(_ relay: Relay) -> Color {
+        guard relay.enabled else { return Theme.faint }
+        switch app.relayClient(relay.server)?.server {
+        case .connected: return Theme.good
+        case .connecting: return Theme.warn
+        default: return Theme.bad
         }
     }
 
@@ -250,6 +269,7 @@ private struct ServerEditor: View {
     @State private var address: String
     @State private var fingerprint: String
     @State private var name: String
+    @State private var enabled: Bool
     @State private var forget = false
     @State private var removing = false
 
@@ -260,6 +280,7 @@ private struct ServerEditor: View {
         _address = State(initialValue: original ?? "")
         _fingerprint = State(initialValue: relay?.fingerprint ?? "")
         _name = State(initialValue: relay?.name ?? "")
+        _enabled = State(initialValue: relay?.enabled ?? true)
     }
 
     private var old: Relay? { original.flatMap { app.settings.relay($0) } }
@@ -275,17 +296,18 @@ private struct ServerEditor: View {
     }
     private var badFp: Bool { Relay.normalizeFp(fingerprint) == nil }
     private var canSave: Bool {
-        addressError == nil && !badFp && (!inUse || (address == original && fingerprint == old?.fingerprint && !forget && name != old?.name))
+        addressError == nil && !badFp && (!inUse ||
+            (trimmed == original && fingerprint == old?.fingerprint && !forget && enabled == old?.enabled))
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 if inUse { Text(L.t("server_in_use")).font(.callout) }
-                if !primary {
-                    TextField(L.t("server_name"), text: $name)
-                        .onChange(of: name) { name = String(name.prefix(Relay.maxName)) }
-                }
+                TextField(L.t("server_name"), text: $name)
+                    .onChange(of: name) { name = String(name.prefix(Relay.maxName)) }
+                Toggle(L.t("server_enabled"), isOn: $enabled)
+                    .disabled(inUse)
                 Section(L.t("server_address")) {
                     TextField(L.t("server_address"), text: $address, prompt: Text("relay.example.com:4433"))
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).disabled(inUse)
@@ -305,7 +327,7 @@ private struct ServerEditor: View {
                 } footer: {
                     Text(L.t("fingerprint_hint"))
                 }
-                if let original, !primary {
+                if let original, !primary || app.settings.servers.count > 1 {
                     Button(L.t("server_remove"), role: .destructive) { removing = true }
                         .disabled(inUse)
                         .confirmationDialog(L.t("server_remove"), isPresented: $removing, titleVisibility: .visible) {
@@ -323,11 +345,56 @@ private struct ServerEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button(L.t("cancel")) { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L.t("save")) {
-                        app.settings.setRelay(original: original, address: address, fingerprint: fingerprint, name: name, forget: forget)
+                        app.settings.setRelay(original: original, address: address, fingerprint: fingerprint,
+                                              name: name, enabled: enabled, forget: forget)
                         dismiss()
                     }.disabled(!canSave)
                 }
             }
         }
+    }
+}
+
+private struct ServerImportView: View {
+    let app: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var replace = false
+    @State private var error: String?
+    @State private var confirmReplace = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextEditor(text: $text).frame(minHeight: 220).font(.callout.monospaced())
+                    Toggle(L.t("server_import_replace"), isOn: $replace)
+                } footer: { Text(L.t("server_import_text")) }
+                if let error { Text(error).foregroundStyle(Theme.bad) }
+            }
+            .navigationTitle(L.t("server_import"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L.t("cancel")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L.t("server_import")) {
+                        if replace { confirmReplace = true } else { submit() }
+                    }
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .confirmationDialog(L.t("server_import_replace"), isPresented: $confirmReplace, titleVisibility: .visible) {
+                Button(L.t("server_import_replace"), role: .destructive) { submit() }
+            } message: { Text(L.t("server_import_replace_confirm")) }
+        }
+    }
+
+    private func submit() {
+        guard let result = app.importRelays(text, replace: replace) else {
+            error = app.relayImportError ?? L.t("server_import_invalid")
+            return
+        }
+        app.show(L.t("server_import_done", result.servers, result.devices))
+        dismiss()
     }
 }

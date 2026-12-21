@@ -24,10 +24,8 @@ final class AppModel {
     let games: GameStore
     /// 检查更新（见 Updater.swift）
     let updater = Updater()
-    @ObservationIgnored private var controllers: [String: ControllerClient] = [:]
+    private var controllers: [String: ControllerClient] = [:]
     @ObservationIgnored private var foreground = false
-    /// 远程页选中的连接。已打开的会话各自持有原来的 ControllerClient。
-    private(set) var controller: ControllerClient
 
     /// 当前的远程会话（同一时间一个，和 Android 一样）
     var session: RemoteSession?
@@ -48,13 +46,13 @@ final class AppModel {
     var showingTerminal = false {
         didSet { DispatchQueue.main.async { [self] in TerminalPresenter.sync(self) } }
     }
-    /// 只有当前服务器的连接进度才显示在输入框和设备行里。
+    /// 当前手动连接目标的连接进度。
     var connectingCode: String? {
-        guard let session, session.server == controller.address, session.phase == .connecting else { return nil }
+        guard let session, session.server == preferredController()?.address, session.phase == .connecting else { return nil }
         return session.code
     }
-    func terminal(onSelectedServer code: String) -> TerminalSession? {
-        terminals.first { $0.server == controller.address && $0.code == code }
+    func terminal(on server: String, code: String) -> TerminalSession? {
+        terminals.first { $0.server == server && $0.code == code }
     }
     var connectError: String?
     /// 对方要求配对码：弹出对话框
@@ -89,11 +87,13 @@ final class AppModel {
 
     private init() {
         let initial = AppSettings.load()
+        _ = IdentityStore.ensure()
         settings = initial
         devices = DeviceStore(primary: initial.server)
         games = GameStore(primary: initial.server)
-        controller = Self.makeController(initial.selectedRelay.server)
-        controllers[controller.address] = controller
+        for relay in initial.enabledServers {
+            controllers[relay.server] = Self.makeController(relay.server)
+        }
         hostLive = HostLive.load()
         IPC.observe(IPC.hostLive) { [weak self] in
             self?.hostLive = HostLive.load()
@@ -116,7 +116,9 @@ final class AppModel {
     func setForeground(_ active: Bool) {
         foreground = active
         if active { settings.readHostTrust() }
-        controller.setForeground(active)
+        for (address, client) in controllers {
+            client.setForeground(active && settings.relay(address)?.enabled == true && !address.isEmpty)
+        }
     }
 
     func serverInUse(_ address: String) -> Bool {
@@ -125,21 +127,112 @@ final class AppModel {
 
     private func updateControllers(from old: AppSettings) {
         for (address, client) in controllers {
-            if old.deviceName == settings.deviceName, old.relay(address)?.needsRestart(settings.relay(address)) == false { continue }
+            let next = settings.relay(address)
+            if next?.enabled == true, old.deviceName == settings.deviceName,
+               old.relay(address)?.needsRestart(next) == false { continue }
+            if pairingFor?.server == address { pairingFor = nil }
             if session?.server == address { closeSession() }
             for t in terminals where t.server == address { closeTerminal(t) }
             controllers[address] = nil
             client.dispose()
         }
-        let address = settings.selectedRelay.server
-        let next = controllers[address] ?? Self.makeController(address)
-        guard controller !== next else { return }
-        controllers[address] = next
-        controller.setForeground(false)
-        controller = next
+        for relay in settings.enabledServers where controllers[relay.server] == nil {
+            let client = Self.makeController(relay.server)
+            controllers[relay.server] = client
+            if foreground { client.setForeground(true) }
+        }
+        if old.selectedServer != settings.selectedServer { connectError = nil }
+    }
+
+    func relayClient(_ address: String) -> ControllerClient? { controllers[address] }
+
+    var onlineServerCount: Int { settings.enabledServers.filter { controllers[$0.server]?.server.isConnected == true }.count }
+
+    /// 空选择是自动。自动模式优先当前在线服务器，再退到主服务器或第一台已启用服务器。
+    func preferredController() -> ControllerClient? {
+        let connected = Set(settings.enabledServers.compactMap { relay in
+            controllers[relay.server]?.server.isConnected == true ? relay.server.lowercased() : nil
+        })
+        guard let relay = settings.preferredRelay(connected: connected) else { return nil }
+        return controllers[relay.server]
+    }
+
+    func selectRelay(_ address: String?) {
+        settings.selectRelay(address)
         connectError = nil
-        pairingFor = nil
-        if foreground { controller.setForeground(true) }
+    }
+
+    struct ImportSummary { var servers: Int; var devices: Int }
+    private(set) var relayImportError: String?
+
+    func exportRelays() -> String? {
+        struct Export: Encodable {
+            let version = 1
+            let servers: [RelayTransfer]
+        }
+        let list = settings.transferableServers
+        guard !list.isEmpty, let data = try? JSONEncoder().encode(Export(servers: list)) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Rust 负责识别桌面端 JSON、config.toml 和逐行列表。这里负责 iOS 的信任保留和在用保护。
+    func importRelays(_ raw: String, replace: Bool) -> ImportSummary? {
+        relayImportError = nil
+        guard let currentData = try? JSONEncoder().encode(settings.transferableServers),
+              let current = String(data: currentData, encoding: .utf8),
+              let text = Native.importRelays(raw, current: current, replace: replace),
+              let data = text.data(using: .utf8),
+              let result = try? JSONDecoder().decode(RelayImportResult.self, from: data) else { return nil }
+        var seen = Set<String>()
+        var next: [Relay] = []
+        for item in result.servers.prefix(Relay.maxExtra + 1) {
+            let address = item.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Relay.validAddress(address), let fp = Relay.normalizeFp(item.fingerprint),
+                  seen.insert(address.lowercased()).inserted else { return nil }
+            let old = settings.servers.first { $0.server.lowercased() == address.lowercased() }
+            let remembered = fp.isEmpty ? old?.remembered : nil
+            next.append(Relay(server: old?.server ?? address, fingerprint: fp,
+                              name: String(item.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Relay.maxName)),
+                              enabled: item.enabled, remembered: remembered))
+        }
+        if next.isEmpty, !result.devices.isEmpty { next = settings.servers }
+        guard !next.isEmpty else { return nil }
+        if sharing, next.first?.server.lowercased() != settings.server.lowercased() {
+            relayImportError = L.t("server_import_in_use")
+            return nil
+        }
+        for old in settings.servers where serverInUse(old.server) {
+            guard let changed = next.first(where: { $0.server.lowercased() == old.server.lowercased() }),
+                  changed.enabled, old.needsRestart(changed) == false else {
+                relayImportError = L.t("server_import_in_use")
+                return nil
+            }
+        }
+        let primary = next.removeFirst()
+        var updated = settings
+        updated.server = primary.server
+        updated.fingerprint = primary.fingerprint
+        updated.primaryRelayName = primary.name
+        updated.primaryRelayEnabled = primary.enabled
+        updated.trustServer = primary.remembered == nil ? nil : primary.server
+        updated.trustFp = primary.remembered
+        updated.relays = next
+        if !updated.selectedServer.isEmpty,
+           updated.servers.first(where: { $0.server == updated.selectedServer })?.enabled != true {
+            updated.selectedServer = ""
+        }
+        settings = updated
+        let importedDevices = devices.importDevices(result.devices)
+        return ImportSummary(servers: result.importedServers, devices: importedDevices)
+    }
+
+    /// 已保存设备严格使用其所属服务器。手动输入在自动模式下优先选在线服务器。
+    private func connectionClient(server: String?) -> ControllerClient? {
+        if let server {
+            guard let relay = settings.relay(server), relay.enabled, let client = controllers[relay.server] else { return nil }
+            return client.state.isConnected ? client : nil
+        }
+        return preferredController()
     }
 
     static func deviceName(_ s: AppSettings) -> String {
@@ -170,11 +263,15 @@ final class AppModel {
     // ───────────────────────────── 远程会话 ─────────────────────────────
 
     /// 连接一台设备（首页输入的控制码、我的设备、配对码对话框）。连接过程留在首页，连上了才进入远程画面
-    func connect(code: String, pairing: String? = nil, forgetKey: Bool = false, viewOnly: Bool? = nil,
-                 extensionSize: ExtensionResolution? = nil) {
+    func connect(code: String, server: String? = nil, pairing: String? = nil, forgetKey: Bool = false,
+                 viewOnly: Bool? = nil, extensionSize: ExtensionResolution? = nil) {
+        guard let client = connectionClient(server: server) else {
+            connectError = L.t("server_unavailable")
+            return
+        }
         let only = extensionSize == nil && (viewOnly ?? settings.preferViewOnly)
         if let s = session {
-            if s.server == controller.address, s.code == code, s.requestedViewOnly == only, s.extensionSize == extensionSize,
+            if s.server == client.address, s.code == code, s.requestedViewOnly == only, s.extensionSize == extensionSize,
                pairing == nil, s.phase.isActive {
                 if s.phase == .live { showingSession = true }
                 return
@@ -182,7 +279,8 @@ final class AppModel {
             s.close()
             session = nil
         }
-        let s = RemoteSession(app: self, code: code, forgetKey: forgetKey, pairing: pairing, viewOnly: only, extensionSize: extensionSize)
+        let s = RemoteSession(app: self, client: client, code: code, forgetKey: forgetKey, pairing: pairing,
+                              viewOnly: only, extensionSize: extensionSize)
         session = s
         connectError = nil
         s.onPhase = { [weak self, weak s] phase in
@@ -195,11 +293,10 @@ final class AppModel {
     private func onPhase(_ s: RemoteSession, _ phase: RemoteSession.Phase) {
         switch phase {
         case .live:
-            if s.server == controller.address { showingSession = true }
+            showingSession = true
         case .failed(let p):
             session = nil
             showingSession = false
-            guard s.server == controller.address else { return }
             if p.needsPairing {
                 pairingFor = PairingRequest(server: s.server, code: s.code, problem: p, viewOnly: s.requestedViewOnly, extensionSize: s.extensionSize)
             } else {
@@ -208,7 +305,7 @@ final class AppModel {
         case .ended(let p):
             if !showingSession {
                 session = nil
-                if s.server == controller.address { connectError = Messages.problem(p) }
+                connectError = Messages.problem(p)
             }
         case .closed:
             if session === s { session = nil }
@@ -232,15 +329,19 @@ final class AppModel {
         showingTerminal = true
     }
 
-    func openTerminal(code: String, pairing: String? = nil) {
-        if let t = terminal(onSelectedServer: code) {
+    func openTerminal(code: String, server: String? = nil, pairing: String? = nil) {
+        guard let client = connectionClient(server: server) else {
+            connectError = L.t("server_unavailable")
+            return
+        }
+        if let t = terminal(on: client.address, code: code) {
             if pairing == nil, t.phase.isActive {
                 if t.phase == .live || t.presented { showTerminal(t) }
                 return
             }
             closeTerminal(t)
         }
-        let s = TerminalSession(app: self, code: code, pairing: pairing)
+        let s = TerminalSession(app: self, client: client, code: code, pairing: pairing)
         terminals.append(s)
         terminal = s
         connectError = nil
@@ -254,10 +355,9 @@ final class AppModel {
     private func onTerminalPhase(_ s: TerminalSession, _ phase: RemoteSession.Phase) {
         switch phase {
         case .live:
-            if terminal === s, !s.presented, s.server == controller.address { showTerminal(s) }
+            if terminal === s, !s.presented { showTerminal(s) }
         case .failed(let p):
             closeTerminal(s)
-            guard s.server == controller.address else { return }
             if p.needsPairing {
                 pairingFor = PairingRequest(server: s.server, code: s.code, problem: p, terminal: true)
             } else {
@@ -266,7 +366,7 @@ final class AppModel {
         case .ended(let p):
             if !showingTerminal || terminal !== s {
                 closeTerminal(s)
-                if s.server == controller.address { connectError = Messages.problem(p) }
+                connectError = Messages.problem(p)
             }
         case .closed:
             closeTerminal(s)

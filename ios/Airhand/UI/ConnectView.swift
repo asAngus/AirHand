@@ -104,7 +104,8 @@ struct ConnectView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     header
-                    if app.settings.server.trimmingCharacters(in: .whitespaces).isEmpty {
+                    if app.settings.servers.count > 1 { serverStrip }
+                    if app.settings.enabledServers.isEmpty {
                         setupCard
                     }
                     if let s = app.session, s.phase == .live, !app.showingSession {
@@ -126,7 +127,7 @@ struct ConnectView: View {
             .toolbar(.hidden, for: .navigationBar)
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in measuredScreen = screenResolution }
-        .onChange(of: app.controller.address) { digits = ""; focused = false; sizeError = false }
+        .onChange(of: app.settings.selectedServer) { digits = ""; focused = false; sizeError = false }
         .alert(L.t("rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField(L.t("device_name_placeholder"), text: $newName)
             Button(L.t("save")) {
@@ -176,7 +177,15 @@ struct ConnectView: View {
                 Text("Airhand").font(.system(size: 28, weight: .bold, design: .rounded)).foregroundStyle(Theme.text)
             }
             Spacer()
-            ServerPill(app: app)
+            Button { app.tab = .settings } label: {
+                HStack(spacing: 6) {
+                    ServerPill(app: app)
+                    Image(systemName: "gearshape").foregroundStyle(Theme.sub)
+                }
+                .frame(minHeight: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(L.t("server_manage"))
         }
         .padding(.top, 12)
     }
@@ -189,6 +198,37 @@ struct ConnectView: View {
                 Button(L.t("go_settings")) { app.tab = .settings }.buttonStyle(SecondaryButtonStyle(tint: Theme.c3))
             }
         }
+    }
+
+    private var serverStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button { app.selectRelay(nil) } label: {
+                    serverChip(title: L.t("server_auto"), color: app.onlineServerCount > 0 ? Theme.good : Theme.warn,
+                               selected: app.settings.selectedServer.isEmpty)
+                }
+                ForEach(app.settings.servers) { relay in
+                    Button { app.selectRelay(relay.enabled ? relay.server : nil) } label: {
+                        let state = app.relayClient(relay.server)?.server
+                        let color: Color = !relay.enabled ? Theme.faint : state?.isConnected == true ? Theme.good :
+                            state == .connecting ? Theme.warn : Theme.bad
+                        serverChip(title: relay.label, color: color, selected: app.settings.selectedServer == relay.server)
+                    }
+                    .disabled(!relay.enabled)
+                }
+            }
+        }
+    }
+
+    private func serverChip(title: String, color: Color, selected: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(title).lineLimit(1)
+        }
+        .font(.caption.weight(.medium)).foregroundStyle(selected ? Theme.text : Theme.sub)
+        .padding(.horizontal, 11).frame(height: 36)
+        .background(selected ? Theme.cardHi : Theme.card, in: Capsule())
+        .overlay(Capsule().stroke(selected ? Theme.c3.opacity(0.65) : Theme.stroke))
     }
 
     private func cardName(_ name: String, server: String) -> String {
@@ -250,7 +290,10 @@ struct ConnectView: View {
     // ── 控制码 ──
 
     private var connecting: Bool { app.connectingCode != nil && app.connectingCode == Code.parse(digits) }
-    private var connectingTerminal: Bool { app.terminal(onSelectedServer: digits)?.phase == .connecting }
+    private var connectingTerminal: Bool {
+        guard let server = app.preferredController()?.address else { return false }
+        return app.terminal(on: server, code: digits)?.phase == .connecting
+    }
     private var formBusy: Bool { connecting || connectingTerminal }
 
     private var screenResolution: ExtensionResolution { .localScreen() }
@@ -351,7 +394,8 @@ struct ConnectView: View {
             Spacer(minLength: 0)
             if formBusy {
                 CancelConnection(connecting: true) {
-                    if connectingTerminal, let t = app.terminal(onSelectedServer: digits) {
+                    if connectingTerminal, let server = app.preferredController()?.address,
+                       let t = app.terminal(on: server, code: digits) {
                         app.closeTerminal(t)
                     } else if connecting { app.closeSession() }
                 }
@@ -375,31 +419,9 @@ struct ConnectView: View {
         .frame(minHeight: 44)
     }
 
-    private var serverPicker: some View {
-        Menu {
-            Picker(L.t("settings_server"), selection: $app.settings.selectedServer) {
-                ForEach(app.settings.servers) { relay in
-                    let primary = relay.server == app.settings.server
-                    let label = primary ? L.t("server_primary") : relay.name
-                    Text(label.isEmpty ? relay.server : "\(label) · \(relay.server)").tag(primary ? "" : relay.server)
-                }
-            }
-            .pickerStyle(.inline)
-        } label: {
-            HStack {
-                Label(app.settings.selectedRelay.label, systemImage: "server.rack").lineLimit(1)
-                Spacer()
-                Image(systemName: "chevron.up.chevron.down").font(.caption)
-            }
-            .frame(minHeight: 44).contentShape(Rectangle())
-        }
-        .accessibilityLabel("\(L.t("settings_server")) · \(app.settings.selectedRelay.label)")
-    }
-
     private var codeCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
-                if !app.settings.relays.isEmpty { serverPicker }
                 modePicker
                 if app.settings.codeMode == .extend {
                     resolutionFields.disabled(formBusy)
@@ -473,14 +495,14 @@ struct ConnectView: View {
         connect(code, mode: app.settings.codeMode)
     }
 
-    private func connect(_ code: String, mode: ConnectMode) {
+    private func connect(_ code: String, mode: ConnectMode, server: String? = nil) {
         focused = false
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         switch mode {
         case .control, .viewOnly:
-            app.connect(code: code, viewOnly: mode == .viewOnly)
+            app.connect(code: code, server: server, viewOnly: mode == .viewOnly)
         case .terminal:
-            app.openTerminal(code: code)
+            app.openTerminal(code: code, server: server)
         case .extend:
             let screen = screenResolution
             // 从菜单打开扩展屏时不使用表单中已隐藏的自定义尺寸。
@@ -491,14 +513,14 @@ struct ConnectView: View {
                 if digits != code { app.show(L.t("extension_invalid")) }
                 return
             }
-            app.connect(code: code, viewOnly: false, extensionSize: size)
+            app.connect(code: code, server: server, viewOnly: false, extensionSize: size)
         }
     }
 
     // ── 我的设备 ──
 
     private var devices: some View {
-        let list = app.devices.devices(on: app.controller.address)
+        let list = app.devices.list
         return VStack(alignment: .leading, spacing: 10) {
             SectionTitle(text: L.t("my_devices"))
             if list.isEmpty {
@@ -510,9 +532,10 @@ struct ConnectView: View {
                 }
             } else {
                 ForEach(list) { d in
+                    let server = d.server ?? app.settings.server
                     DeviceRow(app: app, device: d, connect: { mode in
-                        guard d.id == deviceKey(app.controller.address, d.code) else { return }
-                        connect(d.code, mode: mode)
+                        guard d.id == deviceKey(server, d.code) else { return }
+                        connect(d.code, mode: mode, server: server)
                     }, rename: { newName = d.title; renaming = d }, remove: { deleting = d })
                 }
             }
@@ -570,10 +593,14 @@ struct ServerPill: View {
     let app: AppModel
 
     var body: some View {
-        switch app.controller.server {
-        case .connected: StatusPill(color: Theme.good, text: L.t("server_online"))
-        case .connecting: StatusPill(color: Theme.warn, text: L.t("server_connecting"), spinning: true)
-        case .disconnected: StatusPill(color: Theme.bad, text: L.t("server_offline"))
+        let enabled = app.settings.enabledServers.count
+        let online = app.onlineServerCount
+        if enabled == 0 { StatusPill(color: Theme.bad, text: L.t("servers_none_enabled")) }
+        else if online > 0 { StatusPill(color: Theme.good, text: L.t("servers_online", online, enabled)) }
+        else if app.settings.enabledServers.contains(where: { app.relayClient($0.server)?.server == .connecting }) {
+            StatusPill(color: Theme.warn, text: L.t("servers_online", online, enabled), spinning: true)
+        } else {
+            StatusPill(color: Theme.bad, text: L.t("servers_online", online, enabled))
         }
     }
 }
@@ -603,6 +630,11 @@ private struct DeviceRow: View {
 
     private var session: RemoteSession? { app.session?.deviceId == device.id ? app.session : nil }
     private var terminal: TerminalSession? { app.terminals.first(where: { $0.deviceId == device.id }) }
+    private var relay: Relay? { app.settings.relay(device.server ?? app.settings.server) }
+    private var serverAvailable: Bool {
+        guard let relay, relay.enabled else { return false }
+        return app.relayClient(relay.server)?.server.isConnected == true
+    }
 
     private var terminalWaiting: Bool {
         if let terminal, !terminal.presented, case .waitingHost = terminal.phase { return true }
@@ -665,6 +697,9 @@ private struct DeviceRow: View {
                         } else {
                             HStack(spacing: 0) {
                                 Text("\(Code.format(device.code)) · \(L.t(device.defaultMode.rawValue))").layoutPriority(1)
+                                if let label = relay?.label ?? device.server {
+                                    Text(" · \(label)").lineLimit(1)
+                                }
                                 if device.lastConnected > 0 {
                                     Text(" · \(relativeTime(device.lastConnected))").lineLimit(1)
                                 }
@@ -678,7 +713,7 @@ private struct DeviceRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(connecting || waiting)
+            .disabled(connecting || waiting || !serverAvailable)
             .contextMenu { if !connecting && !waiting { actions } }
             if connecting || waiting {
                 CancelConnection(connecting: connecting) {
@@ -696,6 +731,7 @@ private struct DeviceRow: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(device.title) · \(L.t("terminal_open"))")
+                    .disabled(!serverAvailable)
                 }
                 Menu { actions } label: {
                     Image(systemName: "ellipsis").font(.body.weight(.semibold)).foregroundStyle(Theme.sub)
@@ -753,12 +789,13 @@ struct PairingSheet: View {
     }
 
     private func submit() {
-        guard code.count == 6, request.server == app.controller.address else { return }
+        guard code.count == 6 else { return }
         dismiss()
         if request.terminal {
-            app.openTerminal(code: request.code, pairing: code)
+            app.openTerminal(code: request.code, server: request.server, pairing: code)
         } else {
-            app.connect(code: request.code, pairing: code, viewOnly: request.viewOnly, extensionSize: request.extensionSize)
+            app.connect(code: request.code, server: request.server, pairing: code,
+                        viewOnly: request.viewOnly, extensionSize: request.extensionSize)
         }
     }
 }

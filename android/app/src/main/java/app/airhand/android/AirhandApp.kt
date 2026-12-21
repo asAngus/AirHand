@@ -32,6 +32,8 @@ import app.airhand.android.data.ShortcutStore
 import app.airhand.android.data.primaryRelay
 import app.airhand.android.data.relay
 import app.airhand.android.data.selectedRelay
+import app.airhand.android.data.enabledServers
+import app.airhand.android.data.servers
 import app.airhand.android.host.HostService
 import app.airhand.android.host.HostState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,11 +100,11 @@ class AirhandApp : Application() {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 foreground = true
-                controller.setForeground(true)
+                syncForegroundControllers()
             }
             override fun onStop(owner: LifecycleOwner) {
                 foreground = false
-                controller.setForeground(false)
+                controllers.values.forEach { it.setForeground(false) }
             }
         })
     }
@@ -153,10 +155,11 @@ class AirhandApp : Application() {
      * 连接一台设备（之前的会话会先关掉）。`pairing`：用户输入的配对码（对方要求配对，或者对方的身份变了、
      * 要重新配对：配对码认的就是对方，连上之后记下对方现在的公钥）
      */
-    fun startSession(code: String, mode: RemoteSession.Mode, pairing: String? = null, extension: ExtensionResolution? = null): RemoteSession {
+    fun startSession(code: String, mode: RemoteSession.Mode, pairing: String? = null,
+                     extension: ExtensionResolution? = null, server: String = controller.address): RemoteSession {
         android.util.Log.i("airhand", "connecting to $code ($mode)")
         _session.value?.close()
-        val s = RemoteSession(this, code, mode, pairing, extension)
+        val s = RemoteSession(this, controllerFor(server), code, mode, pairing, extension)
         _session.value = s
         s.start()
         return s
@@ -168,10 +171,10 @@ class AirhandApp : Application() {
     }
 
     /** 一台电脑一条连接，一条连接可以开多个标签。 */
-    fun startTerminal(code: String, pairing: String? = null): TerminalSession {
+    fun startTerminal(code: String, pairing: String? = null, server: String = controller.address): TerminalSession {
         android.util.Log.i("airhand", "opening a terminal on $code")
-        _terminals.value.find { it.server == controller.address && it.code == code }?.let { endTerminal(it) }
-        val s = TerminalSession(this, code, pairing)
+        _terminals.value.find { it.server == server && it.code == code }?.let { endTerminal(it) }
+        val s = TerminalSession(this, controllerFor(server), code, pairing)
         _terminals.value += s
         _terminal.value = s
         s.start()
@@ -199,10 +202,22 @@ class AirhandApp : Application() {
         return controllers.getOrPut(address) { ControllerClient(settings, address) }
     }
 
+    /** 同一个地址始终复用一条连接，设备卡片可直接使用自己的服务器。 */
+    fun controllerFor(address: String): ControllerClient = controllers.getOrPut(address) {
+        ControllerClient(settings, address).also { if (foreground && settings.value.relay(address)?.enabled == true) it.setForeground(true) }
+    }
+
+    private fun syncForegroundControllers() {
+        val enabled = settings.value.enabledServers.mapTo(mutableSetOf()) { it.server.lowercase() }
+        for (relay in settings.value.servers) {
+            controllerFor(relay.server).setForeground(foreground && relay.server.lowercase() in enabled)
+        }
+    }
+
     fun serverInUse(address: String) = _session.value?.server == address || _terminals.value.any { it.server == address } ||
         controllers[address]?.pendingActions?.value?.isNotEmpty() == true
 
-    /** 选中服务器只转移前台连接，仍有会话使用的连接由 acquire/release 保持。 */
+    /** 切换首选中转不动其他连接。只重建停用、删除或连接参数改变的中转。 */
     fun updateSettings(f: (Settings) -> Settings) {
         val old = settings.value
         settings.update(f)
@@ -229,10 +244,9 @@ class AirhandApp : Application() {
         }
         val next = selectedController()
         if (controller !== next) {
-            controller.setForeground(false)
             controller = next
-            if (foreground) next.setForeground(true)
         }
+        syncForegroundControllers()
     }
 
     companion object {

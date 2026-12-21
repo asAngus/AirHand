@@ -33,6 +33,7 @@ import kotlin.concurrent.thread
  */
 class TerminalSession(
     private val app: AirhandApp,
+    private val client: ControllerClient,
     val code: String,
     /** 配对码（对方要求配对、或者对方的身份变了要重新配对时用户输入的），只用于这一次连接 */
     pairing: String? = null,
@@ -46,7 +47,6 @@ class TerminalSession(
     /** 终端上的手势，界面来处理 */
     enum class Gesture { TAP, LONG_PRESS, BELL }
 
-    private val client = app.controller
     val server = client.address
     val deviceId = deviceKey(server, code)
     private val main = Handler(Looper.getMainLooper())

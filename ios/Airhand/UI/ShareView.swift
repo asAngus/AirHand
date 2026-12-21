@@ -18,7 +18,9 @@ struct ShareView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if !app.settings.relays.isEmpty {
-                        Label("\(L.t("server_primary")) · \(app.settings.server)", systemImage: "server.rack")
+                        let relay = app.settings.primaryRelay
+                        Label("\(L.t("server_primary")) · \(relay.name.isEmpty ? relay.server : "\(relay.name) · \(relay.server)")",
+                              systemImage: "server.rack")
                             .font(.subheadline).foregroundStyle(Theme.sub)
                     }
                     if let live {
@@ -79,8 +81,13 @@ struct ShareView: View {
             if !SharedStore.hasGroup {
                 Label(L.t("share_no_group"), systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(Theme.warn)
             }
+            if !app.settings.primaryRelay.enabled {
+                Label(L.t("share_primary_disabled"), systemImage: "pause.circle.fill").font(.footnote).foregroundStyle(Theme.warn)
+            }
             BroadcastButton(title: L.t("share_start"))
                 .frame(height: 56)
+                .allowsHitTesting(app.settings.primaryRelay.enabled)
+                .opacity(app.settings.primaryRelay.enabled ? 1 : 0.45)
             Text(L.t("share_start_hint")).font(.footnote).foregroundStyle(Theme.sub).frame(maxWidth: .infinity)
             if let c = SavedHostCode.load() {
                 Card {

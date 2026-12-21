@@ -108,6 +108,9 @@ import app.airhand.android.data.selectedRelay
 import app.airhand.android.data.servers
 import app.airhand.android.data.withRelay
 import app.airhand.android.data.withoutRelay
+import app.airhand.android.data.withRelayEnabled
+import app.airhand.android.data.withImportedRelays
+import app.airhand.android.data.exportRelays
 import app.airhand.android.host.HostService
 import app.airhand.android.host.HostState
 import app.airhand.android.ui.ChoiceDialog
@@ -129,6 +132,8 @@ import app.airhand.android.ui.updateProxyName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 internal enum class SettingsCategory(val label: Int) {
     VIDEO(R.string.settings_media),
@@ -154,6 +159,8 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
     var language by rememberAppLanguage()
     var dialog by remember { mutableStateOf<String?>(null) }
     var editingServer by rememberSaveable { mutableStateOf<String?>(null) }
+    var importText by rememberSaveable { mutableStateOf("") }
+    var replaceRelays by rememberSaveable { mutableStateOf(false) }
     val scroll = rememberSaveable(category, saver = androidx.compose.foundation.ScrollState.Saver) {
         androidx.compose.foundation.ScrollState(0)
     }
@@ -251,10 +258,11 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
                     SectionTitle(stringResource(R.string.settings_server))
                     for (relay in s.servers) {
                         val selected = relay == s.selectedRelay
+                        val relayState by key(relay.server) { app.controllerFor(relay.server).server.collectAsState() }
                         val label = if (relay.server == s.server) stringResource(R.string.server_primary) else relay.label
                         val detail = listOfNotNull(
                             relay.server.takeUnless { it == label },
-                            if (selected) Messages.server(ctx, server) else null,
+                            if (relay.enabled) Messages.server(ctx, relayState) else stringResource(R.string.off),
                             when {
                                 relay.fingerprint.isNotBlank() -> "${stringResource(R.string.server_fingerprint)} · ${relay.fingerprint.take(16)}…"
                                 relay.remembered != null -> stringResource(R.string.fingerprint_learned, "${relay.remembered.take(16)}…")
@@ -262,6 +270,16 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
                             },
                         ).joinToString("\n")
                         Item(Icons.Outlined.Dns, label, detail) { editingServer = relay.server }
+                        Toggle(
+                            Icons.Outlined.Link,
+                            stringResource(R.string.server_enabled),
+                            stringResource(if (relay.enabled) R.string.server_enabled_desc else R.string.server_disabled_desc),
+                            relay.enabled,
+                        ) { on ->
+                            if (!on && (app.serverInUse(relay.server) || relay.server == s.server && host.running)) {
+                                scope.launch { snackbar.showSnackbar(ctx.getString(R.string.server_in_use)) }
+                            } else app.updateSettings { it.withRelayEnabled(relay.server, on) }
+                        }
                     }
                     if (s.relays.size < Relay.MAX_EXTRA) {
                         TextButton(onClick = { editingServer = "" }, modifier = Modifier.padding(horizontal = 16.dp)) {
@@ -275,6 +293,15 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                     )
+                    Row(Modifier.padding(horizontal = 16.dp)) {
+                        TextButton(onClick = { dialog = "importRelays" }, modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.server_import))
+                        }
+                        TextButton(onClick = {
+                            app.clipboard.write(s.exportRelays(), "Airhand relay servers")
+                            scope.launch { snackbar.showSnackbar(ctx.getString(R.string.server_exported)) }
+                        }, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.server_export)) }
+                    }
 
                     Item(Icons.Outlined.Speed, stringResource(R.string.route_preference), stringResource(Messages.routeName(s.route))) { dialog = "route" }
                     SectionTitle(stringResource(R.string.settings_this_device))
@@ -352,6 +379,52 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
                 dialog = null
                 app.updateSettings { it.copy(route = policy) }
             },
+        )
+        "importRelays" -> AlertDialog(
+            onDismissRequest = { dialog = null },
+            title = { Text(stringResource(R.string.server_import)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(stringResource(R.string.server_import_hint), style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(importText, { importText = it }, modifier = Modifier.fillMaxWidth(), minLines = 6,
+                        label = { Text(stringResource(R.string.server_import_data)) })
+                    Row(Modifier.toggleable(replaceRelays, role = Role.Checkbox) { replaceRelays = it },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(replaceRelays, onCheckedChange = null)
+                        Text(stringResource(R.string.server_import_replace), Modifier.padding(8.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = importText.isNotBlank(), onClick = {
+                    val current = JSONArray(s.servers.filter { Relay.validAddress(it.server) }.map(Relay::exportJson)).toString()
+                    val result = runCatching { Native.importRelays(importText, current, replaceRelays) }
+                        .getOrNull()?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    if (result == null) {
+                        scope.launch { snackbar.showSnackbar(ctx.getString(R.string.server_import_invalid)) }
+                    } else {
+                        val importedSettings = s.withImportedRelays(result.getJSONArray("servers"))
+                        fun connectionChanged(address: String): Boolean {
+                            val old = s.relay(address)
+                            val new = importedSettings.relay(address)
+                            return old?.needsRestart(new) != false || old.enabled != new?.enabled
+                        }
+                        val affectsSession = s.servers.any { app.serverInUse(it.server) && connectionChanged(it.server) }
+                        val affectsShare = HostState.value.running && connectionChanged(s.server)
+                        if (affectsSession || affectsShare) {
+                            scope.launch { snackbar.showSnackbar(ctx.getString(R.string.server_import_in_use)) }
+                            return@TextButton
+                        }
+                        app.updateSettings { importedSettings }
+                        val deviceCount = app.devices.importDevices(result.optJSONArray("devices") ?: JSONArray())
+                        val count = result.optInt("importedServers")
+                        dialog = null
+                        importText = ""
+                        scope.launch { snackbar.showSnackbar(ctx.getString(R.string.server_imported, count, deviceCount)) }
+                    }
+                }) { Text(stringResource(R.string.server_import)) }
+            },
+            dismissButton = { TextButton(onClick = { dialog = null }) { Text(stringResource(R.string.cancel)) } },
         )
         "language" -> ChoiceDialog(
             title = stringResource(R.string.settings_language),
@@ -664,6 +737,7 @@ private fun ServerDialog(settings: Settings, original: String?, onDismiss: () ->
     var address by rememberSaveable { mutableStateOf(original.orEmpty()) }
     var name by rememberSaveable { mutableStateOf(old?.name.orEmpty()) }
     var fp by rememberSaveable { mutableStateOf(old?.fingerprint.orEmpty()) }
+    var enabled by rememberSaveable { mutableStateOf(old?.enabled ?: true) }
     var forget by rememberSaveable { mutableStateOf(false) }
     var removing by rememberSaveable { mutableStateOf(false) }
     val addressError = when {
@@ -673,8 +747,9 @@ private fun ServerDialog(settings: Settings, original: String?, onDismiss: () ->
     }
     val badFp = Relay.normalizeFp(fp) == null
     val inUse = original != null && (app.serverInUse(original) || primary && HostState.value.running)
-    val onlyRename = old != null && name.trim() != old.name && address == original && fp == old.fingerprint && !forget
-    if (removing && original != null && !primary) {
+    val onlySafeChange = old != null && address == original && fp == old.fingerprint && !forget &&
+        (name.trim() != old.name || enabled != old.enabled) && (enabled || enabled == old.enabled)
+    if (removing && original != null && (!primary || settings.relays.isNotEmpty())) {
         ConfirmDialog(
             title = stringResource(R.string.server_remove),
             text = stringResource(R.string.server_remove_text, original),
@@ -698,10 +773,19 @@ private fun ServerDialog(settings: Settings, original: String?, onDismiss: () ->
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (inUse) Text(stringResource(R.string.server_in_use), color = MaterialTheme.colorScheme.primary)
-                if (!primary) OutlinedTextField(
+                OutlinedTextField(
                     name, { name = it.filterNot(Char::isISOControl).take(Relay.MAX_NAME) },
                     label = { Text(stringResource(R.string.server_name)) }, singleLine = true,
                 )
+                Row(Modifier.toggleable(enabled, enabled = !inUse || enabled, role = Role.Switch) { enabled = it },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Switch(enabled, onCheckedChange = null, enabled = !inUse || enabled)
+                    Column(Modifier.padding(10.dp)) {
+                        Text(stringResource(R.string.server_enabled))
+                        Text(stringResource(if (enabled) R.string.server_enabled_desc else R.string.server_disabled_desc),
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
                 OutlinedTextField(
                     address, { address = it }, label = { Text(stringResource(R.string.server_address)) },
                     placeholder = { Text("relay.example.com:4433") }, singleLine = true,
@@ -722,16 +806,16 @@ private fun ServerDialog(settings: Settings, original: String?, onDismiss: () ->
                         Text(stringResource(R.string.server_forget), Modifier.padding(10.dp))
                     }
                 }
-                if (old != null && !primary) TextButton(onClick = { removing = true }, enabled = !inUse) {
+                if (old != null && (!primary || settings.relays.isNotEmpty())) TextButton(onClick = { removing = true }, enabled = !inUse) {
                     Text(stringResource(R.string.server_remove), color = if (inUse) Color.Unspecified else MaterialTheme.colorScheme.error)
                 }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = addressError == null && !badFp && (!inUse || onlyRename),
+                enabled = addressError == null && !badFp && (!inUse || onlySafeChange),
                 onClick = {
-                    app.updateSettings { it.withRelay(original, address, fp, name, forget) }
+                    app.updateSettings { it.withRelay(original, address, fp, name, forget, enabled) }
                     onDismiss()
                 },
             ) { Text(stringResource(R.string.save)) }

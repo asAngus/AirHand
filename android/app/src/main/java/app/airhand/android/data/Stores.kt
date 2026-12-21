@@ -91,12 +91,17 @@ data class Settings(
     val route: RoutePolicy = RoutePolicy.AUTO,
     /** 服务器证书指纹，空字符串表示第一次连上时记下服务器的证书（[trustedFp]），之后只认它 */
     val fingerprint: String = BuildConfig.DEFAULT_SERVER_FP,
+    /** 主服务器也可暂停控制端连接；共享本机仍要求它启用。 */
+    val primaryEnabled: Boolean = true,
+    val primaryName: String = "",
     /** 没有填指纹时，第一次连上服务器时记下的指纹（Rust 的 serverTrust 事件），和记下它时的服务器地址 */
     val trustedServer: String = "",
     val trustedFp: String = "",
     val relays: List<Relay> = emptyList(),
     /** 远程页选中的额外服务器；空表示主服务器。 */
     val selectedServer: String = "",
+    /** 手动输入控制码时优先选择当前在线的已启用服务器。 */
+    val autoServer: Boolean = true,
     /** 告诉对方的本机名称，空字符串表示用系统里的设备名称 */
     val deviceName: String = "",
     /** Android 12 及以下的界面语言；Android 13 起由系统保存。 */
@@ -179,10 +184,13 @@ data class Settings(
         .put("server", server)
         .put("route", route.wire)
         .put("fingerprint", fingerprint)
+        .put("primaryEnabled", primaryEnabled)
+        .put("primaryName", primaryName)
         .put("trustedServer", trustedServer)
         .put("trustedFp", trustedFp)
         .put("relays", JSONArray(relays.map { it.toJson() }))
         .put("selectedServer", selectedServer)
+        .put("autoServer", autoServer)
         .put("deviceName", deviceName)
         .put("language", language.tag.ifEmpty { null })
         .put("preset", (Preset.match(quality()) ?: Preset.DEFAULT).id)
@@ -240,12 +248,17 @@ data class Settings(
             val tips = o.optJSONArray("tipsSeen")
             val primary = o.optString("server", d.server).ifBlank { d.server }.trim()
             val relays = Relay.parseList(o.optJSONArray("relays"), primary)
+            val selectedServer = relays.firstOrNull { it.server == o.optString("selectedServer") }?.server.orEmpty()
             return Settings(
                 server = primary,
                 relays = relays,
-                selectedServer = relays.firstOrNull { it.server == o.optString("selectedServer") }?.server.orEmpty(),
+                selectedServer = selectedServer,
+                // 旧版只在 selectedServer 非空时表示用户明确选过额外中转。
+                autoServer = if (o.has("autoServer")) o.optBoolean("autoServer") else selectedServer.isEmpty(),
                 route = RoutePolicy.of(o.optStringOrNull("route")),
                 fingerprint = o.optString("fingerprint", d.fingerprint),
+                primaryEnabled = o.optBoolean("primaryEnabled", true),
+                primaryName = o.optString("primaryName").trim().take(Relay.MAX_NAME),
                 trustedServer = o.optString("trustedServer", ""),
                 trustedFp = o.optString("trustedFp", ""),
                 deviceName = o.optString("deviceName", ""),
@@ -484,6 +497,36 @@ class DeviceStore internal constructor(primary: String, text: String?, private v
 
     @Synchronized
     fun clear() = set(emptyList())
+
+    /** 导入只补充展示信息；现有的身份、公钥和重连凭证始终优先。 */
+    @Synchronized
+    fun importDevices(items: JSONArray): Int {
+        var imported = 0
+        val next = _flow.value.toMutableList()
+        for (i in 0 until items.length()) {
+            val o = items.optJSONObject(i) ?: continue
+            val server = o.optString("server").trim()
+            val code = o.optString("code").filter(Char::isDigit)
+            if (!Relay.validAddress(server) || code.length != 6) continue
+            val id = deviceKey(server, code)
+            val index = next.indexOfFirst { it.id == id }
+            val old = next.getOrNull(index)
+            val importedDevice = SavedDevice(
+                code = code, server = old?.server ?: server,
+                alias = old?.alias ?: o.optString("alias").trim().ifEmpty { null },
+                hostName = old?.hostName?.takeIf(String::isNotBlank) ?: o.optString("name"),
+                hostOs = old?.hostOs?.takeIf(String::isNotBlank) ?: o.optString("hostOs"),
+                hostKey = old?.hostKey ?: o.optString("hostKey").takeIf { it.length == 64 },
+                resume = old?.resume, lastUsed = old?.lastUsed ?: 0,
+                swapCtrlCommand = old?.swapCtrlCommand ?: false,
+                autoPrivacy = old?.autoPrivacy ?: false, autoHostMute = old?.autoHostMute ?: false,
+            )
+            if (index >= 0) next[index] = importedDevice else next += importedDevice
+            imported++
+        }
+        if (imported > 0) set(next)
+        return imported
+    }
 
     companion object {
         const val MAX = 50

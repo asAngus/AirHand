@@ -17,6 +17,7 @@ final class RelayTests: XCTestCase {
         let added = settings.selectedRelay
         XCTAssertEqual(added.server, work)
         XCTAssertEqual(added.label, "Work")
+        XCTAssertTrue(added.enabled)
         XCTAssertTrue(added.trustJson is NSNull)
         settings.learnTrust(work, fp: b)
         settings.learnTrust(work, fp: a)
@@ -48,6 +49,64 @@ final class RelayTests: XCTestCase {
         settings.removeRelay("[::1]:4433")
         settings.learnTrust("[::1]:4433", fp: b)
         XCTAssertEqual(settings, original)
+    }
+
+    func testEnabledServersAndLegacyDefaults() throws {
+        let legacy = Data(#"{"server":"home:4433","relays":[{"server":"work:4433","name":"Work"}]}"#.utf8)
+        var settings = try JSONDecoder().decode(AppSettings.self, from: legacy)
+        XCTAssertTrue(settings.primaryRelay.enabled)
+        XCTAssertEqual(settings.enabledServers.map(\.server), [home, work])
+        settings.setRelay(original: work, address: work, fingerprint: "", name: "Work", enabled: false)
+        XCTAssertEqual(settings.enabledServers.map(\.server), [home])
+        XCTAssertEqual(settings.preferredRelay(connected: [home])?.server, home)
+        settings.selectRelay(work)
+        XCTAssertEqual(settings.preferredRelay(connected: [home])?.server, home)
+        settings.setRelay(original: home, address: home, fingerprint: "", name: "Home", enabled: false)
+        XCTAssertTrue(settings.enabledServers.isEmpty)
+        settings.selectRelay(work)
+        XCTAssertTrue(settings.selectedServer.isEmpty)
+        let roundtrip = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(roundtrip, settings)
+    }
+
+    func testPrimarySelectionTracksRenameAndPromotion() {
+        var settings = AppSettings()
+        settings.server = home
+        settings.setRelay(original: nil, address: work, fingerprint: b, name: "Work")
+        settings.selectRelay(home)
+        XCTAssertEqual(settings.selectedServer, home)
+        settings.setRelay(original: home, address: "home-new:4433", fingerprint: a, name: "Home")
+        XCTAssertEqual(settings.selectedServer, "home-new:4433")
+        settings.removeRelay("home-new:4433")
+        XCTAssertEqual(settings.server, work)
+        XCTAssertEqual(settings.fingerprint, b)
+        XCTAssertEqual(settings.primaryRelayName, "Work")
+        XCTAssertEqual(settings.selectedServer, work)
+    }
+
+    func testHarmonyImportKeepsServerSelectionAndSameCodeDevicesSeparate() throws {
+        let input = #"""
+        {"version":1,"servers":[{"address":"home:4433","enabled":false},{"address":"work:4433","name":"办公室"}],
+         "devices":[{"server":"home:4433","code":"123456"},{"server":"work:4433","code":"123456"}]}
+        """#
+        let text = try XCTUnwrap(Native.importRelays(input, current: "[]", replace: false))
+        let result = try JSONDecoder().decode(RelayImportResult.self, from: Data(text.utf8))
+        XCTAssertEqual(result.servers.map(\.enabled), [false, true])
+        XCTAssertEqual(result.servers.last?.name, "办公室")
+        XCTAssertEqual(result.devices.map(\.server), [home, work])
+        XCTAssertNil(Native.importRelays("invalid", current: "[]", replace: true))
+    }
+
+    func testPortableExportOmitsLearnedTrust() throws {
+        var settings = AppSettings()
+        settings.server = home
+        settings.learnTrust(home, fp: a)
+        settings.setRelay(original: nil, address: work, fingerprint: b, name: "Work")
+        let json = String(decoding: try JSONEncoder().encode(settings.transferableServers), as: UTF8.self)
+        XCTAssertTrue(json.contains(#""address":"home:4433""#))
+        XCTAssertTrue(json.contains(#""enabled":true"#))
+        XCTAssertFalse(json.contains("remembered"))
+        XCTAssertFalse(json.contains(a))
     }
 
     func testRejectDuplicatesInvalidAndDamagedServers() throws {
@@ -99,5 +158,22 @@ final class RelayTests: XCTestCase {
         saved.restore(desk)
         XCTAssertEqual(saved.devices(on: work), [laptop])
         XCTAssertEqual(saved.devices(on: home), [desk])
+    }
+
+    func testImportDevicesNeverOverwritesSavedCredentials() throws {
+        let file = "devices-\(UUID().uuidString).json"
+        defer { SharedStore.remove(file) }
+        let store = DeviceStore(primary: home, file: file)
+        store.connected(server: home, code: "123456", name: "Old", os: "macOS", resume: "resume", hostKey: "trusted")
+        store.rename(deviceKey(home, "123456"), to: "Mine")
+        XCTAssertEqual(store.importDevices([
+            ImportedDeviceTransfer(server: home, code: "123456", name: "Changed", alias: "External", hostOs: "Windows", hostKey: "other"),
+            ImportedDeviceTransfer(server: work, code: "654321", name: "New", alias: "", hostOs: "Linux", hostKey: "new-key"),
+        ]), 2)
+        let saved = try XCTUnwrap(store.get(deviceKey(home, "123456")))
+        XCTAssertEqual(saved.title, "Mine")
+        XCTAssertEqual(saved.resume, "resume")
+        XCTAssertEqual(saved.hostKey, "trusted")
+        XCTAssertEqual(store.get(deviceKey(work, "654321"))?.hostKey, "new-key")
     }
 }

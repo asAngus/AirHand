@@ -47,6 +47,21 @@
     <string name="server_offline">未连接</string>
     <string name="server_connecting">正在连接服务器…</string>
     <string name="server_connected">已连接到服务器</string>
+    <string name="server_automatic">自动 · 优先在线服务器</string>
+    <string name="server_none_enabled">未启用中转服务器</string>
+    <string name="server_manage">管理服务器</string>
+    <string name="server_enabled">启用此服务器</string>
+    <string name="server_enabled_desc">Airhand 在前台时保持连接。</string>
+    <string name="server_disabled_desc">已暂停，保存的设备仍保留在手机上。</string>
+    <string name="server_import">导入配置</string>
+    <string name="server_export">复制导出 JSON</string>
+    <string name="server_exported">服务器 JSON 已复制</string>
+    <string name="server_import_hint">支持 Airhand JSON、桌面 config.toml，或每行一个 host:port。不会导出已学习证书和设备凭证。</string>
+    <string name="server_import_data">配置文本</string>
+    <string name="server_import_replace">替换当前服务器列表</string>
+    <string name="server_import_in_use">请先断开会话并停止共享屏幕，再替换服务器配置。</string>
+    <string name="server_import_invalid">没有识别到有效的服务器配置。</string>
+    <string name="server_imported">已导入 %1$d 个服务器和 %2$d 台设备</string>
 
     <!-- 远程页 -->
     <string name="connect_title">连接到设备</string>
@@ -99,6 +114,7 @@
     <string name="share_intro_body">对方在 Airhand 输入控制码即可查看屏幕，首次连接还需配对码。请只把这两个码告诉信任的人。</string>
     <string name="share_control_active">远程操作已开启，对方可以操作这台手机。</string>
     <string name="share_start">开始共享屏幕</string>
+    <string name="share_server_disabled">请先在设置中启用主服务器，再共享这台手机。</string>
     <string name="share_cancelled">已取消，没有开始共享</string>
     <string name="share_your_code">本机控制码</string>
     <string name="share_ready">等待对方连接</string>
@@ -195,10 +211,10 @@
     <string name="server_edit">编辑服务器</string>
     <string name="server_name">备注名（可选）</string>
     <string name="server_duplicate">已添加这个服务器地址</string>
-    <string name="server_multi_hint">在“远程”页切换服务器和设备列表，不影响已打开的会话。“共享本机”只使用主服务器。</string>
+    <string name="server_multi_hint">所有已启用服务器会同时保持连接，设备始终使用所属服务器。“共享本机”只使用主服务器。</string>
     <string name="server_in_use">请先断开此服务器上的会话或停止共享，再修改连接设置或移除服务器。</string>
     <string name="server_remove">移除服务器</string>
-    <string name="server_remove_text">移除 %1$s 和它的证书记录？重新添加同一地址后，已保存的设备会再次显示。</string>
+    <string name="server_remove_text">移除 %1$s 和它的证书记录？已保存的设备会保留，重新添加同一地址后可再次连接。</string>
     <string name="server_forget">忘掉已记住的证书</string>
     <string name="server_address">服务器地址</string>
     <string name="server_address_hint">中转服务器的 地址:端口，例如 relay.example.com:4433</string>

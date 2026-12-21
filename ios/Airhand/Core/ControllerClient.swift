@@ -99,7 +99,7 @@ final class ControllerClient {
         lock.lock()
         if disposed || _handle != 0 { lock.unlock(); return }
         let s = settings()
-        guard let relay = s.relay(address), !address.isEmpty else {
+        guard let relay = s.relay(address), relay.enabled, !address.isEmpty else {
             lock.unlock()
             setState(.disconnected(Problem(kind: "failed", detail: L.t("server_not_set"))), error: L.t("server_not_set"))
             return

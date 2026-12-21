@@ -159,12 +159,11 @@ final class RemoteSession {
     @ObservationIgnored private var grantOs = ""
     @ObservationIgnored var onClipboardFiles: ((Int64, [JSON]) -> Void)?
 
-    init(app: AppModel, code: String, forgetKey: Bool, pairing: String?, viewOnly: Bool,
+    init(app: AppModel, client: ControllerClient, code: String, forgetKey: Bool, pairing: String?, viewOnly: Bool,
          extensionSize: ExtensionResolution?) {
         requestedViewOnly = viewOnly
         self.extensionSize = extensionSize
         self.app = app
-        let client = app.controller
         self.client = client
         self.code = code
         self.pairing = pairing

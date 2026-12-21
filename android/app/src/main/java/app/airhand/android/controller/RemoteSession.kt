@@ -70,6 +70,7 @@ data class CursorState(
  */
 class RemoteSession(
     private val app: AirhandApp,
+    private val client: ControllerClient,
     val code: String,
     mode: Mode,
     /** 配对码（对方要求配对、或者对方的身份变了要重新配对时用户输入的），只用于这一次连接 */
@@ -102,7 +103,6 @@ class RemoteSession(
         data object Closed : Phase
     }
 
-    private val client = app.controller
     val server = client.address
     val deviceId = deviceKey(server, code)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)

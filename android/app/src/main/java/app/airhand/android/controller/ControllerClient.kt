@@ -54,6 +54,7 @@ class ControllerClient(private val settings: SettingsStore, val address: String)
     /** 与桌面和终端会话互不影响。即使页面重建，同一设备也只能有一个操作在途。 */
     suspend fun deviceAction(device: SavedDevice, action: DeviceAction): Problem? {
         if (!device.server.equals(address, ignoreCase = true)) return Problem("notConnected")
+        if (settings.value.relay(address)?.enabled != true) return Problem("notConnected")
         if (device.hostKey.isNullOrBlank()) return Problem("pairingRequired")
         val h = synchronized(lock) {
             if (handle == 0L || server.value != ServerState.Connected) return Problem("notConnected")
@@ -113,6 +114,10 @@ class ControllerClient(private val settings: SettingsStore, val address: String)
     private fun startLocked() {
         if (disposed || handle != 0L) return
         val s = settings.value.relay(address) ?: return
+        if (!s.enabled) {
+            _server.value = ServerState.Disconnected(Problem("notConnected"))
+            return
+        }
         val cfg = JSONObject()
             .put("server", s.server)
             .put("fingerprint", s.fingerprint)

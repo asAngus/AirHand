@@ -25,8 +25,9 @@ final class HostRunner {
 
     func start() {
         Native.initialize()
+        _ = IdentityStore.ensure()
         let s = AppSettings.load()
-        guard !s.server.trimmingCharacters(in: .whitespaces).isEmpty else {
+        guard s.primaryRelay.enabled, !s.server.trimmingCharacters(in: .whitespaces).isEmpty else {
             fail(L.t("share_ext_no_server"))
             return
         }

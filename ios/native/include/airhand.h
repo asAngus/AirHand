@@ -21,6 +21,8 @@ void ah_init(const char *filter, ah_log_fn log);
 int32_t ah_protocol_version(void);
 // 合法返回 NULL，否则返回原因
 char *ah_check_fingerprint(const char *fp);
+// 返回合并后的服务器清单 JSON，输入无效返回 NULL。
+char *ah_import_relays(const char *raw, const char *current, bool replace);
 void ah_string_free(char *s);
 void ah_bytes_free(uint8_t *p, size_t len);
 

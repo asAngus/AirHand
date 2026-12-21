@@ -91,6 +91,27 @@ final class DeviceStore {
         save()
     }
 
+    /// 导入只补充设备。已经保存的凭证、公钥、偏好和用户备注都不会被外部文件覆盖。
+    @discardableResult
+    func importDevices(_ imported: [ImportedDeviceTransfer]) -> Int {
+        var count = 0
+        for item in imported {
+            guard Relay.validAddress(item.server), let code = Code.parse(item.code) else { continue }
+            let id = deviceKey(item.server, code)
+            if let i = list.firstIndex(where: { $0.id == id }) {
+                if list[i].name.isEmpty { list[i].name = item.name }
+                if list[i].alias.isEmpty { list[i].alias = item.alias }
+                if list[i].hostOs.isEmpty { list[i].hostOs = item.hostOs }
+            } else {
+                list.append(SavedDevice(code: code, name: item.name, alias: item.alias, hostOs: item.hostOs,
+                                        hostKey: item.hostKey.isEmpty ? nil : item.hostKey, server: item.server))
+            }
+            count += 1
+        }
+        if count > 0 { save() }
+        return count
+    }
+
     private func sort() { list.sort { $0.lastConnected > $1.lastConnected } }
 
     private func save() {

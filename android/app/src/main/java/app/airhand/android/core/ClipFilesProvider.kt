@@ -66,8 +66,9 @@ class ClipFilesProvider : ContentProvider() {
         val file = Native.filesOpen(key, JSONArray(e.path).toString(), e.size, e.mtime)
         if (file == 0L) throw FileNotFoundException("the files on the remote clipboard are gone")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val sm = context!!.getSystemService(StorageManager::class.java)
-            return sm.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, Proxy(file, e.size), handler)
+            context?.getSystemService(StorageManager::class.java)?.let { sm ->
+                return sm.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, Proxy(file, e.size), handler)
+            }
         }
         // Android 7：管道，从头读到尾
         val (read, write) = ParcelFileDescriptor.createReliablePipe()

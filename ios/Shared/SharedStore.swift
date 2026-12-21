@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// App 和屏幕广播扩展共用的存储：都在 App Group 的共享目录里（没有 App Group 时退回 App 自己的目录，
@@ -65,11 +66,13 @@ struct AppSettings: Codable, Equatable {
     var server: String = BuildDefaults.server
     var route: RoutePolicy = .auto
     var fingerprint: String = BuildDefaults.fingerprint
+    var primaryRelayName = ""
+    var primaryRelayEnabled = true
     /// 第一次连上服务器时记下的证书指纹（指纹留空时）
     var trustServer: String? = nil
     var trustFp: String? = nil
     var relays: [Relay] = []
-    /// 远程页选中的额外服务器；空表示主服务器。
+    /// 手动选中的服务器地址，留空时优先选择在线服务器。
     var selectedServer = ""
     var deviceName: String = ""
     var preset: String = Preset.default.rawValue
@@ -104,11 +107,13 @@ struct AppSettings: Codable, Equatable {
         server = ((try? c.decode(String.self, forKey: .server)) ?? d.server).trimmingCharacters(in: .whitespacesAndNewlines)
         route = (try? c.decode(RoutePolicy.self, forKey: .route)) ?? d.route
         fingerprint = (try? c.decode(String.self, forKey: .fingerprint)) ?? d.fingerprint
+        primaryRelayName = (try? c.decode(String.self, forKey: .primaryRelayName)) ?? d.primaryRelayName
+        primaryRelayEnabled = (try? c.decode(Bool.self, forKey: .primaryRelayEnabled)) ?? d.primaryRelayEnabled
         trustServer = try? c.decode(String.self, forKey: .trustServer)
         trustFp = try? c.decode(String.self, forKey: .trustFp)
         relays = Relay.validated((try? c.decode([Relay].self, forKey: .relays)) ?? [], primary: server)
         let selected = try? c.decode(String.self, forKey: .selectedServer)
-        selectedServer = relays.first { $0.server == selected }?.server ?? ""
+        selectedServer = servers.first { $0.enabled && $0.server == selected }?.server ?? ""
         deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? d.deviceName
         preset = (try? c.decode(String.self, forKey: .preset)) ?? d.preset
         codec = (try? c.decode(String.self, forKey: .codec)) ?? d.codec
@@ -162,6 +167,14 @@ enum IdentityStore {
     static func save(_ key: String) {
         guard key.count == 64, load() == nil else { return }
         SharedStore.write(SharedStore.identityFile, File(key: key))
+    }
+
+    /// 多台中转会在前台同时启动。启动前只生成一次身份，避免每条连接各生成一个并竞态写盘。
+    static func ensure() -> String {
+        if let key = load() { return key }
+        let key = Curve25519.KeyAgreement.PrivateKey().rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        SharedStore.write(SharedStore.identityFile, File(key: key))
+        return load() ?? key
     }
 }
 

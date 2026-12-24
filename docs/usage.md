@@ -115,6 +115,7 @@ When installing for all users, the installer asks whether to install the **virtu
 
 - **Remote control with the monitor switched off**: many monitors (DisplayPort ones especially) disappear from Windows when switched off, leaving no desktop to capture. With the driver, whenever a controller is connected and no monitor is on the desktop (switched off, unplugged, or none at all), Airhand turns on a virtual display at the resolution of the monitor that was there; the controller's picture moves to it a few seconds later. It turns off again once a monitor is back, or 30 seconds after the last controller disconnects
 - **Physical display isolation**: an optional [privacy method](#privacy-mode). Local monitors lose their signal and the local keyboard and mouse stop working. The privacy screen doesn't need the virtual display driver
+- **[Multiple virtual displays](#multiple-virtual-displays)**: add monitors to a regular remote desktop, each with its own resolution, scale and position
 - **[Wireless second display](#wireless-second-display)**: adds a monitor for the controller without turning off this computer's displays
 
 On a computer with multiple GPUs, Airhand prefers a GPU that can encode AV1 in hardware, then HEVC, and lets the driver choose if neither works. On the host, go to **Settings → This device → Virtual display GPU** to pick a GPU, **Automatic** or **Driver default**. Airhand saves the choice automatically and applies it the next time the virtual display is enabled, without interrupting the current session or changing which GPU drives a physical monitor.
@@ -308,6 +309,8 @@ Uninstall the app in the system: the settings, saved devices and this phone's co
 
 Under **Connect to another device** on Home, choose **Remote desktop**, enter the other device's 6-digit control code (pasting `123 456` works), then click **Connect** or press Enter. To use this device as a second monitor, choose [Extend display](#wireless-second-display). For one window on Windows, choose [Remote app](#remote-app). For command-line access only, choose [Terminal](#remote-terminal). In the web console, **Recent connections** clears when you reload or close the page.
 
+In **My devices** or **Recent connections**, a green dot means the device is online on the selected relay. Gray means it's known to be offline. No dot means the status is unknown, for example if the relay is disconnected or the reconnect token is no longer valid. Viewing the list doesn't start a session. You can still select an offline device to connect automatically when it comes back.
+
 **View only**: choose this before connecting or click the eye in the remote desktop toolbar. Click again to resume control without disconnecting. On phones and tablets, use the session menu. You can watch the screen and remote pointer, listen to audio, change quality, select displays and go fullscreen. The session sends no keyboard, mouse, touch, shortcut or gamepad input. Clipboard and file sharing, microphone forwarding, privacy mode and wireless display extension are unavailable. Separate display windows and reconnects use the current mode.
 
 If you see “Host allows viewing only”, only the host can lift the restriction. Older hosts require reconnecting to switch modes. Linux Wayland may ask for local permission again when switching to control.
@@ -353,6 +356,8 @@ To change the host display, check **Also change the remote system resolution** a
 
 The checkbox resets for each connection. It requires a compatible Mac or Windows host and control of a single physical display. Stream quality controls remain available in view-only, privacy and extension modes and on older hosts.
 
+**RIV**: select **Quality & bandwidth → Codec → RIV** in the desktop or web console when connected to a Windows or Linux host. The option is disabled if either side lacks support. RIV favors lossless desktop updates and sends nothing for unchanged frames. It can encode a moving window separately, for example when watching a video next to a document. Detection is heuristic and the entire screen can switch to lossy video when the lossless update exceeds its budget. Lossless refers to the picture after scaling. On Windows x64, D3D11 + NVENC on the NVIDIA capture adapter tries AV1, HEVC and H.264 in that order, subject to decoder support. OpenH264 is available when the controller supports H.264. Without a shared video codec, the session stays lossless (`Lossless`), which may use more bandwidth and reduce frame rates during motion.
+
 **View style menu**: to see the whole desktop in a small window while receiving a high-resolution stream, choose **Original** under **Quality**, then **Fit window (keep stream resolution)**. All view styles respect the resolution cap under Quality.
 
 The desktop app remembers the view style and zoom level per device for both remote desktop and view-only sessions. The web console remembers them until you refresh or close the page. Remote apps and second displays don’t use this preference.
@@ -390,7 +395,9 @@ The mouse button in the toolbar (its icon follows the mode) picks how the mouse 
 
 While the pointer is locked, **hold Esc** (about a second) to free the mouse (in fullscreen the keyboard is locked, so a short Esc still goes to the remote computer, where games need it). In Auto mode it then won't lock by itself until your next click; in Game mode the mouse isn't sent to the remote computer until you click the picture again (a hint at the bottom says so), and that click only locks the pointer, it isn't sent, so nothing gets clicked in the game by accident. **Ctrl+Alt+Shift+M** switches Game mode on and off (off goes back to the mode you had before).
 
-**Software cursor (compatibility mode)** (in the mouse menu, off by default): if the pointer freezes or disappears in fullscreen but hovering and clicking still work, enable this in windowed mode before going fullscreen. Airhand draws the pointer locally without waiting for a video frame. This only changes how the pointer looks in Auto and Desktop modes, not where clicks land or when the pointer locks. The setting is saved on this computer and applies to the main window and popouts.
+**Fullscreen pointer on Windows**: to avoid a frozen or missing pointer on some graphics drivers, the Windows desktop client draws the pointer locally over the remote desktop, floating toolbar and menus in fullscreen. It restores the system pointer when you exit fullscreen. This happens automatically in Auto and Desktop modes, independently for the main window and each popout.
+
+Desktop clients respect explicit settings from earlier versions. To override the default, set `software_cursor = true` (always draw locally) or `false` (always use the system pointer) at the top level of `config.toml`. Remove the entry to restore automatic selection. Restart the client after editing.
 
 **Show my cursor when the picture has one** (in the mouse menu, on by default): a Windows host draws its cursor straight into the picture while a window is being dragged or resized. On: this computer's cursor stays visible and follows your hand with no delay, next to the (slightly slower) one in the picture. Off: only the one in the picture is shown. Either way the mouse keeps working by position and isn't locked. Not used in Game mode. Applies to all connections and is remembered on this computer.
 
@@ -403,6 +410,16 @@ Install Airhand for all users with the [virtual display driver](#virtual-display
 - Choose **Apply to virtual display**. In a desktop session you can do this before enabling [physical display isolation](#privacy-mode). The same settings apply when filling in for a missing monitor. This does not enable privacy, modify physical displays or change the privacy screen. Active virtual displays try to switch in place. A headless display may briefly disconnect to add a new size. **Airhand won’t remove an isolated display to resize it**: a size missing from the driver’s list takes effect next time you enable isolation in this session. Turning isolation off makes the local desktop visible again.
 - **Remembered per device**: the desktop app saves the resolution and Windows scale you choose when you click **Apply to virtual display** and restores them the next time you control that computer. Each controller keeps its own preferences. **Follow this screen** uses the current screen size. To reset, choose **Match host primary display** for both settings and apply. The web console remembers these choices until you refresh or close the page.
 - Viewers and controllers sharing a display cannot make changes. Automatic restore waits for exclusive control and doesn’t turn on privacy mode. A [wireless second display](#wireless-second-display) doesn’t use these desktop preferences. Choose its resolution before connecting; you can adjust Windows scale separately in the session.
+
+#### Multiple virtual displays
+
+Connect to a Windows **Remote desktop** from the **desktop app or web console**. Physical monitors can stay on and privacy mode isn’t required. The host needs the bundled MttVDD 26.12.3 or later. If you only see single-display settings, update the host and check that you installed the new [virtual display driver](#virtual-display).
+
+1. Choose **Virtual display → Add virtual display** on the toolbar. Select each display in the list to set its dimensions, Windows scale and position. For example, put a `1080 × 1920` portrait display to the right of a `2560 × 1440` display. You can add 1–4 displays, 320–8192 pixels per side, with a combined limit of 8192 × 4320 pixels.
+2. Choose **Apply layout**. Each display is attached to the outer edge of the desktop in list order. With no physical displays the first virtual one becomes primary. These are separate monitors on one Windows desktop, so you can drag windows between them. Use the [display menu](#multiple-displays) to switch, open separate windows or view up to four physical and virtual displays together.
+3. To remove one, select it, remove it and apply. **Remove all and use auto** clears the layout and restores the single-display behavior above. Displays are removed when control ends, with a grace period for reconnecting after a network outage. The layout is restored next time you control this device. The web console remembers it until you refresh the page.
+
+Adding or removing displays or introducing a new size may briefly pause video. For **physical display isolation**, apply the layout before enabling isolation. Changes that require restarting the driver wait until isolation ends; **ending isolation makes physical displays visible again**. Viewers, multiple controllers sharing the desktop and sessions using the privacy screen cannot change the layout. Remove manually added displays before using a wireless second display.
 
 ### Wireless second display
 
@@ -488,13 +505,14 @@ Other apps with camera access can also read these devices. Allow a few seconds f
 
 ### Microphone
 
-Send this computer's microphone to the remote computer: programs there (meetings, voice typing, voice messages) hear you when they record from its virtual microphone. Off by default and turned on per connection (the microphone button in the toolbar → **Send this computer's microphone**); it's only sent while you're viewing that connection. The browser asks for microphone access the first time (the desktop console doesn't).
+Send this device's microphone to the remote computer: programs there (meetings, voice typing, voice messages) hear you when they record from its virtual microphone. Forwarding is off by default, enabled per connection and only active while you're viewing that connection. On a computer, use the microphone button in the toolbar → **Send this computer's microphone**. The browser asks for microphone access the first time (the desktop console doesn't).
+
+On [Android phones and tablets](android.md#remote-screen) and [iPhone or iPad](ios.md#remote-screen), open **Media → Audio** in the session menu and allow microphone access when prompted. Backgrounding the app, switching to view only or losing the connection turns forwarding off. Mobile hosts cannot receive a forwarded microphone.
 
 - **Windows hosts** plug in **Airhand Microphone**, a virtual USB microphone that Windows drives with its own audio driver, through the same [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver as [gamepads](#gamepads) (the Airhand installer offers it; the microphone menu says so when the remote computer doesn't have it, and there's no need to restart Airhand after installing it). Nothing else to install, no administrator rights, no sound settings changed. It's plugged in when you first turn on forwarding and is ready about a second later (about 6 s the very first time on a computer, while Windows sets it up). Turning forwarding off or switching to another connection doesn't unplug it, so a meeting app that chose it doesn't switch to the remote computer's own microphone: it just records silence. It's unplugged when you disconnect (30 s after a dropped connection that doesn't come back)
 - In programs on the remote computer, choose "Microphone (Airhand Microphone)" as the recording device, or make it the default under Sound settings → Input there, so programs that use the default microphone (such as Windows voice typing, Win+H) hear you directly. Windows remembers it, so the choice sticks the next time it's plugged in
-- Only one controller at a time: another controller sees "Another controller is using the remote microphone" and takes over when that one stops
+- Only one controller at a time. Desktop and web consoles can wait to take over when the other controller stops. On mobile, turn forwarding on once the microphone is free.
 - **macOS 14.2+ and Linux with PipeWire** publish **Airhand Microphone** when forwarding starts. Choose it as the input in the remote app. macOS may ask for permission for that app to record system audio. Turning forwarding off or disconnecting removes the device. PipeWire also removes it when Airhand exits. After a forced quit on Mac, reopening Airhand or choosing **Uninstall Airhand…** cleans up any leftover device and tap.
-- Android hosts and the native Android controller do not yet support microphone forwarding.
 
 ### Privacy mode
 

@@ -14,15 +14,19 @@ import type {
   Command,
   ConnectOptions,
   DeviceFiles,
+  DevicePresence,
   FileEntry,
   FileError,
   Problem,
+  ResumeToken,
+  SavedDevice,
   ServerEndpointState,
   ServerState,
   SessionEvent,
   SessionInfo,
   TunnelRuleStatus,
 } from "./api";
+import { validControlCode } from "./connection-form";
 import { FILE_ERRORS, type LocalFiles } from "./files";
 
 /** 读文件时抛出来的东西变成 FileError（不认识的当作读不了） */
@@ -35,6 +39,7 @@ import type { Area, EnhanceLevel } from "./enhance";
 import ConsoleWorker from "./console-worker?worker";
 import type { FromViewWorker, ToViewWorker } from "./view-worker";
 import ViewWorker from "./view-worker?worker";
+import { rivBackend } from "./riv-module";
 
 /** 仅桌面版主窗口，坐标相对 WebView 的宽高。 */
 export interface VideoRect { x: number; y: number; w: number; h: number }
@@ -53,7 +58,9 @@ export interface ViewOutput {
   /** 光标包（见 media.ts） */
   cursor(pkt: Uint8Array): void;
   /** 本机实际解不了这种格式 */
-  undecodable(codec: Codec): void;
+  undecodable(codec: Codec, rivVideo?: Codec): void;
+  /** 实际播放的 Worker 探测到的格式，用来协商 RIV 视频层。 */
+  rivDecoders(codecs: Codec[]): void;
   /** 解出了画面（之前的解码问题没了） */
   recovered(): void;
   /** 约每秒一次：平均解码耗时、音画同步 */
@@ -91,6 +98,7 @@ type Incoming =
   | { type: "event"; ch: number; event: SessionEvent }
   | { type: "nativeVideo"; ch: number; generation: number; status: NativeVideoStatus }
   | { type: "hostOnline"; code: number; server?: string }
+  | { type: "devicePresence"; generation: number; online: number[]; offline: number[] }
   /** 被控端要这里复制的文件（见 files.ts）：列出目录 */
   | { type: "fileList"; source?: number; req: number; path: string[] }
   /** 读一块（二进制地答 `3 | req | 错误 | 数据`） */
@@ -110,6 +118,13 @@ interface Pending {
   resolve: (v: unknown) => void;
   reject: (e: Problem) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+interface DeviceWatch {
+  server: string;
+  devices: { code: number; resume: ResumeToken }[];
+  update: (presence: DevicePresence) => void;
+  generation?: number;
 }
 
 /** 会话的一次连接（connect 时选的 ch） */
@@ -147,6 +162,8 @@ export class ConsoleLink {
   private servers: ServerEndpointState[] = [];
   private serversListeners = new Set<(s: ServerEndpointState[]) => void>();
   private onlineListeners = new Set<(code: number, server?: string) => void>();
+  private deviceWatches = new Map<string, DeviceWatch>();
+  private watchGeneration = 0;
   /** 到控制端服务的往返时间（毫秒，平滑后） */
   private rtt: number | null = null;
   /** 这里复制的文件（最新的在后面，见 files.ts） */
@@ -162,6 +179,11 @@ export class ConsoleLink {
     this.url = url;
     this.worker = new ConsoleWorker();
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => this.onWorker(e.data);
+    void rivBackend.then((backend) => {
+      if (!backend || this.disposed) return;
+      try { this.post({ t: "riv", backend }); }
+      catch (error) { console.warn("can't share RIV decoder with Worker", error); }
+    });
     void this.open();
     this.pingTimer = setInterval(() => void this.ping(), PING_MS);
   }
@@ -177,6 +199,7 @@ export class ConsoleLink {
     this.onlineListeners.clear();
     this.worker.terminate();
     this.onClose();
+    this.deviceWatches.clear();
   }
 
   // ───────────────────────── 连接 ─────────────────────────
@@ -258,12 +281,22 @@ export class ConsoleLink {
   }
 
   private setStatus(s: ServerState) {
+    const wasConnected = this.status.state === "connected";
     this.status = s;
+    if (!this.servers.length && wasConnected !== (s.state === "connected")) {
+      for (const watch of this.deviceWatches.values()) this.refreshDeviceWatch(watch);
+    }
     for (const l of this.statusListeners) l(s);
   }
 
   private setServers(states: ServerEndpointState[]) {
+    const previous = this.servers;
     this.servers = states;
+    for (const watch of this.deviceWatches.values()) {
+      const active = (list: ServerEndpointState[]) =>
+        list.some((s) => s.server === watch.server && s.state.state === "connected");
+      if (!previous.length || active(previous) !== active(states)) this.refreshDeviceWatch(watch);
+    }
     for (const l of this.serversListeners) l(states);
   }
 
@@ -304,8 +337,11 @@ export class ConsoleLink {
       case "size":
         this.views.get(m.id)?.size(m.stream, m.w, m.h, m.firstSeq);
         return;
+      case "rivDecoders":
+        this.views.get(m.id)?.rivDecoders(m.codecs);
+        return;
       case "undecodable":
-        this.views.get(m.id)?.undecodable(m.codec);
+        this.views.get(m.id)?.undecodable(m.codec, m.rivVideo);
         return;
       case "recovered":
         this.views.get(m.id)?.recovered();
@@ -367,6 +403,19 @@ export class ConsoleLink {
       case "hostOnline":
         for (const l of this.onlineListeners) l(msg.code, msg.server);
         return;
+      case "devicePresence": {
+        const watch = Array.from(this.deviceWatches.values()).find((w) => w.generation === msg.generation);
+        if (!watch || watch.generation === undefined
+          || !Array.isArray(msg.online) || !Array.isArray(msg.offline)) return;
+        const online = new Set(msg.online);
+        const offline = new Set(msg.offline);
+        const presence = new Map<string, boolean>();
+        for (const { code } of watch.devices) {
+          if (online.has(code) !== offline.has(code)) presence.set(String(code), online.has(code));
+        }
+        watch.update(presence);
+        return;
+      }
       case "fileList":
         void this.answerList(msg.req, msg.path, msg.source);
         return;
@@ -462,6 +511,66 @@ export class ConsoleLink {
   onHostOnline(cb: (code: number, server?: string) => void): () => void {
     this.onlineListeners.add(cb);
     return () => void this.onlineListeners.delete(cb);
+  }
+
+  watchDevices(server: string, saved: readonly SavedDevice[], update: (presence: DevicePresence) => void) {
+    const devices: DeviceWatch["devices"] = [];
+    const seen = new Set<string>();
+    for (const { server: address, code, resume } of saved) {
+      if (!server || address !== server || !validControlCode(code) || seen.has(code)
+        || !Array.isArray(resume) || resume.length !== 16
+        || !resume.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) continue;
+      seen.add(code);
+      devices.push({ code: Number(code), resume });
+      if (devices.length === 128) break;
+    }
+    const watch = { server, devices, update };
+    const previous = this.deviceWatches.get(server);
+    if (previous) this.stopDeviceWatch(previous);
+    this.deviceWatches.set(server, watch);
+    this.refreshDeviceWatch(watch);
+    return () => {
+      if (this.deviceWatches.get(server) !== watch) return;
+      this.deviceWatches.delete(server);
+      this.stopDeviceWatch(watch);
+    };
+  }
+
+  private nextWatchGeneration() {
+    this.watchGeneration = (this.watchGeneration + 1) >>> 0;
+    return this.watchGeneration;
+  }
+
+  private stopDeviceWatch(watch: DeviceWatch) {
+    if (this.connected && watch.generation !== undefined) {
+      this.post({ t: "send", text: JSON.stringify({
+        cmd: "watchDevices", server: watch.server, generation: this.nextWatchGeneration(), devices: [],
+      }) });
+    }
+    watch.generation = undefined;
+  }
+
+  private refreshDeviceWatch(watch: DeviceWatch) {
+    this.stopDeviceWatch(watch);
+    watch.update(new Map());
+    if (!watch.devices.length || !this.connected) return;
+    const { server, devices } = watch;
+    const subscribe = () => {
+      const generation = this.nextWatchGeneration();
+      watch.generation = generation;
+      this.post({ t: "send", text: JSON.stringify({ cmd: "watchDevices", server, generation, devices }) });
+    };
+    // 只给本连接已确认的中转发送它自己的设备凭证。同一条 WebSocket 可以有多条订阅。
+    if (this.servers.length) {
+      if (this.servers.some((s) => s.server === server && s.state.state === "connected")) subscribe();
+      return;
+    }
+    // 单中转旧后端没有端点列表，用不跨连接重试的 appInfo 核实目标。
+    if (this.status.state !== "connected") return;
+    void this.call<AppInfo>("appInfo").then((info) => {
+      if (this.deviceWatches.get(server) === watch && info.server === server && !this.servers.length &&
+          this.status.state === "connected" && watch.generation === undefined) subscribe();
+    }).catch(() => { /* 重连后重新核实 */ });
   }
 
   view(canvas: HTMLCanvasElement, out: ViewOutput): MediaView {

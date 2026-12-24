@@ -437,6 +437,7 @@ mod tests {
                 max_short: 1080,
                 adaptive: true,
                 codec: airhand_proto::session::Codec::H264,
+                riv_video_mask: 0,
                 draw_cursor: false,
                 video_paused: false,
             },

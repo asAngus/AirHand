@@ -1,8 +1,8 @@
-import { useEffect, useEffectEvent, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import {
   forgetDevice, openSession, openTerminal, openTunnel, renameDevice, resetDraft, restoreDevice, setAutoHostMute, setAutoPrivacy,
 } from "../lib/actions";
-import { api, type DeviceFiles, type SavedDevice } from "../lib/api";
+import { api, type DeviceFiles, type DevicePresence, type SavedDevice } from "../lib/api";
 import { bestCodec } from "../lib/codec";
 import { devicePlatform, deviceTitle, devicesOnRelays, fmtCode, matchDevice, relativeTime, sameDevice, type DeviceId } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
@@ -30,7 +30,22 @@ export function DeviceList() {
   const web = api.kind === "web";
   const servers = useStore((s) => s.servers);
   const onlyServer = useStore((s) => web ? s.selectedServer : undefined);
-  const devices = devicesOnRelays(useStore((s) => s.devices), servers, onlyServer);
+  const allDevices = useStore((s) => s.devices);
+  const devices = devicesOnRelays(allDevices, servers, onlyServer);
+  const savingServers = useStore((s) => s.savingServers);
+  // 一个桌面控制台连接可能同时承载多个中转。控制码只在所属中转内唯一。
+  const [presence, setPresence] = useState<Map<string, DevicePresence>>(() => new Map());
+  useLayoutEffect(() => {
+    setPresence(new Map());
+    if (savingServers) return;
+    const subscriptions = servers.map(({ link, server, status }) => {
+      if (!link || !server || status.state !== "connected" || (onlyServer !== undefined && onlyServer !== server)) return;
+      return link.watchDevices(server, allDevices, (snapshot) => {
+        setPresence((prev) => new Map(prev).set(server, snapshot));
+      });
+    });
+    return () => { for (const stop of subscriptions) stop?.(); };
+  }, [servers, onlyServer, allDevices, savingServers]);
   const saved = useStore((s) => s.devicesSaved);
   const saveFailed = useStore((s) => s.devicesSaveFailed);
   const sessions = useStore((s) => s.sessions);
@@ -67,7 +82,7 @@ export function DeviceList() {
           target?.link !== relay.link || target.status.state !== "connected" ||
           !current.devices.some((item) => sameDevice(item, d) && item.hostKey === d.hostKey)) return;
       const result = await sendToDevice(d, batch, relay.link, current.sessions.filter(isDesktop),
-        d.quality ?? presetSettings(preset, codec), current.route);
+        d.quality ?? presetSettings(preset, codec ?? "h264"), current.route);
       setNotice(deviceTitle(d) + " · " + t(`devices.transfer.${result}`));
     } catch (err) {
       setNotice(deviceTitle(d) + " · " + errorText(err));
@@ -156,7 +171,7 @@ export function DeviceList() {
       {shown.length > 0 ? (
         <ul className="device-grid" role="list">
           {shown.map(({ device: d, relay }) => (
-            <DeviceItem key={`${d.server}/${d.code}`} device={d}
+            <DeviceItem key={`${d.server}/${d.code}`} device={d} videoReady={!!codec} online={presence.get(d.server)?.get(d.code)}
               serverName={!web && servers.length > 1 ? relay.name || d.server : undefined}
               session={desktops.find((s) => sameDevice(s, d))}
               disabled={baseBusy || relay.status.state !== "connected"}
@@ -167,7 +182,7 @@ export function DeviceList() {
               onClipboard={() => void send(d, "clipboard")}
               onOpen={(openMode) => openMode === "terminal" ? void openTerminal(d.code, { server: d.server })
                 : openMode === "tunnel" ? void openTunnel(d.code, { server: d.server })
-                : void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode: openMode, server: d.server })}
+                : codec && void openSession(d.code, d.quality ?? presetSettings(preset, codec), { mode: openMode, server: d.server })}
               onForget={() => {
                 forgetDevice(d);
                 setRemoved(d);
@@ -197,7 +212,7 @@ export function DeviceList() {
   );
 }
 
-function DeviceItem({ device, serverName, session, disabled, canSend, highlighted, hover, onFiles, onClipboard, onOpen, onForget }: {
+function DeviceItem({ device, serverName, online, videoReady, session, disabled, canSend, highlighted, hover, onFiles, onClipboard, onOpen, onForget }: {
   canSend: boolean;
   highlighted: boolean;
   hover: (on: boolean) => void;
@@ -205,8 +220,10 @@ function DeviceItem({ device, serverName, session, disabled, canSend, highlighte
   onClipboard: () => void;
   device: SavedDevice;
   serverName?: string;
+  online?: boolean;
   session?: RemoteSession;
   disabled: boolean;
+  videoReady: boolean;
   onOpen: (mode: Draft["mode"]) => void;
   onForget: () => void;
 }) {
@@ -238,12 +255,17 @@ function DeviceItem({ device, serverName, session, disabled, canSend, highlighte
     : relativeTime(device.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
   const quality = !session && device.quality && (preset ? presetName(preset) : t("connect.customQuality"));
   const subtitle = [status, quality].filter(Boolean).join(" · ");
+  const presenceLabel = !session && online !== undefined ? t(online ? "devices.online" : "devices.offline") : undefined;
   const detail = [
-    t("connect.desktop"), title, device.name !== title && device.name, serverName, device.os, code !== title && code, subtitle,
+    t("connect.desktop"), title, presenceLabel, device.name !== title && device.name, serverName, device.os, code !== title && code, subtitle,
   ].filter(Boolean).join(" · ");
   const meta = (
     <span className="device-sub">
-      {session && <span className={`dot ${session.state}`} />}
+      {session ? (
+        <span className={`dot ${session.state}`} aria-hidden="true" />
+      ) : presenceLabel && (
+        <span className={`dot ${online ? "online" : "offline"}`} role="img" aria-label={presenceLabel} title={presenceLabel} />
+      )}
       {!session && windowsOrMac && device.autoPrivacy && (
         <span className="device-pref-icon" title={t("devices.autoPrivacy")}>
           <IconShield size={14} /><span className="visually-hidden">{t("devices.autoPrivacy")}</span>
@@ -326,7 +348,7 @@ function DeviceItem({ device, serverName, session, disabled, canSend, highlighte
         <div className="device-main">{summary}</div>
       ) : (
         <button type="button" className="device-main device-open" title={detail}
-          disabled={disabled && (!session || session.state === "closed")} onClick={open("desktop")}
+          disabled={(disabled || !videoReady) && (!session || session.state === "closed")} onClick={open("desktop")}
           onKeyDown={(e) => {
             if (api.kind !== "desktop" || !canSend || e.repeat || e.nativeEvent.isComposing || e.altKey || e.shiftKey ||
                 !(e.ctrlKey || e.metaKey) || e.code !== "KeyV") return;
@@ -355,7 +377,7 @@ function DeviceItem({ device, serverName, session, disabled, canSend, highlighte
       {expanded && (
         <div className="device-actions" ref={actions}>
           <div className="device-modes" role="group" aria-label={t("connect.mode")}>
-            <button type="button" disabled={disabled} onClick={open("viewOnly")} title={t("connect.viewOnlyTip")}>
+            <button type="button" disabled={disabled || !videoReady} onClick={open("viewOnly")} title={t("connect.viewOnlyTip")}>
               <IconEye size={17} />{t("connect.viewOnly")}
             </button>
             {isComputer && (
@@ -364,12 +386,12 @@ function DeviceItem({ device, serverName, session, disabled, canSend, highlighte
               </button>
             )}
             {windowsOrMac && (
-              <button type="button" disabled={disabled} onClick={open("extension")}>
+              <button type="button" disabled={disabled || !videoReady} onClick={open("extension")}>
                 <IconExtension size={17} />{t("connect.extension")}
               </button>
             )}
             {platform === "windows" && (
-              <button type="button" disabled={disabled} onClick={open("application")} title={t("apps.choose")}>
+              <button type="button" disabled={disabled || !videoReady} onClick={open("application")} title={t("apps.choose")}>
                 <IconAppWindow size={17} />{t("connect.application")}
               </button>
             )}

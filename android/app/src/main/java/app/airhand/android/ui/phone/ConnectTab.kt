@@ -196,7 +196,10 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
             ServerState.Connecting -> Unit
         }
     }
-    val pendingByServer = clients.mapValues { (_, c) -> key(c) { c.pendingActions.collectAsState().value } }
+    val pendingByServer = clients.mapKeys { it.key.lowercase() }
+        .mapValues { (_, c) -> key(c) { c.pendingActions.collectAsState().value } }
+    val presenceByServer = clients.mapKeys { it.key.lowercase() }
+        .mapValues { (_, c) -> key(c) { c.devicePresence.collectAsState().value } }
     val devices = app.devices.flow.collectAsState().value
     val session by app.session.collectAsState()
     val phase = key(session) { session?.phase?.collectAsState()?.value }
@@ -608,8 +611,9 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
             DeviceRow(
                 d,
                 os = os,
+                online = presenceByServer[d.server.lowercase()]?.get(d.code),
                 connecting = devicePhase is RemoteSession.Phase.Connecting || terminalPhase is RemoteSession.Phase.Connecting,
-                actionPending = d.code in pendingByServer[d.server].orEmpty(),
+                actionPending = d.code in pendingByServer[d.server.lowercase()].orEmpty(),
                 waiting = devicePhase is RemoteSession.Phase.WaitingHost || terminalPhase is RemoteSession.Phase.WaitingHost,
                 error = if (errorCode == d.code && errorServer.equals(d.server, true) &&
                     (code != d.code || !address.equals(d.server, true))) visibleError else null,
@@ -997,6 +1001,7 @@ private fun DeviceRow(
     d: SavedDevice,
     os: OsKind,
     serverLabel: String,
+    online: Boolean?,
     connecting: Boolean,
     actionPending: Boolean,
     waiting: Boolean,
@@ -1031,7 +1036,7 @@ private fun DeviceRow(
                 .padding(start = 12.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            OsAvatar(d.hostOs, 40.dp)
+            OsAvatar(d.hostOs, 40.dp, online = if (waiting || connecting) null else online)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)

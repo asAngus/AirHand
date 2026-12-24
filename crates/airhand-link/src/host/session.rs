@@ -199,6 +199,7 @@ pub enum Request {
         generation: u32,
         request: u32,
     },
+    VirtualLayout(Vec<airhand_proto::session::VirtualMonitor>),
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
     /// 端口映射转发请求：会话自己处理（[`super::tunnel`]），不会到平台
@@ -994,6 +995,7 @@ mod tests {
                 generation: 1,
                 request: 1,
             },
+            ControllerMsg::VirtualLayout(vec![]),
             ControllerMsg::Mic { enabled: true },
             ControllerMsg::Camera { generation: 1 },
             ControllerMsg::Annotate {

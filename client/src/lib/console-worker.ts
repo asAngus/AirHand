@@ -18,11 +18,15 @@ import * as media from "./media";
 import { MicEncoder } from "./mic-encoder";
 import { VideoPlayer } from "./video";
 import type { PortFromView, PortToView } from "./view-worker";
+import { installRiv } from "./riv";
+import { supportedWebDecoders } from "./codec";
+import type { RivBackend } from "./riv-module";
 
 declare const self: DedicatedWorkerGlobalScope;
 
 /** 主线程 → Worker */
 export type ToWorker =
+  | { t: "riv"; backend: RivBackend }
   /** 连接控制端服务（断了之后由主线程决定什么时候重连） */
   | { t: "open"; url: string }
   /** 断开（主线程等回复超时了）：之后和断线一样处理 */
@@ -71,7 +75,8 @@ export type FromWorker =
   | { t: "cursor"; id: number; pkt: Uint8Array }
   /** 第 stream 路画面的大小变了 */
   | { t: "size"; id: number; stream: number; w: number; h: number; firstSeq?: number }
-  | { t: "undecodable"; id: number; codec: Codec }
+  | { t: "rivDecoders"; id: number; codecs: Codec[] }
+  | { t: "undecodable"; id: number; codec: Codec; rivVideo?: Codec }
   | { t: "recovered"; id: number }
   | { t: "screenOutput"; id: number; generation: number; state: CameraState }
   /** 约每秒一次：平均解码耗时（最慢的一路）、音画同步 */
@@ -171,7 +176,7 @@ class View {
       ctx: canvas.getContext("2d", { alpha: false, desynchronized: true })!,
       sync: this.sync,
       requestKeyframe: () => this.requestKeyframe(stream),
-      unsupported: (codec) => post({ t: "undecodable", id, codec }),
+      unsupported: (codec, rivVideo) => post({ t: "undecodable", id, codec, rivVideo }),
       recovered: () => post({ t: "recovered", id }),
       resized: (w, h) => post({ t: "size", id, stream, w, h, firstSeq }),
       presented: () => {
@@ -228,6 +233,13 @@ class View {
 let ws: WebSocket | null = null;
 const views = new Map<number, View>();
 const chans = new Map<number, Chan>();
+let riv: RivBackend | null = null;
+
+async function reportRivDecoders(id: number) {
+  const codecs = await supportedWebDecoders();
+  if (riv && !codecs.includes("riv")) codecs.push("riv");
+  if (views.get(id)?.port === null) post({ t: "rivDecoders", id, codecs });
+}
 
 // 仅开发模式：方便用 DevTools / 自动化脚本查看画面的状态（例如 scripts/measure-avsync.mjs），和页面的 __airhand 一样
 if (import.meta.env.DEV) Object.assign(self, { __airhand: { views } });
@@ -386,6 +398,14 @@ function unbind(ch: number) {
 self.onmessage = (e: MessageEvent<ToWorker>) => {
   const m = e.data;
   switch (m.t) {
+    case "riv":
+      riv = m.backend;
+      installRiv(m.backend);
+      for (const view of views.values()) {
+        if (view.port) view.port.postMessage({ t: "riv", backend: m.backend } satisfies PortToView);
+        else void reportRivDecoders(view.id);
+      }
+      return;
     case "open":
       open(m.url);
       return;
@@ -401,9 +421,12 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
       return;
     case "view":
       views.set(m.id, new View(m.id, m.canvas));
+      // 在实际解码的 Worker 内确认硬解能力，不能用 Metal 或主线程的探测结果代替。
+      void reportRivDecoders(m.id);
       return;
     case "viewPort":
       views.set(m.id, new View(m.id, m.port));
+      if (riv) m.port.postMessage({ t: "riv", backend: riv } satisfies PortToView);
       return;
     case "bind":
       bind(m.ch, m.id);

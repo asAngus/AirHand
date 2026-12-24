@@ -199,12 +199,14 @@ class AirhandApp : Application() {
 
     private fun selectedController(): ControllerClient {
         val address = settings.value.selectedRelay.server
-        return controllers.getOrPut(address) { ControllerClient(settings, address) }
+        return controllers.getOrPut(address) { ControllerClient(settings, address, devices) }
     }
 
     /** 同一个地址始终复用一条连接，设备卡片可直接使用自己的服务器。 */
     fun controllerFor(address: String): ControllerClient = controllers.getOrPut(address) {
-        ControllerClient(settings, address).also { if (foreground && settings.value.relay(address)?.enabled == true) it.setForeground(true) }
+        ControllerClient(settings, address, devices).also {
+            if (foreground && settings.value.relay(address)?.enabled == true) it.setForeground(true)
+        }
     }
 
     private fun syncForegroundControllers() {

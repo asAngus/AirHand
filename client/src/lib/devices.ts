@@ -73,6 +73,7 @@ export function remember(
     autoHostMute: old?.autoHostMute ?? false,
     viewStyle: old?.viewStyle ?? null,
     virtualDisplay: old?.virtualDisplay ?? null,
+    virtualLayout: old?.virtualLayout,
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
   };
@@ -82,7 +83,7 @@ export function remember(
 /** 更新设备名或会话偏好（列表里没有就什么也不变） */
 type DevicePatch = Partial<Pick<SavedDevice,
   "alias" | "quality" | "mouse" | "swapCtrlCommand" | "systemKeys" | "privacy" |
-  "autoPrivacy" | "autoHostMute" | "viewStyle" | "virtualDisplay"
+  "autoPrivacy" | "autoHostMute" | "viewStyle" | "virtualDisplay" | "virtualLayout"
 >>;
 const exactId = (id: DeviceId | string, server?: string | null): DeviceId | null =>
   typeof id !== "string" ? id : server == null ? null : { code: id, server };

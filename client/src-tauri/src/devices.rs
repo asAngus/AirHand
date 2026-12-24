@@ -30,7 +30,10 @@
 //!
 //! 手动添加时 `code` 写 6 位数字在所有平台上都可以。
 
-use airhand_proto::session::{Codec, QualitySettings, VirtualDisplaySettings};
+use airhand_proto::handshake::ExtensionPosition;
+use airhand_proto::session::{
+    Codec, QualitySettings, VirtualDisplaySettings, VirtualMonitor, valid_virtual_layout,
+};
 use airhand_proto::signal::ResumeToken;
 use anyhow::Result;
 use base64::Engine;
@@ -98,6 +101,8 @@ pub struct Device {
     /// 普通桌面的虚拟屏请求。Windows 读回的实际值、扩展屏的握手尺寸都不保存在这里。
     #[serde(default)]
     pub virtual_display: Option<VirtualDisplaySettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_layout: Vec<VirtualMonitor>,
 }
 
 /// 本地显示方式，默认的适应窗口不写。固定倍率只接受显示方式菜单中的档位。
@@ -166,6 +171,9 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         d.server = d.server.as_deref().map(clip).filter(|s| !s.is_empty());
         d.view_style = d.view_style.filter(ViewStyle::valid);
         d.virtual_display = d.virtual_display.filter(custom_display);
+        if !valid_virtual_layout(&d.virtual_layout) {
+            d.virtual_layout.clear();
+        }
     }
     list.sort_by_key(|d| std::cmp::Reverse(d.last_used));
     let mut seen = std::collections::HashSet::new();
@@ -263,6 +271,10 @@ fn from_table(t: &Table) -> Option<Device> {
         auto_host_mute: t.get("auto_host_mute").and_then(Item::as_bool) == Some(true),
         view_style: t.get("view_style").and_then(view_style_from),
         virtual_display: t.get("virtual_display").and_then(virtual_display_from),
+        virtual_layout: t
+            .get("virtual_layout")
+            .and_then(layout_from)
+            .unwrap_or_default(),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
 }
@@ -279,8 +291,36 @@ fn view_style_from(item: &Item) -> Option<ViewStyle> {
     }
 }
 
+fn layout_from(item: &Item) -> Option<Vec<VirtualMonitor>> {
+    let list = item.as_array()?;
+    if list.len() > airhand_proto::MAX_STREAMS as usize {
+        return None;
+    }
+    let monitors = list
+        .iter()
+        .map(|v| {
+            let t = v.as_inline_table()?;
+            let position = match t.get("position")?.as_str()? {
+                "right" => ExtensionPosition::Right,
+                "left" => ExtensionPosition::Left,
+                "above" => ExtensionPosition::Above,
+                "below" => ExtensionPosition::Below,
+                _ => return None,
+            };
+            Some(VirtualMonitor {
+                settings: display_settings(t)?,
+                position,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    valid_virtual_layout(&monitors).then_some(monitors)
+}
+
 fn virtual_display_from(item: &Item) -> Option<VirtualDisplaySettings> {
-    let t = item.as_table_like()?;
+    display_settings(item.as_table_like()?)
+}
+
+fn display_settings(t: &dyn toml_edit::TableLike) -> Option<VirtualDisplaySettings> {
     Some(VirtualDisplaySettings {
         width: u32::try_from(t.get("width")?.as_integer()?).ok()?,
         height: u32::try_from(t.get("height")?.as_integer()?).ok()?,
@@ -307,6 +347,7 @@ fn quality_from(item: &Item) -> Option<QualitySettings> {
         // 画不画光标跟着鼠标模式走（上面的 `mouse`），不算画质
         draw_cursor: false,
         video_paused: false,
+        riv_video_mask: 0,
     })
 }
 
@@ -415,13 +456,31 @@ pub fn to_table(d: &Device) -> Option<Table> {
         }
         t["view_style"] = toml_edit::value(it);
     }
-    if let Some(s) = d.virtual_display.filter(custom_display) {
+    let display_table = |s: VirtualDisplaySettings| {
         let mut it = InlineTable::new();
         it.insert("width", i64::from(s.width).into());
         it.insert("height", i64::from(s.height).into());
         it.insert("follow", s.follow.into());
         it.insert("scale", i64::from(s.scale).into());
-        t["virtual_display"] = toml_edit::value(it);
+        it
+    };
+    if let Some(s) = d.virtual_display.filter(custom_display) {
+        t["virtual_display"] = toml_edit::value(display_table(s));
+    }
+    if !d.virtual_layout.is_empty() && valid_virtual_layout(&d.virtual_layout) {
+        let mut list = toml_edit::Array::new();
+        for monitor in &d.virtual_layout {
+            let mut it = display_table(monitor.settings);
+            let side = match monitor.position {
+                ExtensionPosition::Right => "right",
+                ExtensionPosition::Left => "left",
+                ExtensionPosition::Above => "above",
+                ExtensionPosition::Below => "below",
+            };
+            it.insert("position", side.into());
+            list.push(it);
+        }
+        t["virtual_layout"] = toml_edit::value(list);
     }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
@@ -516,6 +575,7 @@ mod tests {
                 codec: Codec::H265,
                 draw_cursor: false,
                 video_paused: false,
+                riv_video_mask: 0,
             }),
             mouse: Some("game".into()),
             system_keys: None,
@@ -525,6 +585,7 @@ mod tests {
             auto_privacy: true,
             auto_host_mute: true,
             view_style: Some(ViewStyle::Native { percent: 150 }),
+            virtual_layout: vec![],
             virtual_display: Some(VirtualDisplaySettings {
                 width: 2560,
                 height: 1440,
@@ -533,6 +594,43 @@ mod tests {
             }),
             host_key: Some("ab".repeat(32)),
         }
+    }
+
+    #[test]
+    fn virtual_layout_is_persisted_or_rejected_as_a_whole() {
+        let mut d = device("482913", 1_762_597_230_000);
+        let a = VirtualMonitor {
+            settings: d.virtual_display.unwrap(),
+            position: ExtensionPosition::Left,
+        };
+        let b = VirtualMonitor {
+            settings: VirtualDisplaySettings {
+                width: 1080,
+                height: 1920,
+                ..a.settings
+            },
+            position: ExtensionPosition::Above,
+        };
+        d.virtual_layout = vec![a, b];
+        let text = to_table(&d).unwrap().to_string();
+        let parse =
+            |s: &str| from_table(s.parse::<toml_edit::DocumentMut>().unwrap().as_table()).unwrap();
+        assert_eq!(parse(&text), d);
+        assert_eq!(
+            serde_json::to_value(&d).unwrap()["virtualLayout"][1]["position"],
+            "above"
+        );
+        assert!(
+            parse(&text.replace("above", "bad"))
+                .virtual_layout
+                .is_empty()
+        );
+        d.virtual_layout.push(VirtualMonitor {
+            settings: Default::default(),
+            ..b
+        });
+        assert!(!to_table(&d).unwrap().contains_key("virtual_layout"));
+        assert!(normalize(vec![d])[0].virtual_layout.is_empty());
     }
 
     #[test]

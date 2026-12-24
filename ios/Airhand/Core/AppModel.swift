@@ -24,7 +24,7 @@ final class AppModel {
     let games: GameStore
     /// 检查更新（见 Updater.swift）
     let updater = Updater()
-    private var controllers: [String: ControllerClient] = [:]
+    @ObservationIgnored private var controllers: [String: ControllerClient] = [:]
     @ObservationIgnored private var foreground = false
 
     /// 当前的远程会话（同一时间一个，和 Android 一样）
@@ -95,6 +95,10 @@ final class AppModel {
             controllers[relay.server] = Self.makeController(relay.server)
         }
         hostLive = HostLive.load()
+        devices.onChange = { [weak self] list in
+            guard let self, self.foreground else { return }
+            for client in self.controllers.values { client.watchDevices(list) }
+        }
         IPC.observe(IPC.hostLive) { [weak self] in
             self?.hostLive = HostLive.load()
             self?.settings.readHostTrust()
@@ -117,7 +121,9 @@ final class AppModel {
         foreground = active
         if active { settings.readHostTrust() }
         for (address, client) in controllers {
-            client.setForeground(active && settings.relay(address)?.enabled == true && !address.isEmpty)
+            let enabled = active && settings.relay(address)?.enabled == true && !address.isEmpty
+            client.setForeground(enabled)
+            client.watchDevices(enabled ? devices.list : [])
         }
     }
 
@@ -139,7 +145,10 @@ final class AppModel {
         for relay in settings.enabledServers where controllers[relay.server] == nil {
             let client = Self.makeController(relay.server)
             controllers[relay.server] = client
-            if foreground { client.setForeground(true) }
+            if foreground {
+                client.watchDevices(devices.list)
+                client.setForeground(true)
+            }
         }
         if old.selectedServer != settings.selectedServer { connectError = nil }
     }

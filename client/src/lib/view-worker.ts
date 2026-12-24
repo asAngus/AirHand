@@ -9,6 +9,9 @@ import type { Area, EnhanceLevel } from "./enhance";
 import * as media from "./media";
 import { MicEncoder } from "./mic-encoder";
 import { VideoPlayer } from "./video";
+import { supportedWebDecoders } from "./codec";
+import { installRiv } from "./riv";
+import type { RivBackend } from "./riv-module";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -25,12 +28,14 @@ export type ToViewWorker =
 
 export type FromViewWorker =
   | { t: "size"; id: number; stream: number; w: number; h: number; firstSeq?: number }
-  | { t: "undecodable"; id: number; codec: Codec }
+  | { t: "rivDecoders"; id: number; codecs: Codec[] }
+  | { t: "undecodable"; id: number; codec: Codec; rivVideo?: Codec }
   | { t: "recovered"; id: number }
   | { t: "screenOutput"; id: number; generation: number; state: CameraState }
   | { t: "stats"; id: number; decodeMs: number; sync: AvSyncStats };
 
 export type PortToView = { t: "pkt"; buf: ArrayBuffer } | { t: "reset" }
+  | { t: "riv"; backend: RivBackend }
   | { t: "screenOutput"; generation: number; url?: string };
 
 export type PortFromView = { t: "keyframe"; stream: number } | { t: "mic"; pkt: Uint8Array };
@@ -72,7 +77,7 @@ function addCanvas(stream: number, canvas: OffscreenCanvas, firstSeq?: number) {
     ctx: canvas.getContext("2d", { alpha: false, desynchronized: true })!,
     sync,
     requestKeyframe: () => mediaPort?.postMessage({ t: "keyframe", stream } satisfies PortFromView),
-    unsupported: (codec) => postMain({ t: "undecodable", id: viewId, codec }),
+    unsupported: (codec, rivVideo) => postMain({ t: "undecodable", id: viewId, codec, rivVideo }),
     recovered: () => postMain({ t: "recovered", id: viewId }),
     presented: () => { if (stream === 0) output?.update(); },
     resized: (w, h) => postMain({ t: "size", id: viewId, stream, w, h, firstSeq }),
@@ -125,6 +130,13 @@ self.onmessage = (e: MessageEvent<ToViewWorker>) => {
       mediaPort.onmessage = (ev: MessageEvent<PortToView>) => {
         if (ev.data.t === "pkt") onPacket(ev.data.buf);
         else if (ev.data.t === "reset") resetAll();
+        else if (ev.data.t === "riv") {
+          installRiv(ev.data.backend);
+          void supportedWebDecoders().then((codecs) => {
+            if (!codecs.includes("riv")) codecs.push("riv");
+            if (mediaPort) postMain({ t: "rivDecoders", id: viewId, codecs });
+          });
+        }
         else {
           const { generation, url } = ev.data;
           output?.close();

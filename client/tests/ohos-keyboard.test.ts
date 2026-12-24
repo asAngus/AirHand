@@ -20,8 +20,31 @@ function keyboard() {
   const code = stripTypeScriptTypes([...parts, page, "}", "new RemoteDesktopPage()"].join("\n"));
   const sent: any[] = [];
   const timers = new Map<number, () => void>();
+  const listeners = new Map<string, (...args: any[]) => unknown>();
+  const selections: [string, number, number][] = [];
+  const calls: string[] = [];
+  const ime = {
+    on(name: string, listener: (...args: any[]) => unknown) {
+      assert.ok(!listeners.has(name), "重复注册 " + name);
+      listeners.set(name, listener);
+    },
+    off(name: string) { listeners.delete(name); },
+    async attach(show: boolean) {
+      assert.ok(listeners.has("setPreviewText") && listeners.has("finishTextPreview"));
+      calls.push("attach");
+      if (show) calls.push("show");
+    },
+    async showTextInput() { calls.push("show"); },
+    async detach() { calls.push("detach"); },
+    async changeSelection(text: string, start: number, end: number) { selections.push([text, start, end]); },
+  };
+  const emit = (name: string, ...args: any[]) => {
+    const fn = listeners.get(name);
+    assert.ok(fn, "缺少监听 " + name);
+    return fn(...args);
+  };
   let notify = () => {};
-  let session = { handle: 7, sid: 1, kind: "desktop", phase: "live", platform: "mac", viewOnly: false };
+  const session = { handle: 7, sid: 1, kind: "desktop", phase: "live", platform: "mac", viewOnly: false };
   const pad = runInNewContext(code, {
     AirhandController: { get: () => ({
       sendInput: (events: any[]) => sent.push(...events),
@@ -30,8 +53,13 @@ function keyboard() {
       getContext: () => null,
     }) },
     XComponentController: class {},
-    inputMethod: { getController: () => ({}) },
-    KeyCode: { KEYCODE_TAB: 2049, KEYCODE_GRAVE: 2056, KEYCODE_META_LEFT: 2076, KEYCODE_META_RIGHT: 2077 },
+    inputMethod: {
+      getController: () => ime, TextInputType: { TEXT: 0 }, EnterKeyType: { UNSPECIFIED: 0 },
+      KeyboardStatus: { HIDE: 0, SHOW: 1 }, Direction: { CURSOR_LEFT: 3, CURSOR_RIGHT: 4 },
+    },
+    hilog: { error() {}, info() {} }, promptAction: { showToast() {} },
+    KeyCode: { KEYCODE_A: 2017, KEYCODE_Z: 2042, KEYCODE_TAB: 2049, KEYCODE_GRAVE: 2056,
+      KEYCODE_META_LEFT: 2076, KEYCODE_META_RIGHT: 2077 },
     KeyType: { Down: 0, Up: 1 },
     setTimeout: (cb: () => void) => { timers.set(1, cb); return 1; },
     clearTimeout: (id: number) => timers.delete(id),
@@ -42,12 +70,188 @@ function keyboard() {
       else pad.sendPadDirectChar(k);
     }
   };
-  const changeSession = (sid: number, phase = "live") => {
-    session = { ...session, sid, phase };
+  const changeSession = (sid: number, phase = "live", viewOnly = false, handle = 7) => {
+    // 控制器在原对象上更新连接状态和会话编号。
+    Object.assign(session, { sid, phase, viewOnly, handle });
     notify();
   };
-  return { pad, type, timers, changeSession, events: () => JSON.parse(JSON.stringify(sent)) };
+  return { pad, type, timers, changeSession, ime, calls, emit, listeners, selections,
+    events: () => JSON.parse(JSON.stringify(sent)) };
 }
+
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+const replaceAll = { start: -1, end: -1 };
+
+test("默认系统键盘在悬浮框预览拼音，选词、联想和预上屏确认各发送一次", async () => {
+  const { pad, emit, calls, events } = keyboard();
+  pad.aboutToAppear();
+  pad.toolbarOpen = true;
+  pad.toggleIme();
+  await flush();
+  assert.deepEqual(calls, ["attach", "show"]);
+  assert.equal(pad.toolbarOpen || pad.padOpen, false);
+  assert.equal(pad.imeActive, true);
+  emit("setPreviewText", "ni", replaceAll);
+  emit("setPreviewText", "hao", { start: 2, end: 2 });
+  assert.equal(pad.imePreview, "nihao");
+  emit("deleteLeft", 1);
+  assert.equal(pad.imePreview, "niha");
+  emit("sendFunctionKey", {});
+  assert.deepEqual(events(), []);
+  emit("insertText", "你好");
+  emit("finishTextPreview");
+  emit("insertText", "世界");
+  emit("setPreviewText", "鸿蒙", replaceAll);
+  emit("finishTextPreview");
+  assert.equal(pad.imePreview, "");
+  assert.deepEqual(events(), ["你好", "世界", "鸿蒙"].map(text => ({ type: "text", text })));
+  emit("deleteLeft", 2);
+  emit("deleteRight", 1);
+  emit("moveCursor", 3);
+  emit("sendFunctionKey", {});
+  assert.deepEqual(events().slice(3), ["Backspace", "Backspace", "Delete", "ArrowLeft", "Enter"]
+    .flatMap(code => [true, false].map(down => ({ type: "key", code, down }))));
+});
+
+test("收起、退到后台、断线、只读或换机后，旧输入法事件不会串进新会话", async () => {
+  for (const reason of ["hide", "background", "disconnect", "viewOnly", "sid", "handle"]) {
+    const { pad, emit, listeners, calls, events, changeSession } = keyboard();
+    pad.aboutToAppear();
+    pad.toggleIme();
+    await flush();
+    emit("setPreviewText", "ban", replaceAll);
+    const staleInsert = listeners.get("insertText")!;
+    const staleHide = listeners.get("sendKeyboardStatus")!;
+    if (reason === "hide") emit("sendKeyboardStatus", 0);
+    if (reason === "background") pad.onPageHide();
+    if (reason === "disconnect") changeSession(1, "reconnecting");
+    if (reason === "viewOnly") changeSession(1, "live", true);
+    if (reason === "sid") changeSession(2);
+    if (reason === "handle") changeSession(1, "live", false, 8);
+    await flush();
+    assert.equal(pad.imeActive, false, reason);
+    assert.equal(pad.imePreview, "");
+    assert.equal(listeners.size, 0);
+    assert.deepEqual(calls, ["attach", "show", "detach"]);
+    changeSession(3);
+    pad.toggleIme();
+    await flush();
+    staleInsert("旧文字");
+    staleHide(0);
+    emit("insertText", "新文字");
+    assert.deepEqual(events(), [{ type: "text", text: "新文字" }]);
+  }
+});
+
+test("拉起失败回退原悬浮键盘，切回系统时清除未提交拼音", async () => {
+  const { pad, ime, events, type, emit } = keyboard();
+  pad.aboutToAppear();
+  const attach = ime.attach;
+  ime.attach = async () => { throw new Error("unavailable"); };
+  pad.toggleIme();
+  await flush();
+  assert.equal(pad.padOpen, true);
+  assert.equal(pad.imeActive, false);
+  pad.toggleChinese();
+  type("644");
+  ime.attach = attach;
+  pad.switchToSystemIme();
+  await flush();
+  assert.equal(pad.pinyin.keys, "");
+  assert.equal(pad.padOpen, false);
+  emit("insertText", "智能输入");
+  pad.openFloatingPad("qwerty");
+  await flush();
+  assert.equal(pad.padLayout, "qwerty");
+  assert.equal(pad.padOpen, true);
+  assert.deepEqual(events(), [{ type: "text", text: "智能输入" }]);
+});
+
+test("系统输入法绑定中快速关闭再打开，旧请求先解绑，只有新请求显示键盘", async () => {
+  const { pad, ime, calls, emit, events } = keyboard();
+  pad.aboutToAppear();
+  const attach = ime.attach;
+  let finish = () => {};
+  ime.attach = () => new Promise<void>(resolve => { finish = resolve; });
+  pad.toggleIme();
+  await flush();
+  pad.closeIme();
+  pad.toggleIme();
+  ime.attach = attach;
+  finish();
+  await flush();
+  assert.deepEqual(calls, ["detach", "attach", "show"]);
+  emit("insertText", "一次");
+  assert.deepEqual(events(), [{ type: "text", text: "一次" }]);
+});
+
+test("系统输入期间不转发原始字母，保留外接键盘的 Command 组合键", async () => {
+  const { pad, emit, events } = keyboard();
+  pad.aboutToAppear();
+  pad.toggleIme();
+  await flush();
+  const key = (keyCode: number, type: number) => pad.forwardHardwareKey({ keyCode, type });
+  assert.equal(key(2017, 0), false);
+  emit("insertText", "a");
+  assert.equal(key(2017, 1), false);
+  for (const [keyCode, type] of [[2076, 0], [2049, 0], [2049, 1], [2076, 1]]) {
+    assert.equal(key(keyCode, type), true);
+  }
+  assert.deepEqual(events().map((e: any) => e.text ?? e.code), ["a", "MetaLeft", "Tab", "Tab", "MetaLeft"]);
+});
+
+test("连续选词用临时上下文，移动远端光标、切窗口和收起键盘都会清空", async () => {
+  const { pad, emit, selections, events } = keyboard();
+  pad.aboutToAppear();
+  pad.toggleIme();
+  await flush();
+  emit("insertText", "你好");
+  assert.deepEqual(selections.at(-1), ["你好", 2, 2]);
+  emit("setPreviewText", "sh", { start: 2, end: 2 });
+  emit("moveCursor", 3);
+  assert.equal(emit("getLeftTextOfCursor", 2), "好s");
+  assert.equal(emit("getRightTextOfCursor", 1), "h");
+  assert.equal(emit("getTextIndexAtCursor"), 3);
+  emit("insertText", "世界");
+  emit("deleteLeft", 1);
+  assert.deepEqual(selections.at(-1), ["你好世", 3, 3]);
+  assert.deepEqual(events().map((e: any) => e.text ?? e.code), ["你好", "世界", "Backspace", "Backspace"]);
+  emit("moveCursor", 3);
+  assert.equal(emit("getLeftTextOfCursor", 20), "");
+  emit("insertText", "测试".repeat(50));
+  assert.equal(emit("getTextIndexAtCursor"), 64);
+  pad.sendMacSwitch("Tab");
+  assert.equal(emit("getLeftTextOfCursor", 64), "");
+  emit("insertText", "不要保留");
+  pad.closeIme();
+  pad.toggleIme();
+  await flush();
+  assert.equal(emit("getLeftTextOfCursor", 64), "");
+});
+
+test("系统同步光标抛错仍能提交选词", async () => {
+  const { pad, ime, emit, events } = keyboard();
+  pad.aboutToAppear();
+  pad.toggleIme();
+  await flush();
+  ime.changeSelection = () => { throw new Error("detached"); };
+  emit("setPreviewText", "zhongwen", replaceAll);
+  emit("insertText", "中文");
+  emit("finishTextPreview");
+  assert.deepEqual(events(), [{ type: "text", text: "中文" }]);
+});
+
+test("横屏拖动和系统键盘高度变化后悬浮框留在屏幕内，浮动键盘可用零高度", () => {
+  const { pad } = keyboard();
+  Object.assign(pad, { viewWidth: 766, viewHeight: 360, imeBarX: 900, imeBarY: 500 });
+  for (const height of [0, 190, 270, 0]) {
+    pad.keyboardHeightVp = height;
+    assert.ok(pad.imeLeft() >= 0 && pad.imeLeft() + pad.imeBarWidth() <= 766);
+    assert.ok(pad.imeTop() >= 0 && pad.imeTop() + 70 <= 360 - height);
+  }
+  pad.viewWidth = 360;
+  assert.ok(pad.imeLeft() + pad.imeBarWidth() <= 360);
+});
 
 test("鸿蒙点击切窗口和切应用分别完整按下、释放 Command 与重音符或 Tab", () => {
   const { pad, events } = keyboard();

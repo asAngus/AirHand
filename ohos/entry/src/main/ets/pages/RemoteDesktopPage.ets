@@ -29,6 +29,8 @@ interface NormalizedPoint {
   y: number;
 }
 
+const IME_BAR_HEIGHT: number = 70;
+
 type PadInputMode = 'abc' | 'ABC' | '123' | '拼音';
 type PadLayout = 't9' | 'qwerty';
 type VideoScaleMode = 'fill' | 'fit' | 'cover';
@@ -109,6 +111,10 @@ struct RemoteDesktopPage {
 
   @State toolbarOpen: boolean = false;
   @State imeActive: boolean = false;
+  @State imePreview: string = '';
+  private imeCaret: number = 0;
+  private imePrefix: string = '';
+  private imeUnsubscribers: (() => void)[] = [];
   @State keyboardHeightVp: number = 0;
 
   // 可拖动悬浮菜单坐标（避开顶部 26vp 系统下拉热区，支持收起与任意拖动）
@@ -117,13 +123,13 @@ struct RemoteDesktopPage {
   private ctrlDragStartX: number = 16;
   private ctrlDragStartY: number = 38;
 
-  // 键盘弹出时辅助条的拖动偏移
-  @State imeBarDx: number = 0;
-  @State imeBarDy: number = 0;
-  private imeBarStartDx: number = 0;
-  private imeBarStartDy: number = 0;
+  // 保留拖动位置，键盘切换高度时将整个输入框限制在可见区域。
+  @State imeBarX: number = -1;
+  @State imeBarY: number = -1;
+  private imeBarStartX: number = 0;
+  private imeBarStartY: number = 0;
 
-  // 默认 4 方形悬浮 9 宫格键盘状态（可拖动、可切 26 键 / 系统输入法）
+  // 系统键盘不可用或手动切换时使用的离线悬浮键盘。
   @State padOpen: boolean = false;
   @State padLayout: PadLayout = 't9';
   @State padMode: PadInputMode = 'abc';
@@ -142,7 +148,8 @@ struct RemoteDesktopPage {
 
   private imeController: inputMethod.InputMethodController = inputMethod.getController();
   private imeAttached: boolean = false;
-  private imeListenersBound: boolean = false;
+  private imeRevision: number = 0;
+  private imeTransition: Promise<void> = Promise.resolve();
   private mainWin: window.Window | null = null;
   private kbListener: ((h: number) => void) | null = null;
 
@@ -182,12 +189,20 @@ struct RemoteDesktopPage {
 
   aboutToAppear(): void {
     this.session = this.ctl.getSession();
+    // getSession 返回可变对象。重连会原地更新编号，需单独保留上一次的值。
+    let lastSid = this.session?.sid;
+    let lastHandle = this.session?.handle;
     this.unsub = this.ctl.subscribe(() => {
       const next = this.ctl.getSession();
-      if (next?.phase !== 'live' || next.viewOnly || next.sid !== this.session?.sid || next.handle !== this.session?.handle) {
+      if (next?.phase !== 'live' || next.kind !== 'desktop' || next.viewOnly ||
+        next.sid !== lastSid || next.handle !== lastHandle) {
         this.cancelPadInput();
+        this.padOpen = false;
         this.hardwareKeys = [];
+        this.closeIme();
       }
+      lastSid = next?.sid;
+      lastHandle = next?.handle;
       if (!next || next.phase !== 'live' || next.viewOnly || next.mouseLocked) this.cancelDrop();
       this.session = next;
       this.syncSurfaceRect();
@@ -207,6 +222,7 @@ struct RemoteDesktopPage {
     this.releaseHardwareKeys();
     this.cancelDrop();
     this.cancelPadInput();
+    this.closeIme();
   }
 
   aboutToDisappear(): void {
@@ -219,7 +235,6 @@ struct RemoteDesktopPage {
       this.ctl.sendInput([InputBuilder.mouseButton('left', false)]);
     }
     this.closeIme();
-    this.unbindImeListeners();
     try {
       this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET);
     } catch (e) {
@@ -247,14 +262,12 @@ struct RemoteDesktopPage {
         this.applyWindowPixelSize(sz.width, sz.height);
       };
       win.on('windowSizeChange', this.winSizeListener);
+      // 悬浮键盘不一定占据底部空间，收起以输入法的 HIDE 回调为准。
       this.kbListener = (heightPx: number) => {
         try {
           this.keyboardHeightVp = heightPx > 0 ? this.getUIContext().px2vp(heightPx) : 0;
         } catch (e) {
           this.keyboardHeightVp = heightPx > 0 ? heightPx / 3 : 0;
-        }
-        if (heightPx === 0 && this.imeActive) {
-          this.closeIme();
         }
       };
       win.on('keyboardHeightChange', this.kbListener);
@@ -337,66 +350,223 @@ struct RemoteDesktopPage {
     this.mainWin = null;
   }
 
-  private bindImeListeners(): void {
-    if (this.imeListenersBound) return;
-    this.imeListenersBound = true;
-    this.imeController.on('insertText', (text: string) => {
-      if (text && text.length > 0) {
-        this.ctl.sendInput([InputBuilder.text(text)]);
+  // 输入法只能查询本次连续输入的短上下文，不读取远端内容或剪贴板。
+  private updateImePreview(text: string, caret: number): void {
+    this.imePreview = text;
+    this.imeCaret = caret;
+    const cursor = this.imePrefix.length + caret;
+    try {
+      this.imeController.changeSelection(this.imePrefix + text, cursor, cursor).catch(() => {});
+    } catch (e) {
+      // 输入法在切换过程中可能已经解绑，不能因此丢失刚确认的文字。
+    }
+  }
+
+  private resetImeContext(): void {
+    if (!this.imePrefix) return;
+    this.imePrefix = '';
+    this.updateImePreview(this.imePreview, this.imeCaret);
+  }
+
+  private sendEditingKey(code: string): void {
+    this.resetImeContext();
+    this.ctl.sendInput(InputBuilder.chord([code]));
+  }
+
+  private commitImeText(text: string): void {
+    if (text) {
+      this.ctl.sendInput([InputBuilder.text(text)]);
+      this.imePrefix = (this.imePrefix + text).slice(-64).replace(/^[\uDC00-\uDFFF]/, '');
+    }
+    this.updateImePreview('', 0);
+  }
+
+  private deleteImeText(length: number, left: boolean): void {
+    if (length <= 0) return;
+    if (this.imePreview) {
+      const start = left ? Math.max(0, this.imeCaret - length) : this.imeCaret;
+      const end = left ? this.imeCaret : this.imeCaret + length;
+      this.updateImePreview(this.imePreview.slice(0, start) + this.imePreview.slice(end), start);
+      return;
+    }
+    const code = left ? 'Backspace' : 'Delete';
+    const count = Math.min(length, 32);
+    const events: RemoteInputEvent[] = [];
+    for (let i = 0; i < count; i++) {
+      events.push(InputBuilder.key(code, true), InputBuilder.key(code, false));
+    }
+    this.ctl.sendInput(events);
+    if (left) this.imePrefix = this.imePrefix.slice(0, -count).replace(/[\uD800-\uDBFF]$/, '');
+    this.updateImePreview('', 0);
+  }
+
+  private bindImePreview(revision: number): void {
+    // IMEKit 要求在 attach 前成对订阅这两个事件。选词时 insertText 会替换预览，
+    // 直接结束预上屏则用 finishTextPreview 提交剩余文字，二者不能重复发送。
+    const setPreviewText = (text: string, range: inputMethod.Range) => {
+      if (revision !== this.imeRevision) return;
+      const prev = this.imePreview;
+      if (range.start === -1 && range.end === -1) {
+        this.updateImePreview(text, text.length);
+        return;
       }
-    });
-    this.imeController.on('deleteLeft', (length: number) => {
-      const n = Math.max(1, Math.min(length, 32));
-      const events: RemoteInputEvent[] = [];
-      for (let i = 0; i < n; i++) {
-        events.push(InputBuilder.key('Backspace', true));
-        events.push(InputBuilder.key('Backspace', false));
+      // 指定的范围相对于整个编辑区，不能用预览改写已经发送的文字。
+      const start = range.start - this.imePrefix.length;
+      const end = range.end - this.imePrefix.length;
+      if (start >= 0 && start <= end && end <= prev.length) {
+        this.updateImePreview(prev.slice(0, start) + text + prev.slice(end), start + text.length);
       }
-      this.ctl.sendInput(events);
-    });
-    this.imeController.on('deleteRight', (length: number) => {
-      const n = Math.max(1, Math.min(length, 32));
-      const events: RemoteInputEvent[] = [];
-      for (let i = 0; i < n; i++) {
-        events.push(InputBuilder.key('Delete', true));
-        events.push(InputBuilder.key('Delete', false));
+    };
+    this.imeController.on('setPreviewText', setPreviewText);
+    this.imeUnsubscribers.push(() => this.imeController.off('setPreviewText', setPreviewText));
+    const finishTextPreview = () => {
+      if (revision === this.imeRevision && this.imePreview) this.commitImeText(this.imePreview);
+    };
+    this.imeController.on('finishTextPreview', finishTextPreview);
+    this.imeUnsubscribers.push(() => this.imeController.off('finishTextPreview', finishTextPreview));
+  }
+
+  private moveImeCursor(direction: inputMethod.Direction): void {
+    let code: string | null = null;
+    if (direction === inputMethod.Direction.CURSOR_UP) code = 'ArrowUp';
+    else if (direction === inputMethod.Direction.CURSOR_DOWN) code = 'ArrowDown';
+    else if (direction === inputMethod.Direction.CURSOR_LEFT) code = 'ArrowLeft';
+    else if (direction === inputMethod.Direction.CURSOR_RIGHT) code = 'ArrowRight';
+    if (this.imePreview) {
+      const delta = code === 'ArrowLeft' ? -1 : code === 'ArrowRight' ? 1 : 0;
+      this.updateImePreview(this.imePreview, Math.max(0, Math.min(this.imePreview.length, this.imeCaret + delta)));
+    } else if (code) {
+      this.sendEditingKey(code);
+    }
+  }
+
+  private switchToSystemIme(): void {
+    if (this.imeActive || !this.canSendShortcut()) return;
+    if (this.padOpen) this.closeFloatingPad();
+    this.releaseHardwareKeys();
+    this.toolbarOpen = false;
+    this.imeActive = true;
+    const revision = ++this.imeRevision;
+    // 输入法控制器是共享的，先完成上一次解绑再开始新绑定。
+    this.imeTransition = this.imeTransition.then(() => this.attachIme(revision));
+  }
+
+  private async attachIme(revision: number): Promise<void> {
+    if (revision !== this.imeRevision) return;
+    try {
+      const cfg: inputMethod.TextConfig = {
+        inputAttribute: {
+          textInputType: inputMethod.TextInputType.TEXT,
+          enterKeyType: inputMethod.EnterKeyType.UNSPECIFIED,
+        },
+        windowId: this.mainWin?.getWindowProperties().id,
+      };
+      this.bindImePreview(revision);
+      await this.imeController.attach(false, cfg);
+      this.imeAttached = true;
+      if (revision !== this.imeRevision) return;
+
+      // 先绑定编辑事件，再让键盘接收按键，防止漏掉首次上屏。
+      const getLeftTextOfCursor = (length: number): string => {
+        if (revision !== this.imeRevision || length <= 0) return '';
+        return (this.imePrefix + this.imePreview.slice(0, this.imeCaret)).slice(-length);
+      };
+      this.imeController.on('getLeftTextOfCursor', getLeftTextOfCursor);
+      this.imeUnsubscribers.push(() => this.imeController.off('getLeftTextOfCursor', getLeftTextOfCursor));
+      const getRightTextOfCursor = (length: number): string => {
+        if (revision !== this.imeRevision || length <= 0) return '';
+        return this.imePreview.slice(this.imeCaret, this.imeCaret + length);
+      };
+      this.imeController.on('getRightTextOfCursor', getRightTextOfCursor);
+      this.imeUnsubscribers.push(() => this.imeController.off('getRightTextOfCursor', getRightTextOfCursor));
+      const getTextIndexAtCursor = (): number => {
+        return revision === this.imeRevision ? this.imePrefix.length + this.imeCaret : 0;
+      };
+      this.imeController.on('getTextIndexAtCursor', getTextIndexAtCursor);
+      this.imeUnsubscribers.push(() => this.imeController.off('getTextIndexAtCursor', getTextIndexAtCursor));
+      const insertText = (text: string) => {
+        if (revision === this.imeRevision) this.commitImeText(text);
+      };
+      this.imeController.on('insertText', insertText);
+      this.imeUnsubscribers.push(() => this.imeController.off('insertText', insertText));
+      const deleteLeft = (length: number) => {
+        if (revision === this.imeRevision) this.deleteImeText(length, true);
+      };
+      this.imeController.on('deleteLeft', deleteLeft);
+      this.imeUnsubscribers.push(() => this.imeController.off('deleteLeft', deleteLeft));
+      const deleteRight = (length: number) => {
+        if (revision === this.imeRevision) this.deleteImeText(length, false);
+      };
+      this.imeController.on('deleteRight', deleteRight);
+      this.imeUnsubscribers.push(() => this.imeController.off('deleteRight', deleteRight));
+      const sendFunctionKey = (_fk: inputMethod.FunctionKey) => {
+        if (revision !== this.imeRevision || this.imePreview) return;
+        this.sendEditingKey('Enter');
+      };
+      this.imeController.on('sendFunctionKey', sendFunctionKey);
+      this.imeUnsubscribers.push(() => this.imeController.off('sendFunctionKey', sendFunctionKey));
+      const moveCursor = (direction: inputMethod.Direction) => {
+        if (revision === this.imeRevision) this.moveImeCursor(direction);
+      };
+      this.imeController.on('moveCursor', moveCursor);
+      this.imeUnsubscribers.push(() => this.imeController.off('moveCursor', moveCursor));
+      const sendKeyboardStatus = (status: inputMethod.KeyboardStatus) => {
+        if (revision === this.imeRevision && status === inputMethod.KeyboardStatus.HIDE) this.closeIme();
+      };
+      this.imeController.on('sendKeyboardStatus', sendKeyboardStatus);
+      this.imeUnsubscribers.push(() => this.imeController.off('sendKeyboardStatus', sendKeyboardStatus));
+      await this.imeController.showTextInput();
+    } catch (err) {
+      if (revision !== this.imeRevision) return;
+      hilog.error(0x0420, 'RemoteDesktop', 'attach IME failed: %{public}s', JSON.stringify(err));
+      this.openFloatingPad();
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: '系统输入法暂不可用，已切换到悬浮键盘' });
+      } catch (e) {
+        // 页面正在关闭时提示可能不可用。
       }
-      this.ctl.sendInput(events);
-    });
-    this.imeController.on('sendFunctionKey', (_fk: inputMethod.FunctionKey) => {
-      this.ctl.sendInput(InputBuilder.chord(['Enter']));
-    });
-    this.imeController.on('moveCursor', (direction: inputMethod.Direction) => {
-      let code: string | null = null;
-      if (direction === inputMethod.Direction.CURSOR_UP) code = 'ArrowUp';
-      else if (direction === inputMethod.Direction.CURSOR_DOWN) code = 'ArrowDown';
-      else if (direction === inputMethod.Direction.CURSOR_LEFT) code = 'ArrowLeft';
-      else if (direction === inputMethod.Direction.CURSOR_RIGHT) code = 'ArrowRight';
-      if (code) {
-        this.ctl.sendInput(InputBuilder.chord([code]));
+    }
+  }
+
+  private closeIme(): void {
+    if (!this.imeActive) return;
+    this.imeRevision++;
+    this.imeActive = false;
+    this.imePreview = '';
+    this.imeCaret = 0;
+    this.imePrefix = '';
+    this.keyboardHeightVp = 0;
+    this.imeTransition = this.imeTransition.then(async () => {
+      for (const off of this.imeUnsubscribers) {
+        try {
+          off();
+        } catch (e) {
+          // 单个订阅已失效时仍需清理其余监听。
+        }
       }
-    });
-    this.imeController.on('sendKeyboardStatus', (status: inputMethod.KeyboardStatus) => {
-      if (status === inputMethod.KeyboardStatus.HIDE) {
-        this.imeActive = false;
-      } else if (status === inputMethod.KeyboardStatus.SHOW) {
-        this.imeActive = true;
+      this.imeUnsubscribers = [];
+      if (!this.imeAttached) return;
+      this.imeAttached = false;
+      try {
+        await this.imeController.detach();
+      } catch (e) {
+        // 系统可能已主动解绑。
       }
     });
   }
 
-  private unbindImeListeners(): void {
-    if (!this.imeListenersBound) return;
-    this.imeListenersBound = false;
-    try {
-      this.imeController.off('insertText');
-      this.imeController.off('deleteLeft');
-      this.imeController.off('deleteRight');
-      this.imeController.off('sendFunctionKey');
-      this.imeController.off('moveCursor');
-      this.imeController.off('sendKeyboardStatus');
-    } catch (e) {
-    }
+  private imeBarWidth(): number {
+    return Math.min(430, Math.max(1, this.getFullViewWidth() - 24));
+  }
+
+  private imeLeft(): number {
+    const right = this.getFullViewWidth() - this.imeBarWidth() - 6;
+    return Math.max(6, Math.min(right, this.imeBarX < 0 ? right - 8 : this.imeBarX));
+  }
+
+  private imeTop(): number {
+    const bottom = this.getFullViewHeight() - this.keyboardHeightVp - IME_BAR_HEIGHT - 6;
+    return Math.max(0, Math.min(bottom, this.imeBarY < 0 ? bottom - 8 : this.imeBarY));
   }
 
   private toggleIme(): void {
@@ -405,7 +575,7 @@ struct RemoteDesktopPage {
     } else if (this.padOpen) {
       this.closeFloatingPad();
     } else {
-      this.openFloatingPad();
+      this.switchToSystemIme();
     }
   }
 
@@ -421,10 +591,10 @@ struct RemoteDesktopPage {
     return this.padMode === '拼音' ? 274 : 242;
   }
 
-  private openFloatingPad(): void {
-    if (this.imeActive || this.imeAttached) {
-      this.closeIme();
-    }
+  private openFloatingPad(layout: PadLayout = this.padLayout): void {
+    if (!this.canSendShortcut()) return;
+    this.closeIme();
+    this.padLayout = layout;
     this.toolbarOpen = false;
     const pw = this.getPadWidth();
     const ph = this.getPadHeight();
@@ -654,42 +824,6 @@ struct RemoteDesktopPage {
     } else {
       this.toggleNumbers();
     }
-  }
-
-  private switchToSystemIme(): void {
-    this.closeFloatingPad();
-    this.openIme();
-  }
-
-  private openIme(): void {
-    const winId = this.mainWin ? this.mainWin.getWindowProperties().id : undefined;
-    const cfg: inputMethod.TextConfig = {
-      inputAttribute: {
-        textInputType: inputMethod.TextInputType.TEXT,
-        enterKeyType: inputMethod.EnterKeyType.UNSPECIFIED,
-      },
-      windowId: winId,
-    };
-    this.imeController.attach(true, cfg).then(() => {
-      this.imeAttached = true;
-      this.imeActive = true;
-      this.imeBarDx = 0;
-      this.imeBarDy = 0;
-      this.bindImeListeners();
-      hilog.info(0x0420, 'RemoteDesktop', 'IME attached and keyboard shown');
-    }).catch((err: Error) => {
-      hilog.error(0x0420, 'RemoteDesktop', 'attach IME failed: %{public}s', JSON.stringify(err));
-      promptAction.showToast({ message: '拉起系统输入法失败' });
-    });
-  }
-
-  private closeIme(): void {
-    this.imeActive = false;
-    if (!this.imeAttached) return;
-    this.imeAttached = false;
-    this.unbindImeListeners();
-    this.imeController.stopInputSession().catch(() => {});
-    this.imeController.detach().catch(() => {});
   }
 
   private clampCtrlPos(x: number, y: number): void {
@@ -1306,6 +1440,13 @@ struct RemoteDesktopPage {
     if (!code || !this.canSendShortcut()) return false;
     const down = ev.type === KeyType.Down;
     const index = this.hardwareKeys.indexOf(code);
+    if (this.imeActive && down && index < 0) {
+      // 普通字符交给输入法，保留外接键盘的远程组合键。已转发的按下事件仍需配对抬起。
+      const modifier = (key: string): boolean =>
+        key.startsWith('Meta') || key.startsWith('Control') || key.startsWith('Alt');
+      if (this.imePreview || (!modifier(code) && !this.hardwareKeys.some(modifier))) return false;
+      this.resetImeContext();
+    }
     if (down && index < 0) this.hardwareKeys.push(code);
     if (!down && index < 0) return false;
     if (!down) this.hardwareKeys.splice(index, 1);
@@ -1325,6 +1466,7 @@ struct RemoteDesktopPage {
     if (this.session?.platform !== 'mac' || !this.canSendShortcut()) return;
     this.commitPendingChar();
     this.clearPinyin();
+    this.resetImeContext();
     // Mac 的窗口切换使用 ~ 键的原始键码，额外加 Shift 会反向切换。
     const commandHeld = this.hardwareKeys.includes('MetaLeft') || this.hardwareKeys.includes('MetaRight');
     this.ctl.sendInput(InputBuilder.chord(commandHeld ? [code] : ['MetaLeft', code]));
@@ -1340,6 +1482,7 @@ struct RemoteDesktopPage {
 
   private sendRemoteShortcut(key: string): boolean {
     if (!this.canSendShortcut()) return false;
+    this.resetImeContext();
     this.ctl.sendInput(InputBuilder.chord([this.shortcutModifier(), `Key${key}`]));
     return true;
   }
@@ -1413,21 +1556,21 @@ struct RemoteDesktopPage {
   }
 
   @Builder
-  QwertyShortcuts() {
+  CompactShortcuts() {
     Row({ space: 4 }) {
       Text('Esc').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Escape'])))
+        .onClick(() => this.sendEditingKey('Escape'))
       Text('Tab').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Tab'])))
+        .onClick(() => this.sendEditingKey('Tab'))
       this.MacSwitchKeys(true)
       Text('←').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ArrowLeft'])))
+        .onClick(() => this.sendEditingKey('ArrowLeft'))
       Text('→').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ArrowRight'])))
+        .onClick(() => this.sendEditingKey('ArrowRight'))
       Text(this.shortcutLabel('C')).fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
         .backgroundColor('#1E2535').borderRadius(5)
         .onClick(() => this.copyRemoteSelection())
@@ -1439,7 +1582,32 @@ struct RemoteDesktopPage {
         .onClick(() => this.pastePhoneClipboard())
     }
     .width('100%')
-    .height(this.padMode === '拼音' ? 28 : 22)
+    .height(!this.imeActive && this.padMode === '拼音' ? 28 : 22)
+  }
+
+  @Builder
+  ImeButton(label: string, action: () => void, color: string) {
+    Text(label)
+      .fontSize(11)
+      .fontColor('#FFFFFF')
+      .backgroundColor(color)
+      .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+      .borderRadius(6)
+      .onClick(action)
+  }
+
+  @Builder
+  CloseKeyboardButton() {
+    Text('×')
+      .accessibilityText('收起键盘')
+      .fontSize(12)
+      .fontColor('#D5D8E2')
+      .textAlign(TextAlign.Center)
+      .width(22)
+      .height(22)
+      .backgroundColor('#262C3B')
+      .borderRadius(6)
+      .onClick(() => this.toggleIme())
   }
 
   @Builder
@@ -1560,7 +1728,11 @@ struct RemoteDesktopPage {
       .onDragLeave(() => { this.dropHover = false; })
       .onDrop((event: DragEvent) => { this.dropOnDesktop(event); })
       .onTouch((ev: TouchEvent) => {
-        if (this.dropBusy && ev.type === TouchType.Down) this.cancelDrop();
+        if (ev.type === TouchType.Down) {
+          if (this.dropBusy) this.cancelDrop();
+          if (this.imePreview) this.closeIme();
+          else this.resetImeContext();
+        }
         this.handleTouchEvent(ev);
       })
       .focusable(true)
@@ -1623,6 +1795,7 @@ struct RemoteDesktopPage {
               })
             Button('键盘')
               .height(28)
+              .enabled(this.canSendShortcut())
               .fontSize(11)
               .backgroundColor('#CC2E4380')
               .fontColor('#FFFFFF')
@@ -1684,11 +1857,12 @@ struct RemoteDesktopPage {
               }
               Button('键盘')
                 .height(26)
+                .enabled(this.canSendShortcut())
                 .fontSize(11)
                 .backgroundColor('#4D7CFE')
                 .fontColor('#FFFFFF')
                 .borderRadius(13)
-                .onClick(() => this.openFloatingPad())
+                .onClick(() => this.toggleIme())
               Button('收起')
                 .height(26)
                 .fontSize(11)
@@ -1841,7 +2015,7 @@ struct RemoteDesktopPage {
         }
       }
 
-      // 默认紧凑可拖动 4 方形 9 宫格悬浮键盘（支持一键切到更宽的 26 键或系统输入法）
+      // 离线悬浮键盘保留原有九宫格、26 键与拼音字表。
       if (this.padOpen && !this.imeActive && this.session) {
         Column({ space: 5 }) {
           // 顶部拖拽栏 + 9宫格/26键切换 + 模式切换 + 切换系统输入法 + 关闭
@@ -1872,15 +2046,7 @@ struct RemoteDesktopPage {
               .padding({ left: 7, right: 7, top: 3, bottom: 3 })
               .borderRadius(6)
               .onClick(() => this.switchToSystemIme())
-            Text('×')
-              .fontSize(12)
-              .fontColor('#D5D8E2')
-              .textAlign(TextAlign.Center)
-              .width(22)
-              .height(22)
-              .backgroundColor('#262C3B')
-              .borderRadius(6)
-              .onClick(() => this.closeFloatingPad())
+            this.CloseKeyboardButton()
           }
           .width('100%')
           .height(24)
@@ -1975,7 +2141,7 @@ struct RemoteDesktopPage {
             .width('100%')
             .height(this.padMode === '拼音' ? 28 : 26)
           } else {
-            this.QwertyShortcuts()
+            this.CompactShortcuts()
           }
 
           if (this.padLayout === 't9') {
@@ -2222,62 +2388,54 @@ struct RemoteDesktopPage {
         )
       }
 
-      // 输入法弹起时悬浮在键盘上方且可任意拖动的快捷辅助条
+      // 系统输入法绘制按键与候选，AirHand 保留悬浮框、预上屏和远控快捷键。
       if (this.imeActive && this.session) {
-        Row({ space: 6 }) {
-          Text('⋮⋮')
-            .fontSize(12)
-            .fontColor('#8E97AD')
-            .padding({ left: 2, right: 2 })
-          Scroll() {
-            Row({ space: 6 }) {
-              Button('9宫格').height(28).fontSize(11).backgroundColor('#314474').fontColor('#FFFFFF')
-                .onClick(() => {
-                  this.closeIme();
-                  this.openFloatingPad();
-                })
-              Button('收起键盘').height(28).fontSize(11).backgroundColor('#4D7CFE').fontColor('#FFFFFF')
-                .onClick(() => this.closeIme())
-              this.MacSwitchKeys(false)
-              Button('Esc').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Escape'])))
-              Button('Tab').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Tab'])))
-              Button('回车').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Enter'])))
-              Button('退格').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Backspace'])))
-              Button(this.shortcutLabel('C')).height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.copyRemoteSelection())
-              Button(this.shortcutLabel('V')).height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.pasteRemoteClipboard())
-              Button('粘贴剪贴板').height(28).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                .onClick(() => this.pastePhoneClipboard())
+        Column({ space: 5 }) {
+          Row({ space: 4 }) {
+            Text('⋮⋮ 系统输入法')
+              .fontSize(11)
+              .fontColor('#CBD3E6')
+              .fontWeight(FontWeight.Medium)
+              .maxLines(1)
+              .layoutWeight(1)
+            if (!this.imePreview) {
+              this.ImeButton('退格', () => this.deleteImeText(1, true), '#242D42')
+              this.ImeButton('回车', () => this.sendEditingKey('Enter'), '#416BCA')
             }
+            this.ImeButton('9宫格', () => this.openFloatingPad('t9'), '#3A5A9C')
+            this.ImeButton('26键', () => this.openFloatingPad('qwerty'), '#3A5A9C')
+            this.CloseKeyboardButton()
           }
-          .layoutWeight(1)
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
+          .width('100%')
+          .height(24)
+          if (this.imePreview) {
+            Text(this.imePreview)
+              .fontSize(12)
+              .fontColor('#D5E2FF')
+              .width('100%')
+              .height(22)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else {
+            this.CompactShortcuts()
+          }
         }
-        .width(Math.min(540, Math.max(280, this.viewWidth - 24)))
-        .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-        .backgroundColor('#D9131824')
-        .borderRadius(12)
-        .border({ width: 1, color: '#33FFFFFF' })
-        .position({
-          x: Math.max(6, Math.min(Math.max(6, this.viewWidth - 300), 12 + this.imeBarDx)),
-          y: Math.max(6, Math.min(Math.max(6, this.viewHeight - 44),
-            Math.max(46, this.viewHeight - (this.keyboardHeightVp > 0 ? this.keyboardHeightVp : 200) - 46) + this.imeBarDy)),
-        })
+        .width(this.imeBarWidth())
+        .height(IME_BAR_HEIGHT)
+        .padding(8)
+        .backgroundColor('#EB131824')
+        .borderRadius(14)
+        .border({ width: 1, color: '#3DFFFFFF' })
+        .position({ x: this.imeLeft(), y: this.imeTop() })
         .gesture(
           PanGesture({ distance: 4 })
             .onActionStart(() => {
-              this.imeBarStartDx = this.imeBarDx;
-              this.imeBarStartDy = this.imeBarDy;
+              this.imeBarStartX = this.imeLeft();
+              this.imeBarStartY = this.imeTop();
             })
             .onActionUpdate((ev: GestureEvent) => {
-              this.imeBarDx = this.imeBarStartDx + ev.offsetX;
-              this.imeBarDy = this.imeBarStartDy + ev.offsetY;
+              this.imeBarX = Math.max(6, this.imeBarStartX + ev.offsetX);
+              this.imeBarY = Math.max(0, this.imeBarStartY + ev.offsetY);
             })
         )
       }

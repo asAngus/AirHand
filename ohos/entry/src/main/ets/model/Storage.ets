@@ -98,6 +98,7 @@ export class AirhandStorage {
           privacy: parsed.privacy ?? false,
           mouseMode: parsed.mouseMode ?? 'touchpad',
           terminalFont: parsed.terminalFont ?? 13,
+          shortcutOrder: Array.isArray(parsed.shortcutOrder) ? parsed.shortcutOrder : undefined,
         };
       } catch (e) {
       }

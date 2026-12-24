@@ -30,6 +30,11 @@ interface NormalizedPoint {
 }
 
 const IME_BAR_HEIGHT: number = 70;
+const DEFAULT_SHORTCUTS: string[] = [
+  'Tab', 'Enter', 'Backspace', 'Escape', 'MacWindow', 'MacApp', 'ArrowLeft', 'ArrowRight',
+  'Copy', 'Paste', 'PhonePaste', 'MetaLeft', 'CtrlAltDelete',
+];
+type ShortcutBarMode = 'ime' | 'menu' | 't9' | 'qwerty';
 
 type PadInputMode = 'abc' | 'ABC' | '123' | '拼音';
 type PadLayout = 't9' | 'qwerty';
@@ -110,6 +115,9 @@ struct RemoteDesktopPage {
   private winSizeListener: ((sz: window.Size) => void) | null = null;
 
   @State toolbarOpen: boolean = false;
+  @State shortcutOrder: string[] = DEFAULT_SHORTCUTS.slice();
+  private pressedShortcut: string = '';
+  private shortcutDownTime: number = 0;
   @State imeActive: boolean = false;
   @State imePreview: string = '';
   private imeCaret: number = 0;
@@ -189,6 +197,12 @@ struct RemoteDesktopPage {
 
   aboutToAppear(): void {
     this.session = this.ctl.getSession();
+    const saved = this.ctl.getSettings().shortcutOrder ?? [];
+    const order: string[] = [];
+    for (const id of saved.concat(DEFAULT_SHORTCUTS)) {
+      if (DEFAULT_SHORTCUTS.includes(id) && !order.includes(id)) order.push(id);
+    }
+    this.shortcutOrder = order;
     // getSession 返回可变对象。重连会原地更新编号，需单独保留上一次的值。
     let lastSid = this.session?.sid;
     let lastHandle = this.session?.handle;
@@ -198,6 +212,7 @@ struct RemoteDesktopPage {
         next.sid !== lastSid || next.handle !== lastHandle) {
         this.cancelPadInput();
         this.padOpen = false;
+        this.pressedShortcut = '';
         this.hardwareKeys = [];
         this.closeIme();
       }
@@ -219,6 +234,7 @@ struct RemoteDesktopPage {
   }
 
   onPageHide(): void {
+    this.pressedShortcut = '';
     this.releaseHardwareKeys();
     this.cancelDrop();
     this.cancelPadInput();
@@ -1531,58 +1547,128 @@ struct RemoteDesktopPage {
     return first ? digits + '  ' + first.spelling : digits;
   }
 
-  @Builder
-  MacSwitchKey(code: 'Backquote' | 'Tab', shortLabel: string, label: string, compact: boolean) {
-    Text(compact ? shortLabel : label)
-      .accessibilityText(label)
-      .fontSize(compact ? 10 : 11)
-      .fontColor('#D5E2FF')
-      .textAlign(TextAlign.Center)
-      .width(compact ? 32 : 96)
-      .height(compact ? 22 : 26)
-      .backgroundColor('#293652')
-      .borderRadius(compact ? 5 : 13)
-      .enabled(this.canSendShortcut())
-      .opacity(this.canSendShortcut() ? 1 : 0.5)
-      .onClick(() => this.sendMacSwitch(code))
+  private visibleShortcuts(bar: ShortcutBarMode): string[] {
+    return this.shortcutOrder.filter((id: string) => {
+      if (id === 'MacWindow' || id === 'MacApp') return this.session?.platform === 'mac';
+      if (id === 'MetaLeft' || id === 'CtrlAltDelete') return bar === 'menu';
+      if (id === 'ArrowLeft' || id === 'ArrowRight' || id === 'PhonePaste') return bar !== 'menu';
+      if (id === 'Copy' || id === 'Paste') return bar !== 't9';
+      if (id === 'Backspace') return bar === 'ime' || bar === 'menu';
+      return true;
+    });
   }
 
-  @Builder
-  MacSwitchKeys(compact: boolean) {
-    if (this.session?.platform === 'mac') {
-      this.MacSwitchKey('Backquote', '窗口', '切窗口 Cmd+~', compact)
-      this.MacSwitchKey('Tab', '应用', '切应用 Cmd+Tab', compact)
+  private moveShortcut(bar: ShortcutBarMode, from: number, to: number): void {
+    this.pressedShortcut = '';
+    const visible = this.visibleShortcuts(bar);
+    if (from === to || from < 0 || to < 0 || from >= visible.length || to >= visible.length) return;
+    const moved = visible.splice(from, 1)[0];
+    visible.splice(to, 0, moved);
+    // 只改当前栏可见键的相对顺序，保留其他布局和 Mac 专属键的位置。
+    let index = 0;
+    this.shortcutOrder = this.shortcutOrder.map((id: string) => visible.includes(id) ? visible[index++] : id);
+    const settings = this.ctl.getSettings();
+    settings.shortcutOrder = this.shortcutOrder.slice();
+    this.ctl.updateSettings(settings);
+  }
+
+  private shortcutTouch(id: string, ev: TouchEvent): void {
+    if (ev.type === TouchType.Down) {
+      this.pressedShortcut = id;
+      this.shortcutDownTime = Date.now();
+    } else if (ev.type === TouchType.Cancel) {
+      this.pressedShortcut = '';
     }
   }
 
-  @Builder
-  CompactShortcuts() {
-    Row({ space: 4 }) {
-      Text('Esc').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-        .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.sendEditingKey('Escape'))
-      Text('Tab').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-        .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.sendEditingKey('Tab'))
-      this.MacSwitchKeys(true)
-      Text('←').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-        .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.sendEditingKey('ArrowLeft'))
-      Text('→').fontSize(11).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-        .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.sendEditingKey('ArrowRight'))
-      Text(this.shortcutLabel('C')).fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-        .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.copyRemoteSelection())
-      Text(this.shortcutLabel('V')).fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-        .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.pasteRemoteClipboard())
-      Text('粘贴').fontSize(10).fontColor('#E6EAF2').textAlign(TextAlign.Center).layoutWeight(1).height(22)
-        .backgroundColor('#1E2535').borderRadius(5)
-        .onClick(() => this.pastePhoneClipboard())
+  private activateShortcut(id: string, ev: ClickEvent): void {
+    if (ev.source === SourceType.TouchScreen) {
+      // 长按后在原位松手也不应触发回车等按键。
+      const elapsed = Date.now() - this.shortcutDownTime;
+      const tap = this.pressedShortcut === id && elapsed >= 0 && elapsed < 450;
+      this.pressedShortcut = '';
+      if (!tap) return;
     }
+    if (!this.canSendShortcut() || this.imePreview || !DEFAULT_SHORTCUTS.includes(id)) return;
+    if (id === 'Backspace') {
+      if (this.imeActive) this.deleteImeText(1, true);
+      else this.handlePadBackspace();
+      return;
+    }
+    if (id === 'Enter' && this.padOpen) {
+      this.handlePadEnter();
+      return;
+    }
+    this.commitPendingChar();
+    switch (id) {
+      case 'MacWindow': this.sendMacSwitch('Backquote'); break;
+      case 'MacApp': this.sendMacSwitch('Tab'); break;
+      case 'Copy': this.copyRemoteSelection(); break;
+      case 'Paste': this.pasteRemoteClipboard(); break;
+      case 'PhonePaste': this.pastePhoneClipboard(); break;
+      case 'CtrlAltDelete': this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'AltLeft', 'Delete'])); break;
+      default: this.sendEditingKey(id);
+    }
+  }
+
+  private shortcutText(id: string, full: boolean): string {
+    switch (id) {
+      case 'Enter': return '回车';
+      case 'Backspace': return '退格';
+      case 'Escape': return 'Esc';
+      case 'MacWindow': return full ? '切窗口 Cmd+~' : '窗口';
+      case 'MacApp': return full ? '切应用 Cmd+Tab' : '应用';
+      case 'ArrowLeft': return '←';
+      case 'ArrowRight': return '→';
+      case 'Copy': return this.shortcutLabel('C');
+      case 'Paste': return this.shortcutLabel('V');
+      case 'PhonePaste': return full ? '粘贴手机剪贴板' : '粘贴';
+      case 'MetaLeft': return 'Win/Cmd';
+      case 'CtrlAltDelete': return 'Ctrl+Alt+Del';
+      default: return id;
+    }
+  }
+
+  private shortcutWidth(bar: ShortcutBarMode, id: string): number {
+    if (bar === 'menu') {
+      if (id === 'MacApp' || id === 'MacWindow') return 96;
+      if (id === 'CtrlAltDelete') return 84;
+      if (id === 'MetaLeft' || id === 'Copy' || id === 'Paste') return 62;
+      return 46;
+    }
+    const width = bar === 'ime' ? this.imeBarWidth() : this.getPadWidth();
+    const count = this.visibleShortcuts(bar).length;
+    return Math.max(bar === 't9' ? 25 : 34, Math.floor((width - 18 - (count - 1) * 3) / count));
+  }
+
+  @Builder
+  ShortcutBar(bar: ShortcutBarMode) {
+    List({ space: bar === 'menu' ? 6 : 3 }) {
+      ForEach(this.visibleShortcuts(bar), (id: string) => {
+        ListItem() {
+          Text(this.shortcutText(id, bar === 'menu'))
+            .fontSize(bar === 'menu' ? 11 : 10)
+            .fontColor(id === 'CtrlAltDelete' ? '#FF9AA2' : '#E6EAF2')
+            .textAlign(TextAlign.Center)
+            .maxLines(1)
+            .width('100%')
+            .height('100%')
+        }
+        .accessibilityText(this.shortcutText(id, true))
+        .width(this.shortcutWidth(bar, id))
+        .height(bar === 'menu' ? 26 : bar === 't9' ? 24 : 22)
+        .borderRadius(bar === 'menu' ? 13 : 5)
+        .backgroundColor(id === 'CtrlAltDelete' ? '#38232A' : id === 'Enter' ? '#416BCA' :
+          id === 'MacWindow' || id === 'MacApp' ? '#293652' : '#1E2535')
+        .onTouch((ev: TouchEvent) => this.shortcutTouch(id, ev))
+        .onClick((ev: ClickEvent) => this.activateShortcut(id, ev), 8)
+      }, (id: string) => id)
+        .onMove((from: number, to: number) => this.moveShortcut(bar, from, to))
+    }
+    .listDirection(Axis.Horizontal)
+    .scrollBar(BarState.Off)
     .width('100%')
-    .height(!this.imeActive && this.padMode === '拼音' ? 28 : 22)
+    .height(bar === 'menu' ? 26 : bar !== 'ime' && this.padMode === '拼音' ? 28 : bar === 't9' ? 26 : 22)
   }
 
   @Builder
@@ -1875,6 +1961,16 @@ struct RemoteDesktopPage {
                 })
             }
             .width('100%')
+            .gesture(
+              PanGesture({ distance: 6 })
+                .onActionStart(() => {
+                  this.ctrlDragStartX = this.ctrlX;
+                  this.ctrlDragStartY = this.ctrlY;
+                })
+                .onActionUpdate((ev: GestureEvent) => {
+                  this.clampCtrlPos(this.ctrlDragStartX + ev.offsetX, this.ctrlDragStartY + ev.offsetY);
+                })
+            )
 
             Scroll() {
               Row({ space: 8 }) {
@@ -1971,30 +2067,7 @@ struct RemoteDesktopPage {
             .scrollable(ScrollDirection.Horizontal)
             .scrollBar(BarState.Off)
 
-            // 常用快捷键条
-            Scroll() {
-              Row({ space: 6 }) {
-                this.MacSwitchKeys(false)
-                Button('Esc').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Escape'])))
-                Button('Tab').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Tab'])))
-                Button('回车').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Enter'])))
-                Button('退格').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.ctl.sendInput(InputBuilder.chord(['Backspace'])))
-                Button(this.shortcutLabel('C')).height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.copyRemoteSelection())
-                Button(this.shortcutLabel('V')).height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.pasteRemoteClipboard())
-                Button('Win/Cmd').height(26).fontSize(11).backgroundColor('#1A202C').fontColor('#E6EAF2')
-                  .onClick(() => this.ctl.sendInput(InputBuilder.chord(['MetaLeft'])))
-                Button('Ctrl+Alt+Del').height(26).fontSize(11).backgroundColor('#38232A').fontColor('#FF9AA2')
-                  .onClick(() => this.ctl.sendInput(InputBuilder.chord(['ControlLeft', 'AltLeft', 'Delete'])))
-              }
-            }
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
+            this.ShortcutBar('menu')
           }
           .width(Math.min(560, Math.max(300, this.viewWidth - 24)))
           .padding(10)
@@ -2002,16 +2075,6 @@ struct RemoteDesktopPage {
           .borderRadius(14)
           .border({ width: 1, color: '#33FFFFFF' })
           .position({ x: this.ctrlX, y: this.ctrlY })
-          .gesture(
-            PanGesture({ distance: 6 })
-              .onActionStart(() => {
-                this.ctrlDragStartX = this.ctrlX;
-                this.ctrlDragStartY = this.ctrlY;
-              })
-              .onActionUpdate((ev: GestureEvent) => {
-                this.clampCtrlPos(this.ctrlDragStartX + ev.offsetX, this.ctrlDragStartY + ev.offsetY);
-              })
-          )
         }
       }
 
@@ -2050,6 +2113,16 @@ struct RemoteDesktopPage {
           }
           .width('100%')
           .height(24)
+          .gesture(
+            PanGesture({ distance: 4 })
+              .onActionStart(() => {
+                this.padDragStartX = this.padX >= 0 ? this.padX : Math.max(6, this.getFullViewWidth() - this.getPadWidth() - 14);
+                this.padDragStartY = this.padY >= 0 ? this.padY : Math.max(6, this.getFullViewHeight() - this.getPadHeight() - 14);
+              })
+              .onActionUpdate((ev: GestureEvent) => {
+                this.clampPadPos(this.padDragStartX + ev.offsetX, this.padDragStartY + ev.offsetY);
+              })
+          )
 
           if (this.padMode === '拼音') {
             this.PinyinBar()
@@ -2057,91 +2130,28 @@ struct RemoteDesktopPage {
 
           if (this.pinyin.keys.length > 0) {
             this.PinyinCandidates()
-          } else if (this.padLayout === 't9') {
-            // 候选/快捷行：多击选字或常用远程键
+          } else if (this.padLayout === 't9' && this.pendingChoices.length > 0) {
             Row({ space: 4 }) {
-              if (this.pendingChoices.length > 0) {
-                ForEach(this.pendingChoices, (ch: string, idx: number) => {
-                  Text(ch)
-                    .fontSize(12)
-                    .fontWeight(idx === this.pendingIndex ? FontWeight.Bold : FontWeight.Normal)
-                    .fontColor('#FFFFFF')
-                    .textAlign(TextAlign.Center)
-                    .constraintSize({ minWidth: 24 })
-                    .height(24)
-                    .padding({ left: 5, right: 5 })
-                    .backgroundColor(idx === this.pendingIndex ? '#4D7CFE' : '#252E42')
-                    .borderRadius(6)
-                    .onClick(() => this.pickPendingChoice(idx))
-                })
-              } else {
-                Text('Esc')
-                  .fontSize(10)
-                  .fontColor('#E6EAF2')
+              ForEach(this.pendingChoices, (ch: string, idx: number) => {
+                Text(ch)
+                  .fontSize(12)
+                  .fontWeight(idx === this.pendingIndex ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor('#FFFFFF')
                   .textAlign(TextAlign.Center)
-                  .layoutWeight(1)
+                  .constraintSize({ minWidth: 24 })
                   .height(24)
-                  .backgroundColor('#1E2535')
+                  .padding({ left: 5, right: 5 })
+                  .backgroundColor(idx === this.pendingIndex ? '#4D7CFE' : '#252E42')
                   .borderRadius(6)
-                  .onClick(() => {
-                    this.commitPendingChar();
-                    this.ctl.sendInput(InputBuilder.chord(['Escape']));
-                  })
-                Text('Tab')
-                  .fontSize(10)
-                  .fontColor('#E6EAF2')
-                  .textAlign(TextAlign.Center)
-                  .layoutWeight(1)
-                  .height(24)
-                  .backgroundColor('#1E2535')
-                  .borderRadius(6)
-                  .onClick(() => {
-                    this.commitPendingChar();
-                    this.ctl.sendInput(InputBuilder.chord(['Tab']));
-                  })
-                this.MacSwitchKeys(true)
-                Text('←')
-                  .fontSize(11)
-                  .fontColor('#E6EAF2')
-                  .textAlign(TextAlign.Center)
-                  .layoutWeight(1)
-                  .height(24)
-                  .backgroundColor('#1E2535')
-                  .borderRadius(6)
-                  .onClick(() => {
-                    this.commitPendingChar();
-                    this.ctl.sendInput(InputBuilder.chord(['ArrowLeft']));
-                  })
-                Text('→')
-                  .fontSize(11)
-                  .fontColor('#E6EAF2')
-                  .textAlign(TextAlign.Center)
-                  .layoutWeight(1)
-                  .height(24)
-                  .backgroundColor('#1E2535')
-                  .borderRadius(6)
-                  .onClick(() => {
-                    this.commitPendingChar();
-                    this.ctl.sendInput(InputBuilder.chord(['ArrowRight']));
-                  })
-                Text('粘贴')
-                  .fontSize(10)
-                  .fontColor('#E6EAF2')
-                  .textAlign(TextAlign.Center)
-                  .layoutWeight(1)
-                  .height(24)
-                  .backgroundColor('#1E2535')
-                  .borderRadius(6)
-                  .onClick(() => {
-                    this.commitPendingChar();
-                    this.pastePhoneClipboard();
-                  })
-              }
+                  .onClick(() => this.pickPendingChoice(idx))
+              })
             }
             .width('100%')
-            .height(this.padMode === '拼音' ? 28 : 26)
+            .height(26)
+          } else if (this.padLayout === 't9') {
+            this.ShortcutBar('t9')
           } else {
-            this.CompactShortcuts()
+            this.ShortcutBar('qwerty')
           }
 
           if (this.padLayout === 't9') {
@@ -2376,16 +2386,6 @@ struct RemoteDesktopPage {
           x: this.padX >= 0 ? this.padX : Math.max(6, this.getFullViewWidth() - this.getPadWidth() - 14),
           y: this.padY >= 0 ? this.padY : Math.max(6, this.getFullViewHeight() - this.getPadHeight() - 14),
         })
-        .gesture(
-          PanGesture({ distance: 4 })
-            .onActionStart(() => {
-              this.padDragStartX = this.padX >= 0 ? this.padX : Math.max(6, this.getFullViewWidth() - this.getPadWidth() - 14);
-              this.padDragStartY = this.padY >= 0 ? this.padY : Math.max(6, this.getFullViewHeight() - this.getPadHeight() - 14);
-            })
-            .onActionUpdate((ev: GestureEvent) => {
-              this.clampPadPos(this.padDragStartX + ev.offsetX, this.padDragStartY + ev.offsetY);
-            })
-        )
       }
 
       // 系统输入法绘制按键与候选，AirHand 保留悬浮框、预上屏和远控快捷键。
@@ -2398,9 +2398,11 @@ struct RemoteDesktopPage {
               .fontWeight(FontWeight.Medium)
               .maxLines(1)
               .layoutWeight(1)
-            if (!this.imePreview) {
-              this.ImeButton('退格', () => this.deleteImeText(1, true), '#242D42')
-              this.ImeButton('回车', () => this.sendEditingKey('Enter'), '#416BCA')
+            if (!this.imePreview && this.imeBarWidth() >= 335) {
+              Text('长按快捷键拖动排序')
+                .fontSize(10)
+                .fontColor('#9AA4BC')
+                .margin({ right: 5 })
             }
             this.ImeButton('9宫格', () => this.openFloatingPad('t9'), '#3A5A9C')
             this.ImeButton('26键', () => this.openFloatingPad('qwerty'), '#3A5A9C')
@@ -2408,6 +2410,17 @@ struct RemoteDesktopPage {
           }
           .width('100%')
           .height(24)
+          .gesture(
+            PanGesture({ distance: 4 })
+              .onActionStart(() => {
+                this.imeBarStartX = this.imeLeft();
+                this.imeBarStartY = this.imeTop();
+              })
+              .onActionUpdate((ev: GestureEvent) => {
+                this.imeBarX = Math.max(6, this.imeBarStartX + ev.offsetX);
+                this.imeBarY = Math.max(0, this.imeBarStartY + ev.offsetY);
+              })
+          )
           if (this.imePreview) {
             Text(this.imePreview)
               .fontSize(12)
@@ -2417,7 +2430,7 @@ struct RemoteDesktopPage {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           } else {
-            this.CompactShortcuts()
+            this.ShortcutBar('ime')
           }
         }
         .width(this.imeBarWidth())
@@ -2427,17 +2440,6 @@ struct RemoteDesktopPage {
         .borderRadius(14)
         .border({ width: 1, color: '#3DFFFFFF' })
         .position({ x: this.imeLeft(), y: this.imeTop() })
-        .gesture(
-          PanGesture({ distance: 4 })
-            .onActionStart(() => {
-              this.imeBarStartX = this.imeLeft();
-              this.imeBarStartY = this.imeTop();
-            })
-            .onActionUpdate((ev: GestureEvent) => {
-              this.imeBarX = Math.max(6, this.imeBarStartX + ev.offsetX);
-              this.imeBarY = Math.max(0, this.imeBarStartY + ev.offsetY);
-            })
-        )
       }
     }
     .width('100%')

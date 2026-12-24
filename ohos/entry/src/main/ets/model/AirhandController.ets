@@ -424,6 +424,7 @@ export class AirhandController {
       privacy: this.settings.privacy,
       mouseMode: this.settings.mouseMode,
       terminalFont: this.settings.terminalFont,
+      shortcutOrder: this.settings.shortcutOrder?.slice(),
     };
     return copy;
   }

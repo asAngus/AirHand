@@ -70,6 +70,7 @@ export interface AppSettings {
   privacy: boolean;
   mouseMode: MouseMode;
   terminalFont: number;
+  shortcutOrder?: string[];
 }
 
 export interface Problem {

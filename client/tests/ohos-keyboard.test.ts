@@ -12,7 +12,7 @@ function source(name: string) {
     .replace(/^export /gm, "");
 }
 
-function keyboard() {
+function keyboard(savedOrder: string[] = []) {
   const page = source("pages/RemoteDesktopPage").split(/^  (?:@Builder|build\(\) \{)/m)[0]
     .replace("@Entry\n@Component\nstruct ", "class ").replaceAll("@State ", "");
   const parts = ["utils/InputProtocol", "utils/PinyinData", "utils/PinyinPhrases", "utils/Pinyin"]
@@ -23,6 +23,8 @@ function keyboard() {
   const listeners = new Map<string, (...args: any[]) => unknown>();
   const selections: [string, number, number][] = [];
   const calls: string[] = [];
+  const orders: string[][] = [];
+  const time = { ms: 0 };
   const ime = {
     on(name: string, listener: (...args: any[]) => unknown) {
       assert.ok(!listeners.has(name), "重复注册 " + name);
@@ -49,6 +51,11 @@ function keyboard() {
     AirhandController: { get: () => ({
       sendInput: (events: any[]) => sent.push(...events),
       getSession: () => session,
+      getSettings: () => ({ shortcutOrder: [...savedOrder], preset: "balanced" }),
+      updateSettings: (settings: { shortcutOrder: string[]; preset: string }) => {
+        assert.equal(settings.preset, "balanced");
+        orders.push([...settings.shortcutOrder]);
+      },
       subscribe: (cb: () => void) => { notify = cb; },
       getContext: () => null,
     }) },
@@ -61,6 +68,8 @@ function keyboard() {
     KeyCode: { KEYCODE_A: 2017, KEYCODE_Z: 2042, KEYCODE_TAB: 2049, KEYCODE_GRAVE: 2056,
       KEYCODE_META_LEFT: 2076, KEYCODE_META_RIGHT: 2077 },
     KeyType: { Down: 0, Up: 1 },
+    SourceType: { TouchScreen: 2 }, TouchType: { Down: 0, Up: 1, Cancel: 3 },
+    Date: { now: () => time.ms },
     setTimeout: (cb: () => void) => { timers.set(1, cb); return 1; },
     clearTimeout: (id: number) => timers.delete(id),
   });
@@ -75,12 +84,113 @@ function keyboard() {
     Object.assign(session, { sid, phase, viewOnly, handle });
     notify();
   };
-  return { pad, type, timers, changeSession, ime, calls, emit, listeners, selections,
+  return { pad, type, timers, changeSession, ime, calls, emit, listeners, selections, orders, time,
     events: () => JSON.parse(JSON.stringify(sent)) };
 }
 
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const replaceAll = { start: -1, end: -1 };
+
+test("四个快捷栏默认 Tab、回车在前，拖动只改顺序，重开后沿用", () => {
+  const { pad, orders, events } = keyboard();
+  pad.aboutToAppear();
+  const bars = ["ime", "menu", "qwerty", "t9"];
+  for (const bar of bars) assert.deepEqual([...pad.visibleShortcuts(bar)].slice(0, 2), ["Tab", "Enter"]);
+  const before = [...pad.visibleShortcuts("ime")];
+  pad.moveShortcut("ime", before.indexOf("Escape"), 0);
+  assert.deepEqual([...pad.visibleShortcuts("ime")], ["Escape", ...before.filter(id => id !== "Escape")]);
+  pad.moveShortcut("t9", 0, 2);
+  assert.equal(orders.length, 2);
+  assert.deepEqual(events(), []);
+  const reopened = keyboard(orders[1]).pad;
+  reopened.aboutToAppear();
+  for (const bar of bars) {
+    assert.deepEqual([...reopened.visibleShortcuts(bar)], [...pad.visibleShortcuts(bar)]);
+    assert.deepEqual([...reopened.visibleShortcuts(bar)].slice(0, 3), ["Tab", "Enter", "Escape"]);
+  }
+});
+
+test("快捷栏过滤损坏配置，跨平台拖动保留隐藏的 Mac 组合键和菜单专属键", () => {
+  const { pad, orders } = keyboard(["MacWindow", "Enter", "Enter", "obsolete", "MacApp", "Tab"]);
+  pad.aboutToAppear();
+  assert.deepEqual([...pad.visibleShortcuts("ime")].slice(0, 4), ["MacWindow", "Enter", "MacApp", "Tab"]);
+  pad.session.platform = "windows";
+  const before = [...pad.visibleShortcuts("menu")];
+  assert.deepEqual(before.slice(0, 2), ["Enter", "Tab"]);
+  assert.ok(!before.includes("MacApp") && !before.includes("MacWindow") && !before.includes("obsolete"));
+  assert.ok(before.includes("CtrlAltDelete") && !pad.visibleShortcuts("ime").includes("CtrlAltDelete"));
+  pad.moveShortcut("menu", 0, before.length - 1);
+  assert.deepEqual([...pad.visibleShortcuts("menu")], [...before.slice(1), "Enter"]);
+  assert.equal(orders[0].length, new Set(orders[0]).size);
+  assert.ok(!orders[0].includes("obsolete"));
+  const mac = keyboard(orders[0]).pad;
+  mac.aboutToAppear();
+  assert.equal(mac.visibleShortcuts("ime")[0], "MacWindow");
+  assert.equal(mac.visibleShortcuts("ime")[2], "MacApp");
+  pad.moveShortcut("menu", -1, 0);
+  pad.moveShortcut("menu", 1, 1);
+  pad.moveShortcut("menu", 0, 100);
+  assert.equal(orders.length, 1);
+});
+
+test("真实设置保存排序，进程重启和更改画质后仍保留独立副本", () => {
+  const store = new Map<string, string>();
+  const js = stripTypeScriptTypes([
+    source("model/Types"), source("model/Storage"), source("model/AirhandController"),
+    "const ctl = AirhandController.get(); ctl.restartServers = () => {}; ctl.init({}); ctl;",
+  ].join("\n"));
+  const start = () => runInNewContext(js, {
+    bridge: { init() {} },
+    preferences: { getPreferencesSync: () => ({
+      getSync: (key: string, fallback: string) => store.get(key) ?? fallback,
+      putSync: (key: string, value: string) => store.set(key, value),
+      async flush() {},
+    }) },
+  });
+  const first = start();
+  assert.equal(first.getSettings().shortcutOrder, undefined);
+  const { pad, orders } = keyboard();
+  pad.aboutToAppear();
+  pad.moveShortcut("ime", 1, 0);
+  first.updateSettings({ ...first.getSettings(), shortcutOrder: orders[0] });
+  const second = start();
+  const copy = second.getSettings();
+  copy.shortcutOrder.reverse();
+  assert.deepEqual([...second.getSettings().shortcutOrder], orders[0]);
+  second.updateSettings({ ...second.getSettings(), preset: "hd" });
+  const settings = start().getSettings();
+  assert.equal(settings.preset, "hd");
+  assert.deepEqual([...settings.shortcutOrder], orders[0]);
+});
+
+test("长按、取消与拖放不误发远程按键，短按仍触发 Tab、回车和 Mac 切换", () => {
+  const { pad, events, changeSession, time } = keyboard();
+  pad.aboutToAppear();
+  const down = (id: string) => pad.shortcutTouch(id, { type: 0 });
+  const click = (id: string, ms = 80) => {
+    time.ms += ms;
+    pad.activateShortcut(id, { source: 2 });
+  };
+  down("Enter");
+  click("Enter", 700);
+  down("Tab");
+  pad.shortcutTouch("Tab", { type: 3 });
+  click("Tab");
+  down("Enter");
+  pad.moveShortcut("menu", 1, 0);
+  click("Enter");
+  down("Tab");
+  changeSession(2);
+  click("Tab");
+  assert.deepEqual(events(), []);
+  for (const id of ["Tab", "Enter", "MacWindow", "MacApp"]) { down(id); click(id); }
+  assert.deepEqual(events().filter((e: any) => e.down).map((e: any) => e.code),
+    ["Tab", "Enter", "MetaLeft", "Backquote", "MetaLeft", "Tab"]);
+  changeSession(2, "live", true);
+  down("Enter");
+  click("Enter");
+  assert.equal(events().length, 12);
+});
 
 test("默认系统键盘在悬浮框预览拼音，选词、联想和预上屏确认各发送一次", async () => {
   const { pad, emit, calls, events } = keyboard();

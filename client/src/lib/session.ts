@@ -91,7 +91,7 @@ export type SessionState = "connecting" | "live" | "reconnecting" | "waiting" | 
 export type DesktopMode = "desktop" | "viewOnly" | "application" | "extension";
 type VideoMode = "active" | "background" | "paused";
 /** fit 和 localFit 都把画面放进窗口，只有 fit 按窗口限制串流分辨率；native 按固定倍率显示。 */
-export const SCALE_MODES = ["fit", "localFit", "native"] as const;
+export const SCALE_MODES = ["fit", "localFit", "fill", "native"] as const;
 export type ScaleMode = (typeof SCALE_MODES)[number];
 /** 固定倍率（1:1 单独列为“原始大小”） */
 export const ZOOM_LEVELS = [0.5, 0.75, 1.5, 2, 2.5, 3, 3.5, 4] as const;
@@ -223,6 +223,14 @@ export class RemoteSession implements GamepadTarget {
   audioError: string | null = null;
   settings: QualitySettings;
   scaleMode: ScaleMode = "fit";
+  private fullscreenFit = false;
+  private explicitFullscreenSize = false;
+
+  /** 全屏临时适配不写回设备的窗口倍率。 */
+  get displayScaleMode(): ScaleMode {
+    return this.fullscreenFit ? "localFit" : this.scaleMode;
+  }
+
   /** 本地缩放收到的画面；不改变画质设置 */
   zoom = 1;
   /** 双向同步剪贴板文本 */
@@ -1332,7 +1340,9 @@ export class RemoteSession implements GamepadTarget {
 
   setScaleMode(m: ScaleMode, zoom = 1) {
     const nextZoom = m === "native" && Number.isFinite(zoom) ? Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom)) : 1;
-    if (this.scaleMode === m && this.zoom === nextZoom) return;
+    this.explicitFullscreenSize = !!store.get().immersive && m === "native";
+    if (!this.fullscreenFit && this.scaleMode === m && this.zoom === nextZoom) return;
+    this.fullscreenFit = false;
     const host = this.hostEl;
     const beforeHost = host?.getBoundingClientRect();
     const before = host && this.screen.getBoundingClientRect();
@@ -1357,7 +1367,7 @@ export class RemoteSession implements GamepadTarget {
     }
     if (this.mode === "desktop" || this.viewOnly) {
       this.onDisplaySettingsChange?.({
-        viewStyle: m === "fit" ? null : m === "localFit" ? { mode: m } : { mode: m, percent: nextZoom * 100 },
+        viewStyle: m === "fit" ? null : m === "native" ? { mode: m, percent: nextZoom * 100 } : { mode: m },
       });
     }
     this.emit();
@@ -1496,11 +1506,23 @@ export class RemoteSession implements GamepadTarget {
     const dpr = devicePixelRatio || 1;
     const r = host.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) this.viewport = { w: Math.floor(r.width * dpr), h: Math.floor(r.height * dpr) };
-    // 两种适应窗口的布局相同；固定倍率不受窗口大小限制。
+    const main = this.mainStreams;
+    const singleDesktop = this.interactive && main.length === 1 && !this.popouts.size
+      && (this.mode === "desktop" || this.viewOnly) && !this.extension && !this.allDisplays;
+    const immersive = store.get().immersive;
+    if (!immersive) this.explicitFullscreenSize = false;
+    const macFullscreen = singleDesktop && this.hostPlatform === "mac" && !!immersive;
+    // Retina 上一帧 1080p 在 1:1 下可能只占半个窗口。仅放大小画面，保留超大画面的滚动和手选倍率。
+    const frame = this.frames[main[0]];
+    const fullscreenFit = macFullscreen && !this.explicitFullscreenSize && this.scaleMode === "native" && this.zoom === 1
+      && !!frame && !!this.viewport && frame.w < this.viewport.w && frame.h < this.viewport.h;
+    if (this.fullscreenFit !== fullscreenFit) {
+      this.fullscreenFit = fullscreenFit;
+      host.classList.toggle("native", this.nativeScale);
+      this.emit();
+    }
     const area = this.nativeScale ? null : this.viewport;
     const zoom = this.nativeScale ? this.zoom : 1;
-    // 在主窗口里的是第几路；每一路占的那一块（设备像素，相对整个画面的左上角）、整个画面的大小，以及要不要对齐到设备像素
-    const main = this.mainStreams;
     let tiles: Rect[] = [];
     let box = { w: 0, h: 0 };
     // 好几路时每一块都在整数设备像素上：整个画面对齐了，1:1 显示的那几路就不会发虚
@@ -1508,11 +1530,14 @@ export class RemoteSession implements GamepadTarget {
     if (main.length === 1) {
       const m = main[0];
       const { w: fw, h: fh } = this.frameSize(m);
-      const size = area ? fitSize(fw, fh, area.w, area.h) : { w: Math.round(fw * zoom), h: Math.round(fh * zoom) };
+      const fill = singleDesktop && this.scaleMode === "fill";
+      const size = !area ? { w: Math.round(fw * zoom), h: Math.round(fh * zoom) }
+        : fill ? area : fitSize(fw, fh, area.w, area.h, !macFullscreen);
       tiles = [{ x: 0, y: 0, w: size.w, h: size.h }];
       box = size;
       // 固定缩小按解码尺寸乘倍率，不能再按窗口拟合。放大倍率仍由浏览器处理，避免生成超大纹理。
-      const target: Area | null = zoom < 1 ? { w: size.w, h: size.h, fixed: true } : area;
+      const target: Area | null = zoom < 1 || fill || (macFullscreen && area)
+        ? { w: size.w, h: size.h, fixed: true } : area;
       snap = this.sendLayout(m, target, size);
     } else if (main.length > 1) {
       const placed = layoutTiles(placeDisplays(main.map((i) => this.displays[this.shown[i]])), area, zoom);
@@ -1623,7 +1648,7 @@ export class RemoteSession implements GamepadTarget {
 
   /** 固定倍率显示（包括 1:1，超出窗口时可滚动） */
   private get nativeScale() {
-    return this.scaleMode === "native" && this.interactive;
+    return this.displayScaleMode === "native" && this.interactive;
   }
 
   /** 现在显示几路画面：对方说的（显示器的序号都对得上、都有 canvas 时），至少一路 */

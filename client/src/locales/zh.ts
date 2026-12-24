@@ -687,6 +687,7 @@ export default {
   "scale.title": "显示方式",
   "scale.fit": "适应窗口",
   "scale.localFit": "适应窗口（保留串流分辨率）",
+  "scale.fill": "铺满窗口（拉伸）",
   "scale.native": "原始大小（1:1）",
   "scale.zoomPercent": "缩放至 {percent}%",
   "scale.zoomScrollbar": "按百分比缩放时，画面超出窗口后只能用滚动条查看",

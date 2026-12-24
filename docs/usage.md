@@ -364,7 +364,8 @@ The desktop app remembers the view style and zoom level per device for both remo
 
 - **Fit window** (default) usually scales the picture on the host to save bandwidth. When viewing a single Mac display from the Windows desktop app, smaller windows keep up to 1080p of detail before scaling down to local display pixels. This can use more bandwidth within the selected quality limits. Resizing the window leaves the Mac display resolution unchanged.
 - **Fit window (keep stream resolution)**: the controller scales the entire picture to fit without stretching or scrollbars. Resizing the window doesn't change the stream resolution. This can use more bandwidth and decoding power than the default. Second display sessions already work this way, so they don't list this option separately.
-- **Actual size (1:1)**: each received pixel maps to one local display pixel. If the picture exceeds the window, the scroll styles above apply.
+- **Fill window (stretch)** scales a single desktop to the entire viewing area without cropping or changing the remote resolution. The image stretches if the aspect ratios differ.
+- **Actual size (1:1)**: When viewing a single Mac desktop in fullscreen, a picture smaller than the viewport in both dimensions temporarily scales up proportionally. Exit fullscreen or select Actual size again to restore 1:1. At actual size, each received pixel maps to one local display pixel. If the picture exceeds the window, the scroll styles above apply.
 - **Zoom to 50%, 75% or 150%–400%**: shrink or enlarge the picture locally by a fixed factor. Switching zoom levels keeps the center of the visible picture in view. Use the scrollbars if the picture still exceeds the window. As with 1:1, the window doesn't limit the stream resolution.
 
 When the remote screen is larger than the requested resolution, the host scales it on the GPU when possible to keep latency low. CPU scaling is an automatic fallback.

@@ -677,6 +677,7 @@ const en: Record<MsgKey, Msg> = {
   "scale.title": "View style",
   "scale.fit": "Fit window",
   "scale.localFit": "Fit window (keep stream resolution)",
+  "scale.fill": "Fill window (stretch)",
   "scale.native": "Actual size (1:1)",
   "scale.zoomPercent": "Zoom to {percent}%",
   "scale.zoomScrollbar": "At a fixed zoom level, use scrollbars if the picture exceeds the window",

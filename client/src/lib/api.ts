@@ -514,7 +514,7 @@ export interface SavedDevice {
   /** 新建远程桌面时请求静音对方的默认输出，不影响本机播放。 */
   autoHostMute?: boolean;
   /** 远程桌面的本地显示方式。默认适应窗口不记，原始大小是 100%。 */
-  viewStyle?: { mode: "localFit" } | { mode: "native"; percent: number } | null;
+  viewStyle?: { mode: "localFit" | "fill" } | { mode: "native"; percent: number } | null;
   /** 用户在普通桌面应用的虚拟屏设置，不是 Windows 读回的实际值。 */
   virtualDisplay?: VirtualDisplaySettings | null;
   virtualLayout?: VirtualMonitor[];

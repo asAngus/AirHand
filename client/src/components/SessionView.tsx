@@ -77,7 +77,7 @@ export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: 
       s.detach();
     };
   }, [s, interactive]);
-  const native = interactive && s.scaleMode === "native";
+  const native = interactive && s.displayScaleMode === "native";
   // 自动滚动、边缘滚动时不显示滚动条（见 scroll-style.ts）
   return <div ref={ref} className={`canvas-host ${native ? "native" : ""} ${native && !s.annotating && s.zoom === 1 && scrollStyle !== "bar" ? "auto-scroll" : ""}`} />;
 }
@@ -152,6 +152,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
   useT();
   useSession(s);
   const immersive = useStore((st) => st.immersive);
+  useLayoutEffect(() => s.refreshLayout(), [s, immersive]);
   const confirm = useStore((st) => st.confirm);
   const multi = useStore((st) => st.sessions.length > 1);
   const title = useSessionTitle(s);
@@ -980,7 +981,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           )}
           {(!s.application || (s.appWindow && !detachedApp)) && <div className="menu-anchor">
             <button
-              className={`tb-btn icon ${s.scaleMode !== "fit" ? "on" : ""}`} aria-expanded={menu === "scale"}
+              className={`tb-btn icon ${s.displayScaleMode !== "fit" ? "on" : ""}`} aria-expanded={menu === "scale"}
               title={t("scale.title")}
               aria-label={t("scale.title")}
               onClick={() => toggleMenu("scale")}
@@ -1150,9 +1151,9 @@ function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
 function ScaleMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   const scrollStyle = useStore((st) => st.scrollStyle);
   // 按百分比缩放后仍超出窗口时只用滚动条，自动滚动、边缘滚动只用在 1:1。
-  const fixedZoom = s.scaleMode === "native" && s.zoom !== 1;
+  const fixedZoom = s.displayScaleMode === "native" && s.zoom !== 1;
   const option = (mode: ScaleMode, zoom = 1) => {
-    const active = s.scaleMode === mode && s.zoom === zoom;
+    const active = s.displayScaleMode === mode && s.zoom === zoom;
     return (
       <button
         key={`${mode}-${zoom}`}
@@ -1171,7 +1172,8 @@ function ScaleMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   return (
     <Dropdown onClose={onClose} className="scale-menu">
       {/* 扩展屏本来就不按窗口限制分辨率，两种适应窗口一样。 */}
-      {SCALE_MODES.map((m) => m === "localFit" && s.extension ? null : option(m))}
+      {SCALE_MODES.map((m) => (m === "localFit" && s.extension) ||
+        (m === "fill" && (s.extension || s.allDisplays || s.application)) ? null : option(m))}
       <div className="dd-sep" />
       <div className="scale-levels">
         {ZOOM_LEVELS.map((zoom) => option("native", zoom))}

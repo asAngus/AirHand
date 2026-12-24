@@ -63,10 +63,10 @@ export function stricter(a: number, b: number): number {
 
 /**
  * 画面 `fw`×`fh` 在 `vw`×`vh` 的区域里显示多大（都是设备像素）：
- * 和区域差不多大（放大不到 SNAP）时 1:1（`exact`），否则等比缩放到正好放下。
+ * 默认在放大不到 SNAP 时保持 1:1（`exact`），否则等比缩放到正好放下。
  */
-export function fitSize(fw: number, fh: number, vw: number, vh: number): { w: number; h: number; exact: boolean } {
+export function fitSize(fw: number, fh: number, vw: number, vh: number, snap = true): { w: number; h: number; exact: boolean } {
   const s = Math.min(vw / fw, vh / fh);
-  if (s >= 1 && s < SNAP) return { w: fw, h: fh, exact: true };
-  return { w: Math.max(1, Math.floor(fw * s)), h: Math.max(1, Math.floor(fh * s)), exact: false };
+  if (s === 1 || (snap && s > 1 && s < SNAP)) return { w: fw, h: fh, exact: true };
+  return { w: Math.max(1, Math.floor(fw * s + 1e-6)), h: Math.max(1, Math.floor(fh * s + 1e-6)), exact: false };
 }

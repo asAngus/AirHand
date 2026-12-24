@@ -115,9 +115,9 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
     link: sandbox.api, server: "a:4433",
     attempt: new ConnectionAttempt(), disposed: false, sid: null, state: "connecting", mode: "desktop", settings: {},
     annotating: false, annotationGeneration: 0,
-    mainVideo: "active", videoMode: "active",
+    mainVideo: "active", videoMode: "active", interactive: false,
     sentView: null, viewAt: -Infinity, viewport: null, displays: [], currentDisplay: 0,
-    shown: [0], maxStreams: 1, allDisplays: false, wantName: null, sentLayouts: [],
+    shown: [0], maxStreams: 1, allDisplays: false, wantName: null, sentLayouts: [], fullscreenFit: false,
     // 第 0 路的 canvas（构造函数里建的）；之后要的假的 canvas 由 newCanvas 建（记着它在哪个窗口里）
     canvases: [fakeCanvas()], canvasHome: [null], screen: { style: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
     newCanvas(home: any) { const c: any = fakeCanvas(); c.home = home; return c; },
@@ -617,6 +617,94 @@ test("本地适应窗口：解除窗口对串流的限制，缩放和指针定�
   s.setScaleMode("fit");
   assert.deepEqual(limits(), [946, 0, 720]);
   assert.equal(h.calls.some((c) => c[0] === "settings"), false);
+});
+
+function retinaMacSession() {
+  const h = sessionHarness(undefined, "desktop", "mac", 2);
+  const s = h.create("desktop", undefined, { viewStyle: { mode: "native", percent: 100 } });
+  const bounds = { left: 0, top: 0, width: 1440, height: 900 };
+  const patches: any[] = [];
+  Object.assign(s, {
+    sid: 7, settings: { maxShort: 1080 }, hostPlatform: "mac",
+    hostEl: { getBoundingClientRect: () => bounds, classList: { toggle() {} }, scrollLeft: 0, scrollTop: 0 },
+    displays: [{ index: 0, name: "Mac", width: 1920, height: 1080 }],
+    frames: [{ w: 1920, h: 1080 }],
+    onDisplaySettingsChange: (patch: object) => patches.push(plain(patch)),
+  });
+  s.setInteractive(true);
+  const size = () => [s.screen.style.width, s.screen.style.height];
+  return { h, s, bounds, patches, size };
+}
+
+test("Mac 全屏：1:1 小画面等比放大，退出恢复，手选倍率优先", () => {
+  const { h, s, bounds, patches, size } = retinaMacSession();
+  assert.deepEqual(size(), ["960px", "540px"]);
+  h.store.immersive = true;
+  s.refreshLayout();
+  assert.deepEqual(size(), ["1440px", "810px"]);
+  assert.deepEqual(plain(s.locate(1080, 405)), { stream: 0, x: 0.75, y: 0.5 });
+  bounds.width = 984;
+  s.refreshLayout();
+  assert.deepEqual(size(), ["984px", "553.5px"]);
+  h.store.immersive = false;
+  s.refreshLayout();
+  assert.deepEqual(size(), ["960px", "540px"]);
+  assert.deepEqual(patches, []);
+  h.store.immersive = true;
+  s.refreshLayout();
+  s.setScaleMode("native");
+  assert.deepEqual(size(), ["960px", "540px"]);
+  s.setScaleMode("native", 0.75);
+  assert.deepEqual(size(), ["720px", "405px"]);
+  assert.equal(h.calls.some(c => c[0] === "settings" || c[0] === "resolution"), false);
+});
+
+test("全屏适配仅作用于单屏 Mac 小画面，不覆盖其它主机、滚动或固定倍率", () => {
+  const { h, s, bounds, size, patches } = retinaMacSession();
+  h.store.immersive = true;
+  s.hostPlatform = "windows";
+  s.refreshLayout();
+  assert.deepEqual(size(), ["960px", "540px"]);
+  s.hostPlatform = "mac";
+  s.allDisplays = true;
+  s.refreshLayout();
+  assert.deepEqual(size(), ["960px", "540px"]);
+  s.allDisplays = false;
+  bounds.height = 480;
+  s.refreshLayout();
+  assert.deepEqual(size(), ["960px", "540px"]);
+  bounds.height = 810;
+  s.refreshLayout();
+  assert.equal(s.displayScaleMode, "localFit");
+  assert.deepEqual(size(), ["1440px", "810px"]);
+  assert.deepEqual(patches, []);
+  s.setScaleMode("native", 1.5);
+  h.store.immersive = false;
+  s.refreshLayout();
+  h.store.immersive = true;
+  s.refreshLayout();
+  assert.equal(s.displayScaleMode, "native");
+  assert.deepEqual(size(), ["1440px", "810px"]);
+  assert.deepEqual(patches, [{ viewStyle: { mode: "native", percent: 150 } }]);
+});
+
+test("铺满窗口：不同比例按可用宽高绘制，指针映射到全幅，缩略图不拉伸", () => {
+  const { s, bounds, patches, size } = retinaMacSession();
+  s.setScaleMode("fill");
+  assert.deepEqual(size(), ["1440px", "900px"]);
+  assert.deepEqual(patches, [{ viewStyle: { mode: "fill" } }]);
+  assert.deepEqual(plain(s.locate(1439, 899)), { stream: 0, x: 1439 / 1440, y: 899 / 900 });
+  bounds.width = 800;
+  bounds.height = 500;
+  s.refreshLayout();
+  assert.deepEqual(size(), ["800px", "500px"]);
+  assert.deepEqual(plain(s.locate(400, 250)), { stream: 0, x: 0.5, y: 0.5 });
+  s.setInteractive(false);
+  assert.deepEqual(size(), ["800px", "450px"]);
+  s.setInteractive(true);
+  assert.deepEqual(size(), ["800px", "500px"]);
+  s.setScaleMode("fit");
+  assert.deepEqual(size(), ["800px", "450px"]);
 });
 
 test("Windows 看 Mac：1080p 缩窗保留串流细节，按物理像素缩小，低画质和缩略图仍受限", () => {
@@ -2358,7 +2446,7 @@ test("桌面和仅观看恢复本地显示方式，固定倍率与 Windows 缩�
   const saved = { virtualDisplay: { width: 0, height: 0, scale: 125, follow: false } };
   const s = h.create("desktop", undefined, saved);
   s.onDisplaySettingsChange = (patch: object) => Object.assign(saved, plain(patch));
-  for (const [mode, zoom] of [["native", 1.5], ["native", 1], ["localFit", 1], ["fit", 1]] as const) {
+  for (const [mode, zoom] of [["native", 1.5], ["native", 1], ["localFit", 1], ["fill", 1], ["fit", 1]] as const) {
     s.setScaleMode(mode, zoom);
     const next = h.create("viewOnly", undefined, saved);
     assert.deepEqual([next.scaleMode, next.zoom], [mode, zoom]);

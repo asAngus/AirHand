@@ -110,13 +110,14 @@ pub struct Device {
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum ViewStyle {
     LocalFit,
+    Fill,
     Native { percent: u16 },
 }
 
 impl ViewStyle {
     fn valid(&self) -> bool {
         match self {
-            Self::LocalFit => true,
+            Self::LocalFit | Self::Fill => true,
             Self::Native { percent } => {
                 matches!(percent, 50 | 75 | 100 | 150 | 200 | 250 | 300 | 350 | 400)
             }
@@ -283,6 +284,7 @@ fn view_style_from(item: &Item) -> Option<ViewStyle> {
     let t = item.as_table_like()?;
     match t.get("mode")?.as_str()? {
         "localFit" => Some(ViewStyle::LocalFit),
+        "fill" => Some(ViewStyle::Fill),
         "native" => Some(ViewStyle::Native {
             percent: u16::try_from(t.get("percent")?.as_integer()?).ok()?,
         })
@@ -448,6 +450,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
         match style {
             ViewStyle::LocalFit => {
                 it.insert("mode", "localFit".into());
+            }
+            ViewStyle::Fill => {
+                it.insert("mode", "fill".into());
             }
             ViewStyle::Native { percent } => {
                 it.insert("mode", "native".into());
@@ -755,6 +760,12 @@ mod tests {
         let json = serde_json::to_value(&d).unwrap();
         assert_eq!(json["viewStyle"]["mode"], "localFit");
         assert_eq!(json["virtualDisplay"]["scale"], 1);
+        assert_eq!(serde_json::from_value::<Device>(json).unwrap(), d);
+        assert_eq!(from_table(&to_table(&d).unwrap()), Some(d.clone()));
+
+        d.view_style = Some(ViewStyle::Fill);
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["viewStyle"]["mode"], "fill");
         assert_eq!(serde_json::from_value::<Device>(json).unwrap(), d);
         assert_eq!(from_table(&to_table(&d).unwrap()), Some(d.clone()));
 

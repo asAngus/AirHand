@@ -325,7 +325,6 @@ export class RemoteSession implements GamepadTarget {
   onConnected: ((s: RemoteSession) => void) | null = null;
   /** 画质设置变了：记进我的设备，下次用同样的画质连 */
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
-  /** 按设备记住的偏好，只在对方报告 mac 平台时用于输入 */
   /** 按设备记住的 Ctrl / Command 互换偏好（null 表示跟随平台默认：Mac 连 Windows/Linux 默认开启） */
   swapCtrlCommandPref: boolean | null = null;
   /** 系统快捷键传递到远端的模式：auto（全屏时）/ always / off */
@@ -2577,7 +2576,6 @@ export class RemoteSession implements GamepadTarget {
   /** 弹出窗口准备好了：这个显示器的画面换过去，挂上鼠标键盘 */
   private attachPopout(name: string, popout: Popout) {
     this.appPopupBlocked = false;
-    if (this.application) popout.root.classList.add("application");
     const input = this.newInput(popout.screen, (x, y) => this.locatePopout(popout, x, y));
     if (store.get().softwareCursor) input.cursor.attach(popout.root);
     input.setMode(this.input.mode, false);
@@ -2969,6 +2967,8 @@ export class RemoteSession implements GamepadTarget {
 
   /** 是否支持互换 Ctrl 与 Command（连 Mac 时可选，Mac 连 Windows / Linux 时默认开启并可切换） */
   get canSwapCtrlCommand(): boolean {
+    // Windows 远程应用不接收 Win 键，不能用它替代 Control。
+    if (this.application && this.hostPlatform === "windows") return false;
     return (
       this.hostPlatform === "mac" ||
       (OS === "mac" && (this.hostPlatform === "windows" || this.hostPlatform === "linux"))

@@ -1,9 +1,9 @@
 # 手动选择 linux 时只构建、验证 Ubuntu 安装包，保存在 Actions Artifacts。
-# 构建并发布桌面端（macOS ARM64 / Intel 与 Windows x64），使用 GitHub 托管的标准 Runner（macos-15、windows-latest）。
+# 桌面正式发布包含 macOS ARM64 / Intel、Windows x64、Linux x64 / ARM64。
 # 保留上游 release.yml 不变，方便日后合并上游更新。
 #
 # * 推送 tag `desktop-vX.Y.Z`（或 `desktop-vX.Y.Z-rc.N`）：自动编译全桌面端并发布到 GitHub Releases；
-# * 推送 tag `build-desktop-vX.Y.Z-rc.N`：仅构建全桌面端，安装包保存在 Actions Artifacts。
+# * 推送 tag `build-desktop-vX.Y.Z-rc.N`：仅构建 macOS 和 Windows，安装包保存在 Actions Artifacts。
 # * 手动触发（Actions → Build Desktop → Run workflow）：可按需选择平台，产物保留在 Actions Artifacts 中。
 # 可在仓库 Settings → Secrets and variables → Actions → Variables 设置 AIRHAND_SERVER / AIRHAND_SERVER_FP。
 name: Build Desktop
@@ -117,7 +117,7 @@ jobs:
   linux:
     name: Linux ${{ matrix.arch }}
     needs: prepare
-    if: inputs.targets == 'linux'
+    if: inputs.targets == 'linux' || startsWith(github.ref, 'refs/tags/desktop-v')
     strategy:
       fail-fast: false
       matrix:
@@ -320,7 +320,7 @@ jobs:
 
   publish:
     name: Publish Release
-    needs: [prepare, windows, macos]
+    needs: [prepare, windows, macos, linux, ubuntu-test]
     if: startsWith(github.ref, 'refs/tags/desktop-v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -340,7 +340,10 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum * > SHA256SUMS.txt
+          for suffix in windows-x64-setup.exe macos-arm64.dmg macos-x64.dmg linux-arm64.deb linux-x64.deb; do
+            test -s "Airhand_${VERSION}_${suffix}"
+          done
+          sha256sum Airhand_* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create Release

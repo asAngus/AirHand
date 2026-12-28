@@ -981,7 +981,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           )}
           {(!s.application || (s.appWindow && !detachedApp)) && <div className="menu-anchor">
             <button
-              className={`tb-btn icon ${s.displayScaleMode !== "fit" ? "on" : ""}`} aria-expanded={menu === "scale"}
+              className={`tb-btn icon ${s.displayScaleMode !== s.defaultScaleMode ? "on" : ""}`} aria-expanded={menu === "scale"}
               title={t("scale.title")}
               aria-label={t("scale.title")}
               onClick={() => toggleMenu("scale")}

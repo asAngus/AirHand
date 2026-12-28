@@ -105,11 +105,12 @@ pub struct Device {
     pub virtual_layout: Vec<VirtualMonitor>,
 }
 
-/// 本地显示方式，默认的适应窗口不写。固定倍率只接受显示方式菜单中的档位。
+/// 本地显示方式。未指定时由控制端默认保留串流分辨率。固定倍率只接受显示方式菜单中的档位。
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum ViewStyle {
     LocalFit,
+    Fit,
     Fill,
     Native { percent: u16 },
 }
@@ -117,7 +118,7 @@ pub enum ViewStyle {
 impl ViewStyle {
     fn valid(&self) -> bool {
         match self {
-            Self::LocalFit | Self::Fill => true,
+            Self::LocalFit | Self::Fit | Self::Fill => true,
             Self::Native { percent } => {
                 matches!(percent, 50 | 75 | 100 | 150 | 200 | 250 | 300 | 350 | 400)
             }
@@ -284,6 +285,7 @@ fn view_style_from(item: &Item) -> Option<ViewStyle> {
     let t = item.as_table_like()?;
     match t.get("mode")?.as_str()? {
         "localFit" => Some(ViewStyle::LocalFit),
+        "fit" => Some(ViewStyle::Fit),
         "fill" => Some(ViewStyle::Fill),
         "native" => Some(ViewStyle::Native {
             percent: u16::try_from(t.get("percent")?.as_integer()?).ok()?,
@@ -448,6 +450,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(style) = d.view_style.filter(ViewStyle::valid) {
         let mut it = InlineTable::new();
         match style {
+            ViewStyle::Fit => {
+                it.insert("mode", "fit".into());
+            }
             ViewStyle::LocalFit => {
                 it.insert("mode", "localFit".into());
             }
@@ -763,11 +768,13 @@ mod tests {
         assert_eq!(serde_json::from_value::<Device>(json).unwrap(), d);
         assert_eq!(from_table(&to_table(&d).unwrap()), Some(d.clone()));
 
-        d.view_style = Some(ViewStyle::Fill);
-        let json = serde_json::to_value(&d).unwrap();
-        assert_eq!(json["viewStyle"]["mode"], "fill");
-        assert_eq!(serde_json::from_value::<Device>(json).unwrap(), d);
-        assert_eq!(from_table(&to_table(&d).unwrap()), Some(d.clone()));
+        for (style, mode) in [(ViewStyle::Fit, "fit"), (ViewStyle::Fill, "fill")] {
+            d.view_style = Some(style);
+            let json = serde_json::to_value(&d).unwrap();
+            assert_eq!(json["viewStyle"]["mode"], mode);
+            assert_eq!(serde_json::from_value::<Device>(json).unwrap(), d);
+            assert_eq!(from_table(&to_table(&d).unwrap()), Some(d.clone()));
+        }
 
         // 只设置 Windows 缩放也要保留；两项都跟随主屏才是默认。
         d.virtual_display = Some(VirtualDisplaySettings {

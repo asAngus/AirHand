@@ -579,6 +579,31 @@ test("按显示区域请求分辨率：空闲时马上发，连续变化时停�
   assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 0 }]);
 });
 
+test("新连接和未指定显示方式的已存设备默认保留串流分辨率，手动选择普通适应窗口可恢复", () => {
+  for (const kind of ["desktop", "web"]) {
+    for (const mode of ["desktop", "viewOnly"]) {
+      const h = sessionHarness(undefined, kind);
+      for (const saved of [null, {}, { viewStyle: null }]) {
+        const s = h.create(mode, undefined, saved);
+        assert.equal(s.displayScaleMode, "localFit");
+        assert.equal(s.zoom, 1);
+        Object.assign(s, {
+          interactive: true, viewport: { w: 800, h: 450 }, settings: { maxShort: 1080 },
+          displays: [{ index: 0, name: "A", width: 2560, height: 1440 }],
+        });
+        assert.deepEqual(plain(s.wantedView()), [{ display: 0, maxShort: 0 }]);
+        assert.equal(s.effectiveSettings().maxShort, 1080);
+        const device: any = {};
+        s.onDisplaySettingsChange = (patch: object) => Object.assign(device, plain(patch));
+        s.setScaleMode("fit");
+        assert.deepEqual(device.viewStyle, { mode: "fit" });
+        assert.equal(h.create(mode, undefined, device).scaleMode, "fit");
+        assert.deepEqual(plain(s.wantedView()), [{ display: 0, maxShort: 450 }]);
+      }
+    }
+  }
+});
+
 test("本地适应窗口：解除窗口对串流的限制，缩放和指针定位都按实际显示的画面算", () => {
   const h = sessionHarness();
   const s = h.create("desktop");
@@ -591,11 +616,13 @@ test("本地适应窗口：解除窗口对串流的限制，缩放和指针定�
   });
   const limits = () => h.calls.filter((c) => c[0] === "view").map((c) => c[2][0].maxShort);
   s.setInteractive(true);
-  assert.equal(s.scaleMode, "fit");
-  assert.deepEqual(limits(), [946], "默认仍按窗口请求");
+  assert.equal(s.scaleMode, "localFit");
+  assert.deepEqual(limits(), [0], "默认不按窗口限制串流");
+  s.setScaleMode("fit");
+  assert.deepEqual(limits(), [0, 946]);
 
   s.setScaleMode("localFit");
-  assert.deepEqual(limits(), [946, 0]);
+  assert.deepEqual(limits(), [0, 946, 0]);
   s.frames = [{ w: 2560, h: 1440 }]; // 收到原画
   s.layout();
   assert.equal(s.screen.style.width, "1681px");
@@ -605,7 +632,7 @@ test("本地适应窗口：解除窗口对串流的限制，缩放和指针定�
   assert.equal(s.screen.style.width, "1280px");
   assert.equal(s.screen.style.height, "720px");
   assert.deepEqual(plain(s.locate(320, 540)), { stream: 0, x: 0.25, y: 0.75 });
-  assert.deepEqual(limits(), [946, 0], "拖动窗口不再改变串流分辨率");
+  assert.deepEqual(limits(), [0, 946, 0], "拖动窗口不再改变串流分辨率");
   assert.equal(h.timers.length, 0, "也没有延迟请求");
 
   s.setScaleMode("native");
@@ -613,9 +640,9 @@ test("本地适应窗口：解除窗口对串流的限制，缩放和指针定�
   host.scrollTop = 200;
   s.setScaleMode("localFit");
   assert.deepEqual([host.scrollLeft, host.scrollTop], [0, 0]);
-  assert.deepEqual(limits(), [946, 0], "与 1:1 互切只改变本地显示");
+  assert.deepEqual(limits(), [0, 946, 0], "与 1:1 互切只改变本地显示");
   s.setScaleMode("fit");
-  assert.deepEqual(limits(), [946, 0, 720]);
+  assert.deepEqual(limits(), [0, 946, 0, 720]);
   assert.equal(h.calls.some((c) => c[0] === "settings"), false);
 });
 
@@ -721,6 +748,8 @@ test("Windows 看 Mac：1080p 缩窗保留串流细节，按物理像素缩小�
   });
   s.setInteractive(true);
   const limit = () => s.wantedView()[0].maxShort;
+  assert.equal(limit(), 0);
+  s.setScaleMode("fit");
   assert.equal(limit(), 1080);
   assert.deepEqual(plain(layouts.at(-1)), [{ w: 1280, h: 720 }, "off"]);
   assert.equal(s.screen.style.width, "1024px");
@@ -1196,7 +1225,7 @@ test("多屏本地缩放：按缩放后的位置摆放和定位指针，不按�
   assert.equal(s.screen.style.width, "2880px");
   assert.deepEqual(plain(s.wantedView()), [{ display: 0, maxShort: 0 }, { display: 1, maxShort: 0 }]);
 
-  // 回到默认适应窗口：显示大小不变，又按显示区域限制分辨率
+  // 切换到普通适应窗口：显示大小不变，又按显示区域限制分辨率
   s.setScaleMode("fit");
   assert.equal(s.screen.style.width, "2880px");
   assert.ok(s.wantedView().every((v: any) => v.maxShort > 0));
@@ -2451,7 +2480,7 @@ test("桌面和仅观看恢复本地显示方式，固定倍率与 Windows 缩�
     const next = h.create("viewOnly", undefined, saved);
     assert.deepEqual([next.scaleMode, next.zoom], [mode, zoom]);
   }
-  assert.deepEqual(saved, { virtualDisplay: { width: 0, height: 0, scale: 125, follow: false }, viewStyle: null });
+  assert.deepEqual(saved, { virtualDisplay: { width: 0, height: 0, scale: 125, follow: false }, viewStyle: { mode: "fit" } });
   assert.equal(h.calls.some(c => c[0] === "virtualDisplay"), false);
 });
 

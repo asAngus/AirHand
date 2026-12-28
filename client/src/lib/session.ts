@@ -91,7 +91,7 @@ export type SessionState = "connecting" | "live" | "reconnecting" | "waiting" | 
 export type DesktopMode = "desktop" | "viewOnly" | "application" | "extension";
 type VideoMode = "active" | "background" | "paused";
 /** fit 和 localFit 都把画面放进窗口，只有 fit 按窗口限制串流分辨率；native 按固定倍率显示。 */
-export const SCALE_MODES = ["fit", "localFit", "fill", "native"] as const;
+export const SCALE_MODES = ["localFit", "fit", "fill", "native"] as const;
 export type ScaleMode = (typeof SCALE_MODES)[number];
 /** 固定倍率（1:1 单独列为“原始大小”） */
 export const ZOOM_LEVELS = [0.5, 0.75, 1.5, 2, 2.5, 3, 3.5, 4] as const;
@@ -222,7 +222,11 @@ export class RemoteSession implements GamepadTarget {
   /** 被控端为什么采集不到声音（英文技术信息）；正常、或者没开声音时为 null */
   audioError: string | null = null;
   settings: QualitySettings;
-  scaleMode: ScaleMode = "fit";
+  scaleMode: ScaleMode;
+  get defaultScaleMode(): ScaleMode {
+    return this.mode === "desktop" || this.viewOnly ? "localFit" : "fit";
+  }
+
   private fullscreenFit = false;
   private explicitFullscreenSize = false;
 
@@ -475,6 +479,7 @@ export class RemoteSession implements GamepadTarget {
     this.server = target.server;
     this.link = target.link;
     this.initialMode = this.mode = mode;
+    this.scaleMode = this.defaultScaleMode;
     if (mode === "extension") {
       if (!extension) throw new Error("missing extension resolution");
       this.extension = extension;
@@ -494,7 +499,7 @@ export class RemoteSession implements GamepadTarget {
       this.hostOs = saved.os;
       this.hostKey = saved.hostKey ?? null;
       if (mode === "desktop" || mode === "viewOnly") {
-        this.scaleMode = saved.viewStyle?.mode ?? "fit";
+        if (saved.viewStyle) this.scaleMode = saved.viewStyle.mode;
         this.zoom = saved.viewStyle?.mode === "native" ? saved.viewStyle.percent / 100 : 1;
         this.virtualDisplayChoice = saved.virtualDisplay ?? null;
         if (saved.virtualLayout && validVirtualLayout(saved.virtualLayout)) this.virtualLayoutChoice = saved.virtualLayout;
@@ -1367,7 +1372,7 @@ export class RemoteSession implements GamepadTarget {
     }
     if (this.mode === "desktop" || this.viewOnly) {
       this.onDisplaySettingsChange?.({
-        viewStyle: m === "fit" ? null : m === "native" ? { mode: m, percent: nextZoom * 100 } : { mode: m },
+        viewStyle: m === "native" ? { mode: m, percent: nextZoom * 100 } : { mode: m },
       });
     }
     this.emit();
@@ -1773,7 +1778,7 @@ export class RemoteSession implements GamepadTarget {
   private wantedView(): StreamView[] {
     const ds = this.wanted();
     const limits = ds.map(() => 0);
-    // 主窗口只有默认的适应窗口和总览缩略图按显示大小限分辨率。弹出的显示器仍按自己的窗口算。
+    // 主窗口只有普通适应窗口和总览缩略图按显示大小限分辨率。弹出的显示器仍按自己的窗口算。
     const vp = this.interactive && this.scaleMode !== "fit" ? null : this.viewport;
     // 在主窗口里的是第几项
     const main = ds.map((_, k) => k).filter((k) => !this.homeOf(ds[k]));

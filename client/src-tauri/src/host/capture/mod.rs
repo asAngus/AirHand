@@ -745,7 +745,7 @@ pub(crate) fn wire_detail(e: &anyhow::Error) -> String {
 
 /// `cursor`：让系统把光标画进采集到的画面里（macOS，见模块说明）；别的平台总是 false
 #[cfg(windows)]
-fn open(index: u8, _fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<Box<dyn Capturer>> {
+fn open(index: u8, fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<Box<dyn Capturer>> {
     match dxgi::DxgiCapturer::open(index) {
         Ok(c) => Ok(Box::new(c)),
         Err(e) => {
@@ -753,7 +753,9 @@ fn open(index: u8, _fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<B
                 screen = index,
                 "DXGI capture unavailable ({e:#}), falling back to GDI"
             );
-            Ok(Box::new(gdi::GdiCapturer::open(index)?))
+            let mut c = gdi::GdiCapturer::open(index)?;
+            c.set_fps(fps);
+            Ok(Box::new(c))
         }
     }
 }

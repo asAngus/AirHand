@@ -6,7 +6,12 @@
 //! 很多显示器（尤其是 DP 接口的）关了电源，线上的热插拔信号也就断了，Windows 把它从桌面上移走。一个显示器都不剩时
 //! 没有桌面可以采集，控制端看到的是"没有显示器"、"屏幕采集失败"。有会话、本机却没有显示器在桌面上时，这里启用一块
 //! 虚拟显示器补上（"补屏"）；显示器回来了就停用它。会话开始时没有显示器的话，会话等它出来再开始
-//! （见 `host::session`）。
+//! （见 `host::session`）。Windows 上会话结束后这块虚拟显示器留在桌面上，直到本机的显示器回来，
+//! 免得每次连接都启用、停用一次设备（`keep_virtual_display = false` 时断开 30 秒后停用）。
+//!
+//! 虚拟显示器和显示设置只属于物理控制台。被控端跟进了 RDP 会话、或者所在的会话已经离开控制台时，
+//! 不启用、不停用设备，也不改显示设置，留给下一个在控制台上运行的被控端处理。
+//! 只有防窥还撤着本机的显示器时例外，停用设备让它们回来。
 //!
 //! # 显式虚拟屏布局
 //!
@@ -37,7 +42,7 @@
 //!   断线了：手机上划掉了应用）就不等它重连，马上锁屏、关掉防窥（[`block`]、[`curtain`] 告诉 `host::ending`）。
 //!   本机的人想结束还连着的控制端开的防窥：断开网络，过一会儿会话断了，再按一下键（锁着屏）；或者重启电脑；
 //! * 关掉时停用虚拟显示器，按 Windows 记着的设置恢复本机的显示器（隔离布局不存进 Windows 的显示设置数据库，
-//!   见 [`topology`]）。进程意外退出、断电重启之后，下次启动时恢复（[`recover`]）。macOS 上进程退出时系统自己
+//!   见 [`topology`]）。进程意外退出、断电重启之后，下次启动时恢复（[`start`]）。macOS 上进程退出时系统自己
 //!   恢复（gamma 表、窗口、事件监听都是这个进程的）；
 //! * 被控端的 `config.toml` 里 `privacy_mode = false` 时不允许（[`PrivacyState::NotAllowed`]）。
 //!
@@ -640,9 +645,15 @@ pub struct Lease {
     session_id: u64,
 }
 
+/// 装了虚拟显示器、本进程有权限管它（不管现在在不在控制台上）
+#[cfg(windows)]
+pub fn installed() -> bool {
+    device::usable()
+}
+
 pub fn available() -> bool {
     #[cfg(windows)]
-    return device::usable();
+    return crate::host::desktop::on_console() && device::usable();
     #[cfg(target_os = "macos")]
     return mac::usable();
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -812,7 +823,11 @@ impl Lease {
     ) {
         #[cfg(windows)]
         {
-            let capture = match _displays {
+            // RDP 会话里看到的画面说明不了控制台上有没有显示器
+            let capture = match _displays.filter(|d| {
+                crate::host::desktop::on_console()
+                    && (d.is_empty() || !topology::remote_desktop_listed())
+            }) {
                 Some([]) => Capture::Empty,
                 Some([d]) if Some(d.name.as_str()) == _fill_in => Capture::VirtualOnly,
                 _ => Capture::Other,
@@ -930,7 +945,9 @@ pub fn virtual_screen() -> VirtualScreen {
         w.extending()
     };
     #[cfg(windows)]
-    if extending {
+    if !crate::host::desktop::on_console() {
+        VirtualScreen::default()
+    } else if extending {
         VirtualScreen {
             fill_in: None,
             extension: topology::extended_name(),
@@ -954,7 +971,25 @@ pub fn virtual_screen() -> VirtualScreen {
     VirtualScreen::default()
 }
 
-/// 进程启动时（还没有会话）、卸载时：上次意外退出没恢复的恢复掉（见模块说明）
+/// 被控端启动时（还没有会话）：接着用上一个进程留下的补屏，其余的照 [`recover`] 恢复。
+/// 不在控制台上时什么都不动
+pub fn start() {
+    #[cfg(windows)]
+    if device::usable() {
+        if manager::adopt() {
+            let mut w = HUB.wants.lock().unwrap();
+            w.set_usable(true);
+            if !w.running {
+                w.stopping = false;
+                w.running = manager::spawn();
+            }
+            publish(&w);
+        }
+    }
+}
+
+/// 卸载、升级时：上次没恢复的恢复掉（见模块说明）
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn recover() {
     #[cfg(windows)]
     if device::usable() {
@@ -962,7 +997,8 @@ pub fn recover() {
     }
 }
 
-/// 进程退出：恢复原样（停用虚拟显示器、放回本机的显示器、放开键盘鼠标；macOS 撤掉补屏的虚拟显示器），最多等几秒
+/// 进程退出：恢复原样（停用虚拟显示器、放回本机的显示器、放开键盘鼠标；Windows 上没有本机显示器时留着补屏，
+/// macOS 撤掉补屏的虚拟显示器），最多等几秒
 pub fn shutdown() {
     let mut w = HUB.wants.lock().unwrap();
     if !w.running {

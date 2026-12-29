@@ -14,6 +14,8 @@
 //!   它还在处理新显示器的时候停用常常失败）。放不回去（例如合着笔记本的盖子，接着但不能用）就过一会儿再补，
 //!   直到接着的显示器又有变化才再试。停用失败了过一会儿再试（[`Plan::disable_failed`]：只试一次的话虚拟显示器
 //!   就一直留着，接回来的显示器用不上）。最后一个会话结束后再留一会儿（等断线重连）；
+//! * **常驻补屏**（[`Plan::keep_fill`]）：没有本机显示器时，补上的虚拟显示器在会话结束后接着留在桌面上，
+//!   下次连接不用再启用一次设备。本机的显示器回来、接上新的显示器时照上面的规则停用；
 //! * **无屏重连**（#191）：设备状态、Windows 显示设置和会话实际列出的显示器是三件事。即使查不到显示设置，
 //!   仍可给持续无屏的会话启用设备。启用后一直没出屏才停用一次，下一轮按最新情况决定要不要重新启用；
 //! * **拔掉的显示器还在桌面上**：拔掉最后一个显示器时 Windows 可能不改显示设置（实测：合着盖的笔记本拔掉 HDMI，
@@ -26,6 +28,16 @@ use std::time::{Duration, Instant};
 
 /// 一个显示器接口：显卡的 LUID 和接口编号
 pub(super) type Target = (i64, u32);
+
+/// 是不是 Windows 远程桌面（RDP）的显示设备。`id` 可以是设备实例 ID、设备接口路径或硬件 ID，
+/// 例如 `SWD\RemoteDisplayEnum\RdpIdd_IndirectDisplay&SessionId_0002`。
+/// 它的显示器叫 `DISPLAY\Default_Monitor\…`，和普通显示器分不开，只能看显卡
+pub(super) fn is_remote_display(id: &str) -> bool {
+    let id = id.to_ascii_uppercase();
+    ["REMOTEDISPLAYENUM", "RDPIDD_INDIRECTDISPLAY"]
+        .iter()
+        .any(|known| id.contains(known))
+}
 
 /// 现在的样子
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -122,6 +134,10 @@ const RESTART_GAP: Duration = Duration::from_secs(30);
 pub(super) struct Plan {
     /// 撤下了本机的显示器（防窥），还没恢复。由执行的一方在撤下 / 恢复成功之后设置
     pub isolated: bool,
+    /// 没有会话时也留着补屏的虚拟显示器（见模块说明）
+    pub keep_fill: bool,
+    /// 上次看到的补屏可以留着：暂时查不到显示设置时不拆掉它
+    kept: bool,
     /// 已在有本机屏的桌面申请过扩展。Windows 若自动套用“仅虚拟显示器”，要撤回这次启用
     extending: bool,
     /// 为了补屏启用的：那时接着哪些本机显示器
@@ -153,6 +169,22 @@ impl Plan {
             isolated,
             ..Self::default()
         }
+    }
+
+    /// 这块虚拟显示器是桌面上唯一的显示器，没有会话时也可以留着
+    pub(super) fn keepable(f: &Facts) -> bool {
+        f.enabled && f.virtual_active && !f.physical_active
+    }
+
+    /// 上一个进程留下的补屏能不能接着用。接着本机显示器、它却不在桌面上时说不清原因
+    /// （可能是没撤干净的扩展屏），照旧停用
+    pub(super) fn adoptable(f: &Facts) -> bool {
+        Self::keepable(f) && f.physical_connected.is_empty()
+    }
+
+    /// 接手了上一个进程留下的补屏
+    pub(super) fn adopt(&mut self) {
+        self.kept = self.keep_fill && !self.isolated;
     }
 
     /// 上一步的停用失败了（由执行的一方告诉这里）：过 [`RETRY`] 再试。为了让新接上的显示器回到桌面才停用的话，
@@ -226,9 +258,12 @@ impl Plan {
             self.missing_since = None;
             return None;
         }
+        if !enabled {
+            self.kept = false;
+        }
         if !wants.sessions || wants.capture != Capture::Empty {
             self.missing_since = None;
-            return (enabled && !wants.sessions).then(|| self.disable(now));
+            return (enabled && !wants.sessions && !self.kept).then(|| self.disable(now));
         }
         if enabled {
             return Some(self.wait_for_fill(now));
@@ -249,6 +284,13 @@ impl Plan {
         if f.enabled {
             self.enable_retry_at = None;
         }
+        self.kept = self.keep_fill
+            && !self.isolated
+            && !self.extending
+            && !wants.privacy
+            && !wants.extend
+            && !wants.layout
+            && Self::keepable(f);
         // CCD 还列着本机屏、DXGI 却持续无屏：允许补一块，但绝不据此撤下任何物理路径。
         // 补上后若 DXGI 仍然只看得到它，也不能因为同一条残留路径马上又停用。
         let fill =
@@ -304,7 +346,10 @@ impl Plan {
             self.probe_seen = None;
         }
         if self.isolated {
-            return if f.enabled {
+            // 一块本机显示器都没接着：没有什么要恢复，不必为此重启设备
+            let nothing_to_restore =
+                self.keep_fill && f.virtual_active && f.physical_connected.is_empty();
+            return if f.enabled && !nothing_to_restore {
                 self.disable(now)
             } else {
                 Step::Restore
@@ -366,8 +411,12 @@ impl Plan {
             self.headless = None;
             return Step::Idle;
         }
-        // 启用着（补屏，或者进程启动之前就启用着）
-        if !wants.sessions {
+        // 启用着（补屏，或者进程启动之前就启用着）。常驻时照常等本机的显示器回来
+        if self.keep_fill && !wants.extend {
+            self.extending = false;
+            self.kept = Self::keepable(f);
+        }
+        if !wants.sessions && !(self.kept || (self.keep_fill && physical)) {
             return self.disable(now);
         }
         if physical {
@@ -378,7 +427,8 @@ impl Plan {
                 Step::Idle
             };
         }
-        if f.physical_stale && !f.physical_active && f.virtual_connected {
+        // 没有会话时只看着，不改显示设置
+        if wants.sessions && f.physical_stale && !f.physical_active && f.virtual_connected {
             let due = self
                 .pruned_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= PRUNE_RETRY);
@@ -939,5 +989,129 @@ mod tests {
             p.step(SESSION, &facts(false, false, false), t0),
             Step::Enable
         );
+    }
+
+    #[test]
+    fn remote_desktop_adapters_are_recognized() {
+        for id in [
+            r"SWD\RemoteDisplayEnum\RdpIdd_IndirectDisplay&SessionId_0002",
+            r"\\?\SWD#RemoteDisplayEnum#RdpIdd_IndirectDisplay&SessionId_0002#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}",
+            "RdpIdd_IndirectDisplay",
+        ] {
+            assert!(is_remote_display(id), "{id}");
+        }
+        for id in [
+            r"PCI\VEN_10DE&DEV_2484\4&2DB3ECDA&0&0008",
+            r"ROOT\AIRHANDVIRTUALDISPLAY\0000",
+            r"DISPLAY\Default_Monitor\1&8713BCA&0&UID0",
+            "",
+        ] {
+            assert!(!is_remote_display(id), "{id}");
+        }
+    }
+
+    fn keeping() -> Plan {
+        Plan {
+            keep_fill: true,
+            ..Plan::default()
+        }
+    }
+
+    /// 常驻补屏：会话结束后留着，下次连接直接用；本机的显示器回来才停用
+    #[test]
+    fn a_kept_fill_outlives_sessions_until_a_monitor_returns() {
+        let mut p = keeping();
+        let t = Instant::now();
+        let off = facts(false, false, false);
+        let on = facts(true, true, false);
+        // 没有会话时不主动启用
+        assert_eq!(p.step(NOBODY, &off, t), Step::Idle);
+        assert_eq!(p.step(SESSION, &off, t), Step::Enable);
+        assert_eq!(p.step(SESSION, &on, t), Step::Idle);
+        let t = t + Duration::from_secs(3600);
+        assert_eq!(p.step(NOBODY, &on, t), Step::Idle);
+        // 暂时查不到显示设置也不拆
+        assert_eq!(p.without_topology(NOBODY, true, t), None);
+        assert_eq!(p.step(SESSION, &on, t), Step::Idle);
+        let back = facts(true, true, true);
+        assert_eq!(p.step(NOBODY, &back, t), Step::Idle);
+        assert_eq!(p.step(NOBODY, &back, t + SETTLE), Step::Disable);
+        assert_eq!(
+            p.without_topology(NOBODY, true, t + SETTLE),
+            Some(Step::Disable)
+        );
+        assert_eq!(p.step(NOBODY, &off, t + SETTLE), Step::Idle);
+    }
+
+    /// 留着的时候接上了显示器、Windows 没放回桌面：停用让它试试，没有会话就不再补
+    #[test]
+    fn a_kept_fill_yields_to_a_new_monitor() {
+        let mut p = keeping();
+        let t = Instant::now();
+        assert!(Plan::adoptable(&facts(true, true, false)));
+        assert_eq!(p.step(NOBODY, &facts(true, true, false), t), Step::Idle);
+        let plugged = Facts {
+            physical_connected: vec![MONITOR],
+            ..facts(true, true, false)
+        };
+        assert!(!Plan::adoptable(&plugged));
+        assert_eq!(p.step(NOBODY, &plugged, t), Step::Idle);
+        assert_eq!(p.step(NOBODY, &plugged, t + SETTLE), Step::Disable);
+        let off = Facts {
+            physical_connected: vec![MONITOR],
+            ..facts(false, false, false)
+        };
+        assert_eq!(p.step(NOBODY, &off, t + SETTLE + PROBE), Step::Idle);
+        assert_eq!(p.step(SESSION, &off, t + SETTLE + PROBE), Step::Enable);
+    }
+
+    #[test]
+    fn only_a_working_fill_is_kept() {
+        let t = Instant::now();
+        let mut p = keeping();
+        let mut adopted = keeping();
+        adopted.adopt();
+        assert_eq!(adopted.without_topology(NOBODY, true, t), None);
+        // 从没看到过显示设置、设备没出屏：照旧停用
+        assert_eq!(p.without_topology(NOBODY, true, t), Some(Step::Disable));
+        assert_eq!(p.step(NOBODY, &facts(true, false, false), t), Step::Disable);
+        // 没有会话时不撤拔掉的显示器，有会话再撤
+        let stale = Facts {
+            physical_stale: true,
+            ..facts(true, true, false)
+        };
+        assert_eq!(p.step(NOBODY, &stale, t), Step::Idle);
+        assert_eq!(p.step(NOBODY, &stale, t + STALE_SETTLE), Step::Idle);
+        assert_eq!(p.step(SESSION, &stale, t + STALE_SETTLE), Step::Prune);
+        // 扩展屏把本机的显示器挤下了桌面：照旧停用
+        let mut p = keeping();
+        let extend = Wants {
+            extend: true,
+            ..SESSION
+        };
+        assert_eq!(p.step(extend, &facts(false, false, true), t), Step::Enable);
+        let lost = Facts {
+            physical_connected: vec![MONITOR],
+            ..facts(true, true, false)
+        };
+        assert_eq!(p.step(NOBODY, &lost, t), Step::Disable);
+    }
+
+    #[test]
+    fn ending_isolation_only_cycles_the_device_when_a_monitor_must_return() {
+        let t = Instant::now();
+        let mut p = keeping();
+        let alone = facts(true, true, false);
+        assert_eq!(p.step(PRIVACY, &alone, t), Step::Isolate);
+        p.isolated = true;
+        assert_eq!(p.without_topology(NOBODY, true, t), None);
+        assert_eq!(p.step(NOBODY, &alone, t), Step::Restore);
+        let hidden = Facts {
+            physical_connected: vec![MONITOR],
+            ..alone.clone()
+        };
+        assert_eq!(p.step(NOBODY, &hidden, t), Step::Disable);
+        p.isolated = false;
+        assert_eq!(p.step(NOBODY, &alone, t), Step::Idle);
     }
 }

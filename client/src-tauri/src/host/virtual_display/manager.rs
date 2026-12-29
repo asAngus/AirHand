@@ -1,6 +1,8 @@
 //! 管理虚拟显示器的线程（Windows）：每一轮看一眼现在的样子，按 [`Plan`] 走一步（见 `super::plan`）。
 //!
-//! 有会话的时候第一个会话加入时启动，进程退出时（[`super::shutdown`]）恢复原样再结束。改显示设置、启用停用设备
+//! 有会话的时候第一个会话加入时启动（接着用上一个进程留下的补屏时，被控端一启动就启动），
+//! 进程退出时（[`super::shutdown`]）恢复原样再结束；没有本机显示器时补屏留着。
+//! 所在的会话不在物理控制台上时不碰设备和显示设置。改显示设置、启用停用设备
 //! 都要几百毫秒到几秒，放在自己的线程上，不挡会话的任务；改完了告诉会话（`Hub::displays`），
 //! 会话马上重新列出显示器，不等定时检查。
 
@@ -13,7 +15,7 @@ use airhand_proto::session::{
 use tracing::{info, warn};
 
 use super::block::Blocker;
-use super::plan::{Capture, Plan, Step, Wants};
+use super::plan::{Capture, Facts, Plan, Step, Wants};
 use super::{
     ExtensionLayout, ExtensionResolution, HUB, Mode, device, displays_changed as bump, fail, gpu,
     saver, topology,
@@ -47,6 +49,7 @@ pub(super) fn spawn() -> bool {
 fn run() {
     info!("virtual display manager started");
     let mut plan = Plan::new(device::was_isolated());
+    plan.keep_fill = crate::config::settings().keep_virtual_display;
     let mut blocker: Option<Blocker> = None;
     let mut enabled_at: Option<Instant> = None;
     let mut failures = 0u32;
@@ -59,6 +62,16 @@ fn run() {
     let mut mode_set = false;
     // 驱动只在启用时读配置。快速换分辨率重连时，上一块虚拟屏可能还没撤掉。
     let mut configured: Option<device::Profile> = None;
+    // 这块补屏是上一轮留下的：没有指定分辨率、缩放时沿用它现在的，不在每次连接时来回切
+    let mut retained = false;
+    if plan.keep_fill && !plan.isolated && device::enabled().unwrap_or(false) {
+        configured = device::read_settings();
+        retained = configured.is_some();
+        if retained {
+            plan.adopt();
+        }
+    }
+    let mut away = false;
     let mut layout_wait = None;
     let mut had_local = false;
     loop {
@@ -144,6 +157,60 @@ fn run() {
             }
             continue;
         }
+        // 虚拟显示器和 CCD 都属于物理控制台。在 RDP 会话或切换会话的途中开关设备，会和 Windows
+        // 重建显示撞在一起。留着原样，等回到控制台或者交给下一个被控端
+        if !desktop::on_console() {
+            blocker = None;
+            if !away {
+                info!("left the console session, not touching the virtual display");
+                away = true;
+                plan.isolated |= device::was_isolated();
+            }
+            // 唯一的例外：防窥撤下了本机的显示器，停用设备让它们回来。`Isolated` 留着，回到控制台再恢复完
+            if plan.isolated
+                && device::enabled().unwrap_or(false)
+                && device::usable()
+                && plan.disable(now) == Step::Disable
+            {
+                info!("privacy isolation was left on, disabling the virtual display");
+                match device::set_enabled(false) {
+                    Ok(()) => {
+                        enabled_at = None;
+                        mode_set = false;
+                        configured = None;
+                        retained = false;
+                    }
+                    Err(e) => {
+                        warn!("{e:#}");
+                        plan.disable_failed(Instant::now());
+                    }
+                }
+            }
+            if stopping {
+                break;
+            }
+            if usable {
+                let mut w = HUB.wants.lock().unwrap();
+                w.set_usable(false);
+                w.report = None;
+                w.controls.result = None;
+                super::publish(&w);
+                bump();
+            }
+            wait(WATCH);
+            continue;
+        }
+        if away {
+            info!("back on the console session");
+            away = false;
+            let back = device::usable();
+            let mut w = HUB.wants.lock().unwrap();
+            w.set_usable(back);
+            w.controls.supports_layout = back && device::supports_layout();
+            super::publish(&w);
+            bump();
+            continue;
+        }
         if !usable {
             if stopping {
                 break;
@@ -173,7 +240,19 @@ fn run() {
             wants.sessions = false;
             wants.layout = false;
         }
-        let facts = match state.and_then(topology::facts) {
+        let looked = state.and_then(topology::facts);
+        // 桌面上还有 RDP 的画面：会话正在切换，这时看到的不能用来判断有没有显示器
+        if looked
+            .as_ref()
+            .is_err_and(|e| e.is::<topology::RemoteDesktop>())
+        {
+            if stopping {
+                break;
+            }
+            wait(WATCH);
+            continue;
+        }
+        let facts = match looked {
             Ok(f) => {
                 look_failures = 0;
                 Some(f)
@@ -224,7 +303,46 @@ fn run() {
             });
             continue;
         };
+        // 查询期间离开了控制台
+        if !desktop::on_console() {
+            continue;
+        }
         let physical = facts.as_ref().is_some_and(|f| f.physical_active);
+        if enabled == Some(false) {
+            retained = false;
+        }
+        if plan.keep_fill && !live && !plan.isolated && facts.as_ref().is_some_and(Plan::keepable) {
+            retained = true;
+        }
+        // 只有一块屏的布局撤销后，这块屏直接当补屏用
+        if plan.keep_fill
+            && monitors.is_empty()
+            && !plan.isolated
+            && !wants.privacy
+            && facts.as_ref().is_some_and(Plan::keepable)
+            && let Some(profile) = configured.as_mut()
+            && profile.layout.len() == 1
+        {
+            let only = profile.layout.remove(0).settings;
+            if !device::modes(profile.mode, profile.primary).any(|s| s == (only.width, only.height))
+            {
+                profile.primary = Some(Mode {
+                    width: only.width,
+                    height: only.height,
+                    hz: 60,
+                });
+            }
+            retained = true;
+            mode_set = false;
+            if let Some((width, height, _)) = facts.as_ref().and_then(|f| f.virtual_mode) {
+                (mode.width, mode.height) = (width, height);
+            }
+        }
+        let keep_mode = retained && !wants.extend && !physical;
+        if keep_mode && let Some((width, height, _)) = facts.as_ref().and_then(|f| f.virtual_mode) {
+            mode.width = width;
+            mode.height = height;
+        }
         if physical
             && !plan.isolated
             && !(wants.privacy && enabled == Some(true) && configured.is_some())
@@ -385,7 +503,15 @@ fn run() {
                 } else {
                     State::Ready
                 };
-                let result = scale_and_read(settings, primary_scale, state);
+                let scale = if keep_mode {
+                    f.virtual_mode
+                        .map(|m| m.2)
+                        .filter(|&s| s != 0)
+                        .or(primary_scale)
+                } else {
+                    primary_scale
+                };
+                let result = scale_and_read(settings, scale, state);
                 let mut w = HUB.wants.lock().unwrap();
                 if w.controls.layout.is_none()
                     && settings == w.controls.settings(wants.extend)
@@ -440,7 +566,7 @@ fn run() {
                     layout: monitors.to_vec(),
                 };
                 // 不能用上次的文件启用设备：其中可能是另一组输出。
-                if !layout_is_current(&manual) {
+                if !layout_is_current(&manual) || !desktop::on_console() {
                     continue;
                 }
                 let result =
@@ -452,6 +578,7 @@ fn run() {
                     Ok(()) => {
                         enabled_at = Some(Instant::now());
                         configured = Some(profile);
+                        retained = false;
                         had_local = physical;
                         mode_set = false;
                         bump();
@@ -563,7 +690,10 @@ fn run() {
             }
             Step::Restore => {
                 info!("restoring the local displays");
-                if let Err(e) = topology::restore() {
+                // 设备还启用着：没有本机显示器要恢复（见 Plan::step）
+                if enabled != Some(true)
+                    && let Err(e) = topology::restore()
+                {
                     // 没关系：停用虚拟显示器的时候 Windows 已经把本机的显示器放回去了
                     info!("{e:#}");
                 }
@@ -604,7 +734,7 @@ fn run() {
     let mut w = HUB.wants.lock().unwrap();
     w.running = false;
     w.on = false;
-    w.set_usable(device::usable());
+    w.set_usable(super::available());
     super::publish(&w);
     HUB.wake.notify_all();
     info!("virtual display manager stopped");
@@ -727,6 +857,54 @@ pub(super) fn wait(period: Duration) {
             .0;
     }
     w.poked = false;
+}
+
+/// 被控端启动时：上一个进程留下的补屏还是桌面上唯一的显示器就接着用（返回 true），否则照 [`recover`] 恢复
+pub(super) fn adopt() -> bool {
+    if !desktop::on_console() {
+        info!("not on the console session, leaving the virtual display to the next console host");
+        // 防窥还撤着本机的显示器：由管理线程停用设备（见 run）
+        return device::was_isolated();
+    }
+    if crate::config::settings().keep_virtual_display
+        && !device::was_isolated()
+        && device::enabled().unwrap_or(false)
+        && device::read_settings().is_some()
+    {
+        desktop::follow();
+        // 刚切换完会话时可能一时查不到
+        let mut facts: Option<Facts> = None;
+        for _ in 0..6 {
+            if !desktop::on_console() {
+                return false;
+            }
+            match topology::facts(true) {
+                Ok(f) if f.virtual_active || f.physical_active => {
+                    facts = Some(f);
+                    break;
+                }
+                Ok(f) => facts = Some(f),
+                Err(_) => facts = None,
+            }
+            std::thread::sleep(BUSY);
+        }
+        match facts {
+            Some(f) if Plan::adoptable(&f) => {
+                info!("keeping the virtual display left on this headless desktop");
+                return true;
+            }
+            // 一直查不到：先留着，交给管理线程，查得到了再决定
+            None => {
+                info!("can't look at the displays yet, leaving the virtual display to the manager");
+                return true;
+            }
+            Some(_) => {}
+        }
+    }
+    if desktop::on_console() {
+        recover();
+    }
+    false
 }
 
 /// 进程启动时、卸载时：上次没恢复的恢复掉（停用虚拟显示器；撤下过本机的显示器的话按 Windows 记着的设置恢复）

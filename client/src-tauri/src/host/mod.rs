@@ -280,7 +280,7 @@ impl HostService {
         let usb_keyboard_mouse = None;
         #[cfg(windows)]
         let virtual_display_gpu =
-            virtual_display::available().then(virtual_display::gpu::preference);
+            virtual_display::installed().then(virtual_display::gpu::preference);
         #[cfg(not(windows))]
         let virtual_display_gpu = None;
         #[cfg(any(windows, target_os = "macos"))]
@@ -383,8 +383,9 @@ async fn run(
     mut cmds: mpsc::UnboundedReceiver<HostCmd>,
     mut targeted_new_code: mpsc::UnboundedReceiver<Option<String>>,
 ) {
-    // 上次意外退出时虚拟显示器还启用着、防窥撤下的本机显示器还没放回来：先恢复，再接会话
-    let _ = tokio::task::spawn_blocking(virtual_display::recover).await;
+    // 上次意外退出时虚拟显示器还启用着、防窥撤下的本机显示器还没放回来：先恢复，再接会话。
+    // 没有本机显示器时留下的补屏接着用
+    let _ = tokio::task::spawn_blocking(virtual_display::start).await;
     let mut links = config::watch_links();
     let host_terms = terminal::host();
     let mut terminals = host_terms.subscribe();

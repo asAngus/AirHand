@@ -5,8 +5,8 @@
 //!
 //! * 设备是 Airhand 自己建的一个根设备 [`INSTANCE`]，硬件 ID 是驱动的 INF 认的 [`HARDWARE_ID`]。平时**停用**着：
 //!   MttVDD 启用着就至少有一个虚拟显示器（个数写 0 也当成 1），会多出一块看不见的扩展屏，鼠标、窗口都会跑过去。
-//!   要用的时候启用、用完停用（[`set_enabled`]，要管理员权限：被控端以 SYSTEM 身份运行）。停用是持久的：
-//!   重启之后还停用着；
+//!   要用的时候启用、用完停用（[`set_enabled`]，要管理员权限：被控端以 SYSTEM 身份运行）。没有本机显示器时
+//!   补屏的那一块留着（见 `super::plan`）。启用、停用是持久的：重启之后还是这样；
 //! * 驱动启用时读设置文件 `vdd_settings.xml`，所在的目录在注册表 [`DRIVER_KEY`] 的 `VDDPATH` 里（不设置时是
 //!   `C:\VirtualDisplayDriver`）。安装时设成 [`settings_dir`]，被控端每次启用之前重写它（[`write_settings`]）：
 //!   多个显示器共用模式表，首屏分辨率排第一（驱动首选），启用后通过 CCD 分别选择；
@@ -329,6 +329,44 @@ pub(super) fn write_settings(profile: &Profile, gpu: &str) -> Result<()> {
     let path = dir.join("vdd_settings.xml");
     std::fs::write(&path, settings_xml(profile, gpu))
         .with_context(|| format!("writing {}", path.display()))
+}
+
+/// 读回上一个进程启用设备时写的设置（接着用它留下的补屏）。只认单块屏的
+pub(super) fn read_settings() -> Option<Profile> {
+    parse_settings(&std::fs::read_to_string(settings_dir().join("vdd_settings.xml")).ok()?)
+}
+
+fn parse_settings(xml: &str) -> Option<Profile> {
+    fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+        let (_, rest) = xml.split_once(&format!("<{name}>"))?;
+        Some(rest.split_once(&format!("</{name}>"))?.0.trim())
+    }
+    let number = |xml: &str, name: &str| tag(xml, name)?.parse::<u32>().ok().filter(|&n| n > 0);
+    if number(xml, "count")? != 1 {
+        return None;
+    }
+    let mut sizes = xml.split("<resolution>").skip(1).map(|r| {
+        let r = r.split("</resolution>").next()?;
+        Some(Mode {
+            width: number(r, "width")?,
+            height: number(r, "height")?,
+            hz: number(r, "refresh_rate")?,
+        })
+    });
+    let mode = sizes.next()??;
+    let mut profile = Profile {
+        mode,
+        primary: None,
+        layout: vec![],
+    };
+    // 首选和它的反方向之后、常用尺寸之前的那个是当时主屏的尺寸（见 [`modes`]）
+    for size in sizes {
+        let size = size?;
+        if !profile.sizes().any(|s| s == (size.width, size.height)) {
+            profile.primary.get_or_insert(size);
+        }
+    }
+    Some(profile)
 }
 
 // ───────────────────────────── 安装 / 卸载 ─────────────────────────────
@@ -703,6 +741,26 @@ mod tests {
     }
 
     #[test]
+    fn single_display_settings_read_back() {
+        let mode = |width, height, hz| Mode { width, height, hz };
+        for (first, primary) in [
+            (Mode::default(), None),
+            (mode(3024, 1964, 60), Some(mode(3200, 2000, 60))),
+            (mode(2560, 1440, 144), None),
+        ] {
+            let profile = Profile {
+                mode: first,
+                primary,
+                layout: vec![],
+            };
+            let back = parse_settings(&settings_xml(&profile, gpu::DEFAULT)).unwrap();
+            assert_eq!((back.mode, back.primary), (first, primary));
+            assert!(back.layout.is_empty());
+        }
+        assert!(parse_settings("<vdd_settings/>").is_none());
+    }
+
+    #[test]
     fn all_outputs_share_one_deduplicated_mode_table() {
         let monitor = |width, height| VirtualMonitor {
             settings: airhand_proto::session::VirtualDisplaySettings {
@@ -724,6 +782,7 @@ mod tests {
         let xml = settings_xml(&profile, gpu::DEFAULT);
         assert_hardware_cursor_settings(&xml);
         assert!(xml.contains("<count>3</count>"));
+        assert!(parse_settings(&xml).is_none());
         assert_eq!(xml.matches("<width>1260</width>").count(), 1);
         assert!(profile.supports(&[monitor(2380, 1260), monitor(1080, 1920)]));
         assert!(!profile.supports(&[monitor(1280, 720); 4]));

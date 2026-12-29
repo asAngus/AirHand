@@ -20,7 +20,7 @@
 
 ## Windows
 
-- The host only runs in the console session (the physical screen): Remote Desktop (RDP) sessions can't be controlled
+- When nobody is signed in on the console (the physical screen) and a Remote Desktop (RDP) session is connected, the host follows that RDP session. There it can only show and control the RDP picture: filling in a display, adding virtual displays, wireless extension, physical display isolation and resolution changes are unavailable, and keyboard and mouse use the compatibility input path
 - The fallback input path (`SendInput`, including without usbip-win2 or while blocking local input in privacy mode) can't send `Ctrl+Alt+Del`. The controller's OS or browser may also intercept this shortcut
 - **VMware Workstation** may forward Unicode text as unrelated keystrokes. When the Windows host detects keyboard focus inside the VM console (`MKSEmbedded`), it automatically sends scan codes instead. Match the keyboard layout and Caps Lock state in Windows and the guest. Only characters typed with a single key or Shift plus a key are supported. A text fragment containing unsupported characters, line breaks or tabs is skipped. Detection may vary by VMware version.
   - For Chinese, emoji or multiple lines, use the clipboard. First check that you can copy from Windows and paste into the guest: VMware must allow copy and paste and the guest must be running the VMware Tools desktop components (usually `open-vm-tools-desktop` on Linux). Airhand clipboard sync stops at Windows. Typing text never overwrites the clipboard or triggers a paste.

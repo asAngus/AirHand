@@ -212,6 +212,9 @@ pub struct Settings {
     /// Windows 被控端是否接入虚拟 USB 键鼠。关闭时只用 SendInput，不影响手柄和麦克风。
     #[cfg(windows)]
     pub usb_keyboard_mouse: bool,
+    /// Windows 被控端没有本机显示器时，会话结束后留着补屏的虚拟显示器。
+    #[cfg(windows)]
+    pub keep_virtual_display: bool,
     /// 防窥权限和连接时的默认行为，运行中以 `host::virtual_display` 为准。
     pub privacy_policy: PrivacyPolicy,
     /// 允许控制端打开防窥模式（`privacy_mode`，兼容字段）。
@@ -284,6 +287,8 @@ impl Default for Settings {
             play_remote_sound: true,
             #[cfg(windows)]
             usb_keyboard_mouse: true,
+            #[cfg(windows)]
+            keep_virtual_display: true,
             privacy_policy: PrivacyPolicy::Manual,
             privacy_mode: true,
             privacy_style: PrivacyStyle::Wallpaper,
@@ -457,6 +462,10 @@ fn parse(text: &str) -> Result<Settings> {
     #[cfg(windows)]
     if let Some(v) = doc.get("usb_keyboard_mouse").and_then(Item::as_bool) {
         s.usb_keyboard_mouse = v;
+    }
+    #[cfg(windows)]
+    if let Some(v) = doc.get("keep_virtual_display").and_then(Item::as_bool) {
+        s.keep_virtual_display = v;
     }
     s.privacy_policy = PrivacyPolicy::from_doc(&doc);
     s.privacy_mode = s.privacy_policy != PrivacyPolicy::Disabled;
@@ -1513,6 +1522,10 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if let Some(on) = old.get("usb_keyboard_mouse").and_then(Item::as_bool) {
         put_usb_keyboard_mouse(&mut doc, on);
     }
+    #[cfg(windows)]
+    if let Some(on) = old.get("keep_virtual_display").and_then(Item::as_bool) {
+        put_keep_virtual_display(&mut doc, on);
+    }
     if let Some(on) = old.get("lock_on_end").and_then(Item::as_bool) {
         put_lock_on_end(&mut doc, on);
     }
@@ -1938,6 +1951,16 @@ fn put_usb_keyboard_mouse(doc: &mut DocumentMut, on: bool) {
         tr!(
             "# Windows 被控端优先使用 USB HID 键鼠（默认开启）。关闭后不接入虚拟键鼠，只用 SendInput\n",
             "# Prefer USB HID keyboard and mouse on Windows hosts (on by default). Turn off to use SendInput without attaching a virtual keyboard and mouse\n"
+        )
+    });
+}
+
+#[cfg(windows)]
+fn put_keep_virtual_display(doc: &mut DocumentMut, on: bool) {
+    put_setting(doc, "keep_virtual_display", toml_edit::value(on), || {
+        tr!(
+            "# Windows 被控端没有本机显示器时，断开后保留补屏的虚拟显示器（默认开启）。关闭后断开 30 秒就停用\n",
+            "# Keep the fill-in virtual display after disconnecting when a Windows host has no monitor (on by default). Turn off to disable it 30 seconds after disconnecting\n"
         )
     });
 }
@@ -3078,6 +3101,14 @@ mod tests {
         // 别的账户 / 别的电脑加密的密钥打不开：当作没有控制码
         let foreign = "[code]\ncode = 123456\nsecret = \"AAAA\"\n";
         assert_eq!(parse(foreign).unwrap().code(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_virtual_display_defaults_on_and_survives_regeneration() {
+        assert!(parse(&template()).unwrap().keep_virtual_display);
+        let doc = regenerate(Some("keep_virtual_display = false")).unwrap();
+        assert!(!parse(&doc.to_string()).unwrap().keep_virtual_display);
     }
 
     #[cfg(windows)]

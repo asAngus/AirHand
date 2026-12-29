@@ -8,7 +8,7 @@
 //! * 改设置一律不存进 Windows 的显示设置数据库（不带 `SDC_SAVE_TO_DATABASE`）：Windows 按"接着哪些显示器"记着
 //!   各自的设置，存进去的话，下次接着同样的显示器时它自己就会套用"本机的显示器不在桌面上"——开机就黑屏。
 //!   恢复时用的正是这个数据库（`SDC_USE_DATABASE_CURRENT`）；
-//! * 要在控制台会话、当前的输入桌面上调用（调用的线程先 `desktop::follow`）。
+//! * 要在控制台会话、当前的输入桌面上调用（调用的线程先 `desktop::follow`）。不在控制台上时一律不改。
 
 mod dpi;
 
@@ -19,20 +19,21 @@ use airhand_proto::session::{
 };
 use anyhow::{Context, Result, ensure};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
+    CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
+    CR_NO_SUCH_DEVNODE, CR_SUCCESS, MAX_DEVICE_ID_LEN,
 };
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID, POINTL};
 use windows::Win32::Graphics::Gdi::{
-    CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID, DM_DISPLAYFREQUENCY,
-    DM_PELSHEIGHT, DM_PELSWIDTH,
+    CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_REMOTE,
+    DISPLAY_DEVICEW, DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, EnumDisplayDevicesW,
 };
 use windows::core::HSTRING;
 
 use super::device::INSTANCE;
 use super::layout::Bounds;
-use super::plan::{Facts, Target};
+use super::plan::{Facts, Target, is_remote_display};
 use super::{ExtensionLayout, Mode};
 
 struct Config {
@@ -105,6 +106,8 @@ fn source_name(adapter: LUID, id: u32) -> Option<String> {
 enum Monitor {
     /// Airhand 的虚拟显示器：设备节点挂在 Airhand 建的设备下面
     Airhand,
+    /// Windows 远程桌面（RDP）的显示器：不算本机的显示器
+    Remote,
     /// 别的显示器，设备节点在
     Other,
     /// 拔掉了：设备节点没了
@@ -215,11 +218,16 @@ fn monitor(adapter: LUID, id: u32, airhand_node: Option<u32>) -> Monitor {
     match r {
         CR_SUCCESS => {
             let mut parent = 0;
-            if airhand_node.is_some()
-                && unsafe { CM_Get_Parent(&mut parent, node, 0) } == CR_SUCCESS
-                && Some(parent) == airhand_node
-            {
+            if unsafe { CM_Get_Parent(&mut parent, node, 0) } != CR_SUCCESS {
+                return Monitor::Other;
+            }
+            let mut id = [0u16; MAX_DEVICE_ID_LEN as usize + 1];
+            if Some(parent) == airhand_node {
                 Monitor::Airhand
+            } else if unsafe { CM_Get_Device_IDW(parent, &mut id, 0) } == CR_SUCCESS
+                && is_remote_display(&wide_str(&id))
+            {
+                Monitor::Remote
             } else {
                 Monitor::Other
             }
@@ -236,11 +244,56 @@ fn monitor_instance(path: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.replace('#', "\\"))
 }
 
+/// 桌面上接着 RDP 的显示器，这份显示设置说明不了控制台的情况
+#[derive(Debug)]
+pub(super) struct RemoteDesktop;
+
+impl std::fmt::Display for RemoteDesktop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a Remote Desktop display is on the desktop")
+    }
+}
+
+impl std::error::Error for RemoteDesktop {}
+
+/// GDI 列出的显示器里有 RDP 的
+pub(super) fn remote_desktop_listed() -> bool {
+    for index in 0.. {
+        let mut d = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { EnumDisplayDevicesW(None, index, &mut d, 0) }.as_bool() {
+            break;
+        }
+        let attached = d
+            .StateFlags
+            .contains(windows::Win32::Graphics::Gdi::DISPLAY_DEVICE_ATTACHED_TO_DESKTOP);
+        if attached
+            && (d.StateFlags.contains(DISPLAY_DEVICE_REMOTE)
+                || is_remote_display(&wide_str(&d.DeviceID)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 改显示设置之前再确认一次还在控制台上
+fn writable() -> Result<()> {
+    ensure!(
+        crate::host::desktop::on_console(),
+        "display settings can only be changed on the console session"
+    );
+    Ok(())
+}
+
 /// 现在的样子（`enabled`：设备启用着没有，见 `super::device::enabled`）。本机的显示器接着、设备节点也在
 /// （见 [`monitor`]，看不出来的算在）才算接着；拔掉了还在桌面上的是 `physical_stale`
 pub(super) fn facts(enabled: bool) -> Result<Facts> {
     let cfg = query(QDC_ALL_PATHS)?;
     let mut displays = Displays::new();
+    let mut remote: HashMap<i64, bool> = HashMap::new();
     let mut f = Facts {
         enabled,
         ..Facts::default()
@@ -262,6 +315,16 @@ pub(super) fn facts(enabled: bool) -> Result<Facts> {
                     dpi::current(&p.sourceInfo).unwrap_or_default(),
                 ));
             }
+            continue;
+        }
+        let adapter = p.targetInfo.adapterId;
+        if *remote
+            .entry(luid_key(adapter))
+            .or_insert_with(|| adapter_path(adapter).is_some_and(|id| is_remote_display(&id)))
+            || displays.monitor(p) == Monitor::Remote
+        {
+            // 桌面上是 RDP 的画面：去掉它会把桌面当成空的。等切换完再看
+            ensure!(!active(p), RemoteDesktop);
             continue;
         }
         let live = available && displays.monitor(p) != Monitor::Missing;
@@ -313,6 +376,7 @@ fn extension_path<'a>(
 /// A GDI source name (e.g. DISPLAY1) can be reassigned after hotplug. Require one
 /// active, connected, non-AirHand monitor before switching or restoring its mode.
 pub(in crate::host) fn physical_monitor_id(name: &str) -> Option<String> {
+    writable().ok()?;
     let cfg = query(QDC_ONLY_ACTIVE_PATHS).ok()?;
     let mut paths = cfg
         .paths
@@ -322,6 +386,7 @@ pub(in crate::host) fn physical_monitor_id(name: &str) -> Option<String> {
     if paths.next().is_some()
         || !p.targetInfo.targetAvailable.as_bool()
         || Displays::new().is_virtual(p)
+        || monitor(p.targetInfo.adapterId, p.targetInfo.id, None) == Monitor::Remote
     {
         return None;
     }
@@ -615,6 +680,7 @@ pub(super) fn sync_layout(
                 1 => None,
                 n => Some(n),
             };
+            writable()?;
             if dpi::apply(&vd.sourceInfo, percent, scale == 0).is_err() {
                 failed.insert(target(p));
             }
@@ -704,6 +770,7 @@ pub(super) fn position_extension(layout: ExtensionLayout) -> Result<()> {
 }
 
 fn apply_extension(c: &Config) -> Result<()> {
+    writable()?;
     let r = unsafe {
         SetDisplayConfig(
             Some(&c.paths),
@@ -761,6 +828,7 @@ pub(super) fn isolate() -> Result<()> {
 /// 已经在桌面上的接着用，不在的接上一个空着的输出。虚拟显示器从 (0, 0) 起往右排，
 /// 第一个是主显示器。新接上的输出不指定分辨率，由 Windows 选（驱动的首选）。
 fn only_virtual(cfg: Config) -> Result<()> {
+    writable()?;
     let mut displays = Displays::new();
     let mut chosen: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
     let mut sources: HashSet<Target> = HashSet::new();
@@ -844,6 +912,7 @@ fn only_virtual(cfg: Config) -> Result<()> {
 
 /// 按 Windows 记着的设置（接着的这几个显示器上次的样子）恢复：防窥结束、意外退出之后
 pub(super) fn restore() -> Result<()> {
+    writable()?;
     let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT) };
     ensure!(
         r == 0,
@@ -926,6 +995,7 @@ fn independent_source_in(
 }
 
 pub(super) fn apply_scale(percent: Option<u16>, inherit: bool) -> Result<()> {
+    writable()?;
     let (source, _) = independent_source()?;
     dpi::apply(&source, percent, inherit)
 }
@@ -954,6 +1024,7 @@ pub(super) fn apply_mode(mode: Mode) -> Result<()> {
         ..Default::default()
     };
     let name = HSTRING::from(name);
+    writable()?;
     let mut r = unsafe { ChangeDisplaySettingsExW(&name, Some(&dm), None, CDS_TYPE(0), None) };
     if r != DISP_CHANGE_SUCCESSFUL {
         // 驱动没有这个刷新率：只改大小

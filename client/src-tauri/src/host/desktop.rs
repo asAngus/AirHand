@@ -13,11 +13,12 @@ use std::cell::Cell;
 
 use tracing::debug;
 use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
+use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
     GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 
 thread_local! {
     /// 本线程切换过去的桌面（切到下一个桌面之后才能关闭它）
@@ -39,6 +40,17 @@ fn name(desk: HDESK) -> Option<String> {
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// 本进程所在的会话现在是不是物理控制台。RDP 会话、已经断开的会话、Windows 正在切换会话时都不是。
+/// 每次都重新问：同一个会话可以在控制台和 RDP 之间来回切换
+pub fn on_console() -> bool {
+    static SESSION: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
+        let mut session = 0;
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.ok()?;
+        Some(session)
+    });
+    SESSION.is_some_and(|id| id != u32::MAX && id == unsafe { WTSGetActiveConsoleSessionId() })
 }
 
 /// 当前线程是不是已经在输入桌面上（打不开输入桌面时当作在：换不过去，也就不用换）。

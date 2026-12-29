@@ -2,7 +2,7 @@
 //! 或控制台被锁屏/安全策略限制返回 `0x80070005` `E_ACCESSDENIED`）时通过 `BitBlt` 采集桌面。
 
 use std::ffi::c_void;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airhand_proto::session::{CursorShape, DisplayInfo};
 use anyhow::{Context, Result, anyhow, bail};
@@ -119,6 +119,8 @@ pub struct GdiCapturer {
     cursor_pos: (i32, i32),
     last_cursor: isize,
     hotspot: (i32, i32),
+    /// 画面没变时隔这么久再截一次
+    interval: Duration,
 }
 
 // 仅在单个采集线程内持有和使用
@@ -214,6 +216,7 @@ impl GdiCapturer {
             cursor_pos: (0, 0),
             last_cursor: 0,
             hotspot: (0, 0),
+            interval: interval(60),
         })
     }
 
@@ -227,13 +230,22 @@ impl GdiCapturer {
     }
 }
 
+fn interval(fps: u8) -> Duration {
+    Duration::from_secs(1) / u32::from(fps.max(1))
+}
+
 impl Capturer for GdiCapturer {
+    fn set_fps(&mut self, fps: u8) {
+        self.interval = interval(fps);
+    }
+
     fn next(
         &mut self,
-        _timeout: Duration,
+        timeout: Duration,
         pool: &mut FramePool,
         draw: bool,
     ) -> Result<CaptureUpdate> {
+        let started = Instant::now();
         if !crate::host::desktop::on_input_desktop() {
             bail!("input desktop changed");
         }
@@ -350,6 +362,14 @@ impl Capturer for GdiCapturer {
             self.drawn_fresh = true;
         }
 
+        // BitBlt 不会等画面变化，采集线程也只在出了画面之后节流。画面没变时在这里等到下一帧，
+        // 否则静止的桌面上会不停地截屏
+        if update.frame.is_none() && update.drawn.is_none() {
+            let rest = self.interval.min(timeout).saturating_sub(started.elapsed());
+            if !rest.is_zero() {
+                std::thread::sleep(rest);
+            }
+        }
         Ok(update)
     }
 }

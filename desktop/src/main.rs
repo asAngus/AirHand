@@ -19,6 +19,8 @@ mod startup;
 mod terminal;
 mod tray;
 mod ui;
+#[cfg(target_os = "macos")]
+mod update_resume;
 mod video_quality;
 mod workspace;
 

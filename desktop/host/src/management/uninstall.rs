@@ -433,11 +433,13 @@ mod tests {
     #[test]
     fn finds_its_own_caches_only() {
         let id = config::BUNDLE_ID;
-        assert!(is_cache_of("app.airhand.desktop", id));
+        assert_eq!(id, "app.airhand.client");
+        assert!(is_cache_of(id, id));
         for theirs in [
-            "other+app.airhand.desktop",
-            "myapp.airhand.desktop",
-            "app.airhand.desktop.other",
+            "app.airhand.desktop",
+            "other+app.airhand.client",
+            "myapp.airhand.client",
+            "app.airhand.client.other",
             "app.airhand.android",
             "com.apple.metal",
         ] {

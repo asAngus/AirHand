@@ -714,7 +714,8 @@ impl HostMsg {
             | HostMsg::Extension { .. }
             | HostMsg::Gamepad { .. }
             | HostMsg::Rumble { .. }
-            | HostMsg::Terminal(_) | HostMsg::Tunnel(_) => SessionLane::Control,
+            | HostMsg::Terminal(_)
+            | HostMsg::Tunnel(_) => SessionLane::Control,
         }
     }
 }
@@ -1266,7 +1267,8 @@ impl ControllerMsg {
             | Self::PositionExtension(_)
             | Self::VirtualDisplay(_)
             | Self::VirtualLayout(_)
-            | Self::Terminal(_) | Self::Tunnel(_) => SessionLane::Control,
+            | Self::Terminal(_)
+            | Self::Tunnel(_) => SessionLane::Control,
         }
     }
 }

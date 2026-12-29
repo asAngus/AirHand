@@ -152,7 +152,7 @@ impl Remote {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{allowed, ConnectionMode, Platform, PrivacyState};
     #[test]
     fn only_saved_desktops_can_request_a_still_without_privacy() {
         use ConnectionMode::*;
@@ -163,8 +163,20 @@ mod tests {
             assert!(!allowed(mode, None, false, mac, false));
         }
         for user_desktop in [true, false] {
-            assert!(!allowed(Control, Some(PrivacyState::Off), true, mac, user_desktop));
-            assert!(!allowed(Control, Some(PrivacyState::On), false, mac, user_desktop));
+            assert!(!allowed(
+                Control,
+                Some(PrivacyState::Off),
+                true,
+                mac,
+                user_desktop
+            ));
+            assert!(!allowed(
+                Control,
+                Some(PrivacyState::On),
+                false,
+                mac,
+                user_desktop
+            ));
             assert!(!allowed(
                 Control,
                 Some(PrivacyState::ScreenOnly),

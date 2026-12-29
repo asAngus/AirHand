@@ -647,3 +647,16 @@ fn live() {
         f.discard();
     }
 }
+
+#[test]
+fn desktop_tags_respect_preview_channel() {
+    assert_eq!(parse_tag("desktop-v0.5.8"), parse_tag("v0.5.8"));
+    assert_eq!(
+        parse_tag("desktop-preview-v0.6.0-rc.2"),
+        parse_tag("v0.6.0-rc.2")
+    );
+    assert_eq!(parse_tag("desktop-preview-v0.6.0"), None);
+    let mut preview = release("v0.6.0-rc.2", true, true);
+    preview.tag_name = "desktop-preview-v0.6.0-rc.2".into();
+    assert_eq!(picked(vec![preview], Channel::Stable, "0.5.8"), None);
+}

@@ -15,6 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 APP_ID = "app.airhand.desktop"
+MAC_APP_ID = "app.airhand.client"
 
 
 def prepare_build(root, platform):
@@ -117,7 +118,7 @@ class Packaging(unittest.TestCase):
 
     def test_macos_identity_and_permissions(self):
         info = plistlib.loads((ROOT / "packaging/macos/Info.plist").read_bytes())
-        self.assertEqual(info["CFBundleIdentifier"], APP_ID)
+        self.assertEqual(info["CFBundleIdentifier"], MAC_APP_ID)
         self.assertEqual(info["CFBundleExecutable"], "airhand")
         self.assertTrue((ROOT / "assets/icons" / info["CFBundleIconFile"]).is_file())
         for key in ["ScreenCapture", "AudioCapture", "Microphone", "Camera", "AppleEvents"]:

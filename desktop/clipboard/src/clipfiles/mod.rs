@@ -9,13 +9,13 @@
 //! 对方的名字在本机不一定合法（Linux 上可以有 `:`、`?`，Windows 不区分大小写……）：放进剪贴板之前按本机的规矩改
 //! （[`local_names`]），改不了的（路径太长）跳过；链接本机表示不了的也跳过（见 `airhand_proto::files` 的"链接"）。
 
+mod download;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(windows)]
 pub mod windows;
-mod download;
 
 use airhand_link::files::RemoteOffer;
 use airhand_proto::files::{FileEntry, FileKind};
@@ -55,6 +55,7 @@ mod blocking {
     use super::*;
     use airhand_link::files::RemoteFile;
     use airhand_proto::files::FileError;
+    #[cfg(any(windows, target_os = "linux"))]
     use std::sync::Arc;
 
     /// 对方复制的文件从哪里取：一般就是会话里的 [`RemoteOffer`]；Windows 服务里的被控端（SYSTEM）把它交给托盘
@@ -107,7 +108,11 @@ mod blocking {
         }
 
         fn placed(&self, success: bool) {
-            if success { self.remote.ready(); } else { self.remote.unavailable(); }
+            if success {
+                self.remote.ready();
+            } else {
+                self.remote.unavailable();
+            }
         }
 
         fn key(&self) -> u64 {
@@ -163,7 +168,10 @@ pub fn download(offer: RemoteOffer) -> bool {
     };
     let accepted = offer.clone();
     download::start(
-        std::sync::Arc::new(blocking::Offer { remote: offer, owner: std::sync::Weak::new() }),
+        std::sync::Arc::new(blocking::Offer {
+            remote: offer,
+            owner: std::sync::Weak::new(),
+        }),
         dir,
         move || {
             accepted.accepting_download();

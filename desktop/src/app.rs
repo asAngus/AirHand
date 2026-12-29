@@ -22,6 +22,8 @@ use crate::{
 pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut App) {
     let Startup { mode, instance } = start;
     crate::sessions::init(cx);
+    #[cfg(target_os = "macos")]
+    let mut restore = crate::update_resume::startup(mode);
     #[cfg(windows)]
     crate::components::init(mode, events.clone(), cx);
     let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -144,6 +146,8 @@ pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut 
         while let Some(request) = requests.recv().await {
             match request {
                 Request::Exit => {}
+                #[cfg(target_os = "macos")]
+                Request::Updated => cx.update(|cx| crate::update_resume::save_before_restart(cx)),
                 #[cfg(windows)]
                 Request::StopFailed => {
                     let _ = reopen.try_send(Event::Open);
@@ -190,12 +194,21 @@ pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut 
                         Event::Navigate(target) => Some(target),
                         _ => None,
                     };
+                    #[cfg(target_os = "macos")]
+                    let pending = std::mem::take(&mut restore);
                     if let Err(e) = main.show(navigate, cx).await {
                         error!("cannot open Airhand: {e:#}");
                         if tray.borrow().is_none() {
                             cx.update(|cx| cx.quit());
                         }
                         continue;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if navigate.is_none()
+                        && !pending.is_empty()
+                        && let Some((_, Some(view))) = &main.window
+                    {
+                        let _ = view.update(cx, |hub, cx| hub.restore_after_update(pending, cx));
                     }
                     if let Some((handle, _)) = main.window {
                         main_id.set(Some(handle.window_id()));
@@ -215,6 +228,8 @@ pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut 
                         if manual {
                             updater.open_page(Some(&expected));
                         } else {
+                            #[cfg(target_os = "macos")]
+                            cx.update(|cx| crate::update_resume::confirm(&expected, cx));
                             updater.install(expected);
                         }
                     }

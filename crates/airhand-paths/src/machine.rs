@@ -10,6 +10,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::{ptr, slice};
 
+/// Preserved across uninstall so a retained 0.5 file cannot restore revoked access.
+pub const SKIP_LEGACY_HOST: &str = ".skip-legacy-host";
+
 pub(crate) const HOST_FILES: [&str; 2] = ["config.toml", "privacy.png"];
 
 // Protected *at creation*, including the owner. A desktop running as an
@@ -34,6 +37,9 @@ unsafe extern "system" {
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    fn OpenProcessToken(process: Ptr, access: u32, token: *mut Ptr) -> i32;
+    fn GetTokenInformation(token: Ptr, class: u32, data: Ptr, size: u32, len: *mut u32) -> i32;
+    fn EqualSid(a: Ptr, b: Ptr) -> i32;
     fn GetSecurityInfo(
         handle: Ptr,
         kind: u32,
@@ -65,6 +71,8 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetCurrentProcess() -> Ptr;
+    fn CloseHandle(handle: Ptr) -> i32;
     fn LocalFree(mem: Ptr) -> Ptr;
     fn CreateDirectoryW(path: *const u16, security: *const SecurityAttributes) -> i32;
 }
@@ -108,9 +116,35 @@ pub(crate) enum Protection {
     Host,
     #[allow(dead_code)] // Used by the standalone installer.
     Program,
+    // Only for the current user's legacy config. Never for a service or installer executable.
+    UserConfig,
+}
+
+unsafe fn is_current_user(sid: Ptr) -> bool {
+    // TOKEN_USER starts with a SID pointer. The aligned buffer holds its
+    // SID_AND_ATTRIBUTES and the maximum Windows SID (68 bytes).
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), 8 /* TOKEN_QUERY */, &mut token) == 0 {
+            return false;
+        }
+        let mut user = [0_u64; 16];
+        let ok = GetTokenInformation(
+            token,
+            1, /* TokenUser */
+            user.as_mut_ptr().cast(),
+            std::mem::size_of_val(&user) as u32,
+            &mut 0,
+        );
+        CloseHandle(token);
+        ok != 0 && EqualSid(sid, *user.as_ptr().cast::<Ptr>()) != 0
+    }
 }
 
 unsafe fn trusted(sid: Ptr, policy: Protection, inherit_only: bool) -> bool {
+    if policy == Protection::UserConfig && unsafe { is_current_user(sid) } {
+        return true;
+    }
     let mut text = ptr::null_mut();
     // SAFETY: sid is from the OS-owned security descriptor below.
     unsafe {
@@ -319,7 +353,7 @@ pub(crate) fn prepare_host(dir: &Path, machine: bool, create: bool) -> Result<bo
     let Some(_host) = directory(dir, policy, create)? else {
         return Ok(false);
     };
-    for name in HOST_FILES {
+    for name in HOST_FILES.into_iter().chain([SKIP_LEGACY_HOST]) {
         check_entry(&dir.join(name), policy, false)?;
     }
     if machine {
@@ -348,6 +382,33 @@ fn program_data() -> Result<PathBuf> {
 /// Current user's local (not roaming) application data.
 pub fn local_app_data() -> Result<PathBuf> {
     folder(0x1c) // CSIDL_LOCAL_APPDATA
+}
+
+/// A custom per-user 0.5 installation may live outside LocalAppData. Only
+/// accept the file beside the running executable and check its ACL and parent.
+/// Program Files always goes through the stricter machine policy, without
+/// accepting the logged-in account as an owner or writer.
+pub fn check_legacy_config(file: &Path) -> Result<()> {
+    if file != std::env::current_exe()?.with_file_name("config.toml")
+        || !matches!(file.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Err(Error::other("unexpected legacy configuration location"));
+    }
+    let lower = PathBuf::from(file.to_string_lossy().to_lowercase());
+    if [folder(0x26)?, folder(0x2a)?]
+        .iter()
+        .any(|root| lower.starts_with(root.to_string_lossy().to_lowercase()))
+    {
+        return check_program_file(file);
+    }
+    for (i, part) in file.ancestors().enumerate() {
+        let policy = (i < 2).then_some(Protection::UserConfig);
+        if !check_entry(part, policy, i != 0)? {
+            return Err(Error::other("missing legacy configuration path"));
+        }
+    }
+    Ok(())
 }
 
 /// Before elevating a registered third-party uninstaller, check the
@@ -478,7 +539,7 @@ fn service_accepts_only_protected_owners_and_writers() {
         }
     }
     use Protection::*;
-    for policy in [Host, Program, Parent] {
+    for policy in [Host, Program, Parent, UserConfig] {
         assert!(allows(HOST_SDDL, policy));
         assert!(allows(DISPLAY_SDDL, policy));
         assert!(!allows("O:BUD:(A;;FA;;;SY)(A;;FA;;;BA)", policy));
@@ -489,7 +550,7 @@ fn service_accepts_only_protected_owners_and_writers() {
     // deleting/replacing the protected host. Don't loosen the host itself.
     let shared = "O:BAD:(A;;FA;;;BA)(A;OICI;FRFX;;;BU)(A;CI;0x116;;;BU)(A;OICIIO;FA;;;CO)";
     assert!(allows(shared, Parent));
-    for policy in [Host, Program] {
+    for policy in [Host, Program, UserConfig] {
         assert!(!allows(shared, policy));
         assert!(!allows("O:BAD:(A;;FA;;;BA)(A;;FW;;;BU)", policy));
     }

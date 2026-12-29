@@ -233,6 +233,7 @@ impl Remote {
             )));
         }
         el = el
+            .on_drop(cx.listener(Self::drop_on_video))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, w, cx| {
                 if this.dock.blocks(event.position) && !this.locked() {
                     this.mouse.stop_motion();

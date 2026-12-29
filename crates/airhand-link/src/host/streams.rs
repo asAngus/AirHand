@@ -364,7 +364,10 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Terminal(Some(t)) => Request::Terminal(t),
         ControllerMsg::Tunnel(Some(t)) => Request::Tunnel(t),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）；对方版本新增的终端消息跳过
-        ControllerMsg::Direct(_) | ControllerMsg::Files(_) | ControllerMsg::Terminal(None) | ControllerMsg::Tunnel(None) => {
+        ControllerMsg::Direct(_)
+        | ControllerMsg::Files(_)
+        | ControllerMsg::Terminal(None)
+        | ControllerMsg::Tunnel(None) => {
             return None;
         }
     })

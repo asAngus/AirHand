@@ -70,7 +70,7 @@ impl SessionTunnels {
                 if let Some(c) = self.conns.lock().unwrap().get(&id) {
                     let _ = c
                         .credit
-                        .fetch_update(Ordering::Release, Ordering::Acquire, |cur| {
+                        .try_update(Ordering::Release, Ordering::Acquire, |cur| {
                             Some(cur.saturating_add(bytes).min(WINDOW))
                         });
                     c.credit_notify.notify_one();

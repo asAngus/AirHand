@@ -293,7 +293,9 @@ impl FileMsg {
     /// 走哪条通道：公告、列表可能很大，走大块通道；别的都很小
     pub fn lane(&self) -> SessionLane {
         match self {
-            FileMsg::Offer { .. } | FileMsg::Drop { .. } | FileMsg::Listing { .. } => SessionLane::Bulk,
+            FileMsg::Offer { .. } | FileMsg::Drop { .. } | FileMsg::Listing { .. } => {
+                SessionLane::Bulk
+            }
             FileMsg::Download { .. }
             | FileMsg::DownloadStatus { .. }
             | FileMsg::Ready { .. }
@@ -402,7 +404,10 @@ mod tests {
             target: None,
         };
         let msgs = [
-            FileMsg::Drop { clip: 3, items: vec![entry.clone()] },
+            FileMsg::Drop {
+                clip: 3,
+                items: vec![entry.clone()],
+            },
             FileMsg::Download {
                 clip: 4,
                 items: vec![entry.clone()],

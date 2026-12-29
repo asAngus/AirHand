@@ -22,6 +22,8 @@
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
+mod gdi;
+#[cfg(windows)]
 pub(crate) mod window;
 // macOS 由系统画光标，用不到；Linux 只用彩色的（黑白、带掩码的是 Windows 的格式）
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -805,7 +807,16 @@ pub(crate) fn wire_detail(e: &anyhow::Error) -> String {
 /// `cursor`：让系统把光标画进采集到的画面里（macOS，见模块说明）；别的平台总是 false
 #[cfg(windows)]
 fn open(index: u8, _fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<Box<dyn Capturer>> {
-    Ok(Box::new(dxgi::DxgiCapturer::open(index)?))
+    match dxgi::DxgiCapturer::open(index) {
+        Ok(c) => Ok(Box::new(c)),
+        Err(e) => {
+            warn!(
+                screen = index,
+                "DXGI capture unavailable ({e:#}), falling back to GDI"
+            );
+            Ok(Box::new(gdi::GdiCapturer::open(index)?))
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -838,9 +849,14 @@ pub fn displays() -> Vec<DisplayInfo> {
 pub(super) fn try_displays() -> Option<Vec<DisplayInfo>> {
     #[cfg(windows)]
     {
-        super::dpi_aware(dxgi::displays)
-            .inspect_err(|e| tracing::debug!("can't list DXGI displays: {e:#}"))
-            .ok()
+        super::dpi_aware(|| match dxgi::displays() {
+            Ok(d) if d.is_empty() => gdi::displays().ok().filter(|g| !g.is_empty()).or(Some(d)),
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::debug!("can't list DXGI displays: {e:#}");
+                gdi::displays().ok().filter(|g| !g.is_empty())
+            }
+        })
     }
     #[cfg(target_os = "linux")]
     {

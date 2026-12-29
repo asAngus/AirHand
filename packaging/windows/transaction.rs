@@ -5,7 +5,7 @@
 pub mod machine;
 mod security;
 
-use machine::HOST_FILES;
+use machine::{HOST_FILES, SKIP_LEGACY_HOST};
 use std::fs::{self, File};
 use std::io::{self, Error, ErrorKind, Read, Result, Write};
 use std::os::windows::process::CommandExt;
@@ -159,8 +159,8 @@ impl Install {
         Ok(())
     }
 
-    // A retained add-on may be the only item left after uninstall. Keep
-    // the clean-root check for every other file, including nested DLLs.
+    // Keep the clean-root check for every file except retained add-ons and
+    // the original 0.5 data file from an already provisioned host.
     fn retained_only(&self, dir: &Path) -> Result<bool> {
         for item in fs::read_dir(dir)? {
             let item = item?;
@@ -174,6 +174,14 @@ impl Install {
                 {
                     return Ok(false);
                 }
+            } else if name == Path::new(CONFIG) {
+                if !self.check_host(false)?
+                    || !(self.host.join(CONFIG).try_exists()?
+                        || self.host.join(SKIP_LEGACY_HOST).try_exists()?)
+                {
+                    return Ok(false);
+                }
+                security::check_entry(&path, self.machine, false)?;
             } else if !CONPTY.iter().any(|f| name == Path::new(f)) {
                 return Ok(false);
             }
@@ -424,7 +432,13 @@ impl Install {
         for name in payload().filter(|name| *name != "airhand.exe") {
             remove_file(&self.root.join(name))?;
         }
-        if !keep_data && self.check_host(false)? {
+        if !keep_data && self.check_host(true)? {
+            // Keep 0.5 intact, but never re-enable its grants on reinstall.
+            // Commit this decision before deleting the current host identity.
+            let marker = self.host.join(SKIP_LEGACY_HOST);
+            if !marker.try_exists()? {
+                File::create_new(&marker)?.sync_all()?;
+            }
             for name in HOST_FILES {
                 remove_file(&self.host.join(name))?;
             }
@@ -804,6 +818,39 @@ mod tests {
             })
             .unwrap();
             assert_eq!(calls, ["--install-user"]);
+        });
+    }
+
+    #[test]
+    fn removing_host_data_blocks_old_grants_without_deleting_legacy_data() {
+        fixture("legacy-kept", |app, source| {
+            let legacy = app.root.join(CONFIG);
+            fs::write(&legacy, b"old host and personal account").unwrap();
+            save_host(app);
+            app.remove(false, 0, |_| Ok(())).unwrap();
+            for name in ["unrelated.txt", "uninstall.exe"] {
+                fs::remove_file(app.root.join(name)).unwrap();
+            }
+            let marker = app.host.join(SKIP_LEGACY_HOST);
+            assert!(marker.is_file());
+            assert!(!app.host.join(CONFIG).exists());
+            app.install(source, false, |_, arg| {
+                assert_eq!(arg, "--install-user");
+                assert!(marker.is_file());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fs::read(legacy).unwrap(), b"old host and personal account");
+        });
+        fixture("legacy-unknown", |app, source| {
+            for name in ["airhand.exe", "uninstall.exe", "unrelated.txt"] {
+                fs::remove_file(app.root.join(name)).unwrap();
+            }
+            fs::write(app.root.join(CONFIG), b"unrelated").unwrap();
+            assert!(
+                app.install(source, false, |_, _| panic!("unknown config"))
+                    .is_err()
+            );
         });
     }
 

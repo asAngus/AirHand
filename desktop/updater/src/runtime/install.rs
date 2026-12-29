@@ -719,8 +719,8 @@ mod macos {
         // A signature change can require user approval. It must never trigger
         // an automatic permissions reset, including on manual updates.
         after_exit(
-            r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2""#,
-            &[app.as_os_str()],
+            r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2" --args "$3""#,
+            &[app.as_os_str(), crate::update_restart_argument().as_ref()],
         )?;
         Ok(Done::Restart)
     }

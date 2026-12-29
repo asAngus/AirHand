@@ -45,6 +45,51 @@ pub(super) fn init(cx: &mut App) {
     .detach();
 }
 
+/// Reuse only a live, authenticated control session. A pending, read-only,
+/// mismatched or disconnected desktop must not be bypassed by opening another.
+pub(super) fn file_target(
+    device: &Device,
+    controller: &std::sync::Arc<crate::controller::Controller>,
+    cx: &App,
+) -> Result<Option<u32>, ()> {
+    let mut blocked = false;
+    for entry in &cx.global::<Sessions>().0 {
+        if !device.matches_target(&entry.target.server, &entry.target.code)
+            || !matches!(
+                entry.target.mode,
+                ConnectionMode::Control | ConnectionMode::Watch
+            )
+        {
+            continue;
+        }
+        blocked = true;
+        if let Some((_, weak)) = &entry.window
+            && let Some(view) = weak.upgrade()
+            && let Some(sid) = view.read(cx).drop_session(device, controller)
+        {
+            return Ok(Some(sid));
+        }
+    }
+    if blocked { Err(()) } else { Ok(None) }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn live_desktops(cx: &App) -> Vec<(u32, crate::update_resume::Target)> {
+    cx.global::<Sessions>()
+        .0
+        .iter()
+        .filter_map(|entry| {
+            let view = entry.window.as_ref()?.1.upgrade()?;
+            view.read(cx).update_target(cx)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn empty(cx: &App) -> bool {
+    cx.global::<Sessions>().0.is_empty()
+}
+
 pub(super) struct Ticket(Rc<Target>);
 
 pub(super) fn open(device: &Device, mode: ConnectionMode, cx: &mut App) -> Option<Ticket> {

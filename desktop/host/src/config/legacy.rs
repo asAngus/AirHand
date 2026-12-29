@@ -18,6 +18,10 @@ pub(super) fn first_document(target: &Path) -> Result<DocumentMut> {
     #[cfg(not(test))]
     {
         #[cfg(windows)]
+        if !legacy_import_allowed(target, airhand_paths::machine::SKIP_LEGACY_HOST)? {
+            return super::fresh_document();
+        }
+        #[cfg(windows)]
         if location::is_machine(target) {
             // --install runs as the administrator, not the service user.
             if let Some(source) = machine_source()? {
@@ -27,6 +31,12 @@ pub(super) fn first_document(target: &Path) -> Result<DocumentMut> {
         }
         if target == airhand_paths::user_host_dir()?.join(FILE_NAME) {
             for candidate in user_sources(target)? {
+                #[cfg(windows)]
+                if !candidate.starts_with(airhand_paths::machine::local_app_data()?)
+                    && candidate.try_exists()?
+                {
+                    airhand_paths::machine::check_legacy_config(&candidate)?;
+                }
                 if let Some(text) = read_source(&candidate)? {
                     return convert(&text);
                 }
@@ -38,8 +48,31 @@ pub(super) fn first_document(target: &Path) -> Result<DocumentMut> {
     super::fresh_document()
 }
 
+#[cfg(any(windows, test))]
+fn legacy_import_allowed(target: &Path, marker: &str) -> Result<bool> {
+    match target.with_file_name(marker).symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_user_sources(local: &Path, installed_exe: Option<&Path>) -> Vec<std::path::PathBuf> {
+    // A registered 0.5 upgrade stays in its original directory. Do not
+    // accidentally bind a custom installation to a stale default copy.
+    if let Some(exe) = installed_exe {
+        return vec![exe.with_file_name(FILE_NAME)];
+    }
+    vec![
+        local.join("Programs/Airhand/config.toml"),
+        local.join("Airhand/config.toml"),
+    ]
+}
+
 #[cfg(not(test))]
 fn user_sources(target: &Path) -> Result<Vec<PathBuf>> {
+    #[cfg(not(windows))]
     let base = target
         .parent()
         .and_then(Path::parent)
@@ -47,10 +80,13 @@ fn user_sources(target: &Path) -> Result<Vec<PathBuf>> {
     #[cfg(target_os = "macos")]
     let paths = vec![base.with_file_name("app.airhand.client").join(FILE_NAME)];
     #[cfg(windows)]
-    let paths = vec![
-        airhand_paths::machine::local_app_data()?.join("Programs/Airhand/config.toml"),
-        base.join(FILE_NAME),
-    ];
+    let paths = {
+        let _ = target;
+        let exe = crate::winsvc::user::installed_here()
+            .then(std::env::current_exe)
+            .transpose()?;
+        windows_user_sources(&airhand_paths::machine::local_app_data()?, exe.as_deref())
+    };
     #[cfg(not(any(windows, target_os = "macos")))]
     let paths = vec![base.join(FILE_NAME)];
     Ok(paths)
@@ -474,6 +510,32 @@ since = 2025-04-02T19:00:00Z
         assert_eq!(staged["import_legacy_host"].as_bool(), Some(true));
         assert!(credentials::read_all(&staged).unwrap().relays.is_empty());
         assert!(pending("autostart = 'true'").is_err());
+    }
+
+    #[test]
+    fn windows_upgrade_follows_only_the_registered_installation() {
+        let local = Path::new("LocalAppData");
+        let exe = Path::new("custom/location/airhand.exe");
+        assert_eq!(
+            windows_user_sources(local, Some(exe)),
+            [exe.with_file_name(FILE_NAME)]
+        );
+        assert_eq!(
+            windows_user_sources(local, None),
+            [
+                local.join("Programs/Airhand/config.toml"),
+                local.join("Airhand/config.toml")
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_host_deletion_prevents_reimport() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(FILE_NAME);
+        assert!(legacy_import_allowed(&target, ".skip").unwrap());
+        std::fs::write(tmp.path().join(".skip"), []).unwrap();
+        assert!(!legacy_import_allowed(&target, ".skip").unwrap());
     }
 
     #[test]

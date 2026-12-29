@@ -630,10 +630,16 @@ impl Desktop {
             return Ok(());
         }
         let user_desktop = super::desktop::user_desktop();
-        let sign_in = !user_desktop && !self.view_only && crate::winsvc::is_agent()
-            && super::desktop::input_is_secure() && crate::winsvc::awaiting_sign_in();
+        let sign_in = !user_desktop
+            && !self.view_only
+            && crate::winsvc::is_agent()
+            && super::desktop::input_is_secure()
+            && crate::winsvc::awaiting_sign_in();
         if self.windows_desktop_sent != Some((user_desktop, sign_in)) {
-            self.out.send(&notice(Notice::WindowsDesktop { user_desktop, sign_in }))?;
+            self.out.send(&notice(Notice::WindowsDesktop {
+                user_desktop,
+                sign_in,
+            }))?;
             self.windows_desktop_sent = Some((user_desktop, sign_in));
         }
         Ok(())
@@ -1352,8 +1358,11 @@ impl Platform for Desktop {
                 }
             }
             Request::ClipboardFiles(offer) if offer.is_download() => {
-                if self.clip.is_none() || self.view_only || self.injector.is_none()
-                    || !crate::clipfiles::download(offer.clone()) {
+                if self.clip.is_none()
+                    || self.view_only
+                    || self.injector.is_none()
+                    || !airhand_clipboard::clipfiles::download(offer.clone())
+                {
                     offer.unavailable();
                 }
             }
@@ -1435,7 +1444,10 @@ impl Platform for Desktop {
                 }
             }
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
-            Request::Terminal(_) | Request::Tunnel(_) | Request::Application(_) | Request::ResizeApplication { .. } => {}
+            Request::Terminal(_)
+            | Request::Tunnel(_)
+            | Request::Application(_)
+            | Request::ResizeApplication { .. } => {}
             Request::Mic(enabled) => {
                 self.mic.wanted = enabled;
                 if enabled && self.mic.lease.is_none() {

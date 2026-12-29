@@ -99,6 +99,85 @@ pub(super) fn size_error() -> &'static str {
 }
 
 impl Hub {
+    pub(super) fn drop_on_device(
+        &mut self,
+        target: &Device,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = self.profile(cx);
+        let current = DeviceKey::new(target).lookup(profile);
+        if self.launch_pending(cx)
+            || target.host_key.is_none()
+            || current.is_none_or(|d| d.host_key != target.host_key || d.resume != target.resume)
+        {
+            self.notice = Some(
+                tr(
+                    "请先完成设备配对，再拖放文件。",
+                    "Pair this device before dropping files.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(controller) = self
+            .workspace
+            .read(cx)
+            .controller_for(&target.server)
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(live) = sessions::file_target(target, &controller, cx) else {
+            self.notice = Some(
+                tr(
+                    "请先取得此设备的桌面控制权限。",
+                    "Obtain desktop control before sending files.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
+        let launch = SessionLaunch {
+            device: target.clone(),
+            view: Vec::new(),
+            mode: ConnectionMode::Control,
+            route: target.connection.route.unwrap_or(profile.route),
+            extension_override: None,
+        };
+        let title = target.title();
+        let paths = paths.paths().to_vec();
+        let result = tokio::spawn(crate::remote::drop_files::send_to_device(
+            controller, launch, live, paths,
+        ));
+        self.notice = Some(format!(
+            "{title} · {}",
+            tr("正在发送文件…", "Sending files…")
+        ));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let saved = result.await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                let detail = if saved {
+                    tr(
+                        "已保存到对方的下载文件夹。",
+                        "Saved to the remote Downloads folder.",
+                    )
+                } else {
+                    tr(
+                        "未确认保存，请检查对方是否在线、支持拖放且已授权控制。",
+                        "Save unconfirmed. Check connectivity, host drop support and permissions.",
+                    )
+                };
+                this.notice = Some(format!("{title} · {detail}"));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn paste_target(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Quick || !w.is_window_active() {
             return;

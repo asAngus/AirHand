@@ -31,7 +31,11 @@ impl Modes {
     }
 
     fn begin(&mut self, mode: Mode) -> Option<u32> {
-        if !self.enabled || self.pending.is_some() || !self.sizes.contains(&mode) {
+        if !self.enabled
+            || self.generation == 0
+            || self.pending.is_some()
+            || !self.sizes.contains(&mode)
+        {
             return None;
         }
         self.sequence = self.sequence.wrapping_add(1).max(1);
@@ -290,7 +294,7 @@ impl Remote {
                     .text_color(shade(MUTED))
                     .child(hint),
             );
-        let mut panel = column().w_full().flex_none().gap_1();
+        let panel = column().w_full().flex_none().gap_1();
         if !enabled {
             return panel.child(stream).child(toggle_row);
         }
@@ -310,14 +314,13 @@ impl Remote {
                 })),
             );
         }
-        panel = panel.child(toggle_row).child(grid);
-        panel
+        panel.child(toggle_row).child(grid)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DisplayInfo, Modes, fit_window};
 
     #[test]
     fn stream_cap_and_retina_scale_are_each_applied_once() {
@@ -348,6 +351,32 @@ mod tests {
         );
         assert_eq!(fit_window([0, 1080], 0, [1920., 932.], 1., 32.), None);
         assert_eq!(fit_window([1920, 1080], 0, [1920., 32.], 1., 32.), None);
+    }
+
+    #[test]
+    fn host_capability_must_match_one_confirmed_display() {
+        let screen = |index| DisplayInfo {
+            index,
+            name: format!("Screen {index}"),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: index == 0,
+        };
+        let mut offer = Modes {
+            display: 1,
+            sizes: vec![(1920, 1080)],
+            ..Default::default()
+        };
+        assert!(!offer.available(&[screen(1)]));
+        offer.generation = 3;
+        assert!(!offer.available(&[]));
+        assert!(!offer.available(&[screen(0)]));
+        assert!(!offer.available(&[screen(0), screen(1)]));
+        assert!(offer.available(&[screen(1)]));
+        offer.clear();
+        assert!(!offer.available(&[screen(1)]));
     }
 
     #[test]

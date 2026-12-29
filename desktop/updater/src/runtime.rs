@@ -41,6 +41,13 @@ pub use status::{Asset, Release, StatusHub, UpdateProblem, UpdateState, UpdateSt
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Bound to this process. Passed to the new app only after a successful exchange.
+#[cfg(target_os = "macos")]
+pub fn update_restart_argument() -> &'static str {
+    static ARG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ARG.get_or_init(|| format!("--airhand-updated={:032x}", rand::random::<u128>()))
+}
+
 /// 更新源：GitHub 仓库 `owner/repo`，构建时用环境变量 `AIRHAND_UPDATE_REPO` 指定（见模块说明）。
 /// 没有设置（或者是空的）时为 `None`：不检查更新
 const REPO: Option<&str> = match option_env!("AIRHAND_UPDATE_REPO") {
@@ -125,7 +132,16 @@ struct GhAsset {
 
 /// tag（`v0.4.2`、`v0.4.2-rc.1`）里的版本号
 fn parse_tag(tag: &str) -> Option<Version> {
-    Version::parse(tag.trim().strip_prefix('v')?).ok()
+    let tag = tag.trim();
+    if let Some(value) = tag.strip_prefix("desktop-preview-v") {
+        let version = Version::parse(value).ok()?;
+        return (!version.pre.is_empty()).then_some(version);
+    }
+    Version::parse(
+        tag.strip_prefix("desktop-v")
+            .or_else(|| tag.strip_prefix('v'))?,
+    )
+    .ok()
 }
 
 /// GitHub、校验文件和签名清单都用 64 位十六进制表示 SHA-256。

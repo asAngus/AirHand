@@ -18,6 +18,14 @@ env:
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_INCREMENTAL: "0"
 jobs:
+  packaging:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check installer layouts and release scripts
+        run: |
+          python3 -m pip install --user pyyaml
+          python3 .github/scripts/check-packaging.py
   desktop:
     name: ${{ matrix.name }}
     strategy:
@@ -71,6 +79,7 @@ jobs:
         run: |
           node packaging/windows/test.mjs
           cargo build --locked --release --manifest-path desktop/Cargo.toml
+          cargo test --locked --release --manifest-path desktop/Cargo.toml -p airhand-profile --lib legacy::
           node packaging/windows/build.mjs
           mv "dist/Airhand_${VERSION}_x64-setup.exe" "dist/Airhand_${VERSION}_windows-x64-setup.exe"
       - name: Mac build

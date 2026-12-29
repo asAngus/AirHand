@@ -484,7 +484,10 @@ async fn e2e_roundtrip() {
             // 这个测试不插手柄，不会有震动
             HostMsg::Rumble { .. } => panic!("rumble without a gamepad"),
             // 桌面会话里不开终端
-            HostMsg::Terminal(_) => panic!("a terminal message in a desktop session"),
+            HostMsg::DisplayModes { .. } => {}
+            HostMsg::Terminal(_) | HostMsg::Tunnel(_) => {
+                panic!("a terminal message in a desktop session")
+            }
             HostMsg::Applications { .. } => panic!("an app list in a desktop session"),
             HostMsg::DeviceAction(_) => panic!("a device action reply in a desktop session"),
             HostMsg::Notice(notice) => {

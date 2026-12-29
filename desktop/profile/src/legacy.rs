@@ -69,7 +69,7 @@ pub(super) fn import(state: &mut State, path: &Path) -> Result<()> {
     if path == std::env::current_exe()?.with_file_name("config.toml")
         && !path.starts_with(airhand_paths::machine::local_app_data()?)
     {
-        airhand_paths::machine::check_program_file(path)?;
+        airhand_paths::machine::check_legacy_config(path)?;
     }
     let raw = storage::read_file(path, true)?;
     let doc: DocumentMut = std::str::from_utf8(&raw)?

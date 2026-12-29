@@ -31,6 +31,7 @@ mod controls;
 mod cursor;
 mod display;
 mod drag;
+pub(crate) mod drop_files;
 mod forwarding;
 mod keymap;
 mod layout;
@@ -117,6 +118,7 @@ pub struct Remote {
     // Reset on reconnect. A cached platform or an old Windows peer cannot grant this.
     windows_user_desktop: bool,
     preview_job: Option<Task<()>>,
+    file_drop: Option<Task<()>>,
     captured: bool,
     host_mute: Option<bool>,
     visible: bool,
@@ -131,6 +133,7 @@ impl Remote {
         launch: SessionLaunch,
         controller: Arc<Controller>,
         workspace: Entity<Workspace>,
+        after_update: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -157,6 +160,7 @@ impl Remote {
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.file_drop = None;
                 this.preview_job = None;
                 this.key_editor.cancel_recording();
                 this.access.cancel_confirmation();
@@ -182,6 +186,7 @@ impl Remote {
             this.drag_client = drag::Client::new(w);
             this.visible = visibility.is_visible();
             if !this.visible {
+                this.file_drop = None;
                 this.preview_job = None;
                 this.release();
                 this.stop_capture();
@@ -260,6 +265,7 @@ impl Remote {
             privacy: None,
             windows_user_desktop: false,
             preview_job: None,
+            file_drop: None,
             captured: false,
             host_mute: None,
             visible: window.is_visible(),
@@ -268,7 +274,7 @@ impl Remote {
             performance: Default::default(),
             waiting: false,
         };
-        this.connect(None, false, window, cx);
+        this.start_connection(None, after_update, after_update, window, cx);
         this
     }
 
@@ -284,6 +290,30 @@ impl Remote {
             && target.same_target(device)
             && device.host_key.as_deref() == key
             && self.access.reusable(mode, self.view_only)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn update_target(&self, cx: &App) -> Option<(u32, crate::update_resume::Target)> {
+        let mode = self.launch.mode;
+        if !matches!(mode, ConnectionMode::Control | ConnectionMode::Watch)
+            || !matches!(self.phase, Phase::Live)
+            || !self.access.reusable(mode, self.view_only)
+        {
+            return None;
+        }
+        let ws = self.workspace.read(cx);
+        let d = &self.launch.device;
+        if ws.pending() || !Arc::ptr_eq(ws.controller_for(&d.server)?, &self.controller) {
+            return None;
+        }
+        let saved = launch::find_device(&ws.profile.devices, &d.server, &d.code)?;
+        let info = &self.connection.as_ref()?.info;
+        if saved.resume != info.resume || saved.host_key.as_deref() != Some(info.host_key.as_str())
+        {
+            return None;
+        }
+        let target = crate::update_resume::Target::from_saved(&ws.profile, saved, self.view_only)?;
+        Some((info.sid, target))
     }
 
     fn sid(&self) -> Option<u32> {
@@ -317,7 +347,9 @@ impl Remote {
     }
 
     fn close_media(&mut self, window: &mut Window) {
+        self.file_drop = None;
         self.preview_job = None;
+        self.captured = false;
         self.stop_annotation();
         self.annotation = Default::default();
         self.display = Default::default();
@@ -346,6 +378,17 @@ impl Remote {
         &mut self,
         pairing: Option<String>,
         automatic: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_connection(pairing, automatic, false, window, cx);
+    }
+
+    fn start_connection(
+        &mut self,
+        pairing: Option<String>,
+        automatic: bool,
+        after_update: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -396,11 +439,15 @@ impl Remote {
                 launch.route = route.await.unwrap_or(launch.route);
             }
             let mut connect = OwnedTask(tokio::spawn(async move {
-                let result = controller
-                    .connect(&launch, pairing, automatic, media.clone(), |offline| {
-                        waiting.send_replace(offline);
-                    })
-                    .await;
+                let attempt = controller.connect(&launch, pairing, automatic, media.clone(), |offline| {
+                    waiting.send_replace(offline);
+                });
+                let result = if after_update {
+                    tokio::time::timeout(Duration::from_secs(20), attempt)
+                        .await.unwrap_or(Err(Problem::HostOffline))
+                } else {
+                    attempt.await
+                };
                 if result.is_ok() && launch.audio_enabled() {
                     media.set_audio(true);
                 }
@@ -420,6 +467,11 @@ impl Remote {
                 }
             };
             let live = result.is_ok();
+            if after_update && !live {
+                // Automatic attempts never open pairing UI or retry without a grant.
+                let _ = this.update_in(cx, |_, window, _| window.remove_window());
+                return;
+            }
             if this.update_in(cx, |view, window, cx| view.connected(result, window, cx)).is_err() || !live {
                 return;
             }
@@ -636,7 +688,8 @@ impl Remote {
             SessionEvent::Displays { displays, shown } => {
                 let before = self.stream_settings();
                 let next = DisplayMap::new(displays, shown, self.screens.limit);
-                if !matches!((self.screens.shown.as_slice(), next.shown.as_slice()), ([a], [b]) if a.index == b.index && a.name == b.name) {
+                if !matches!((self.screens.shown.as_slice(), next.shown.as_slice()), ([a], [b]) if a.index == b.index && a.name == b.name)
+                {
                     self.clear_resolution_modes();
                 }
                 self.set_screens(next, window);
@@ -801,7 +854,11 @@ impl Remote {
                 }
             }
             SessionEvent::Notice { notice } => {
-                if let NoticeView::WindowsDesktop { user_desktop, sign_in } = &notice {
+                if let NoticeView::WindowsDesktop {
+                    user_desktop,
+                    sign_in,
+                } = &notice
+                {
                     if self.platform != Some(Platform::Windows) {
                         return;
                     }
@@ -1149,7 +1206,12 @@ impl Render for Remote {
                     cx.notify();
                 }),
             );
-            column().size_full().min_h_0().child(self.forwarding_panel(sid, cx)).child(terminal).into_any_element()
+            column()
+                .size_full()
+                .min_h_0()
+                .child(self.forwarding_panel(sid, cx))
+                .child(terminal)
+                .into_any_element()
         } else if self.apps.choices.is_some() {
             self.applications(cx)
         } else {

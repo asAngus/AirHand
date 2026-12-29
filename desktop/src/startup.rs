@@ -161,7 +161,13 @@ impl Startup {
         let mut args = args.iter().map(String::as_str).collect::<Vec<_>>();
         // LaunchServices can pass a process serial number on older systems.
         #[cfg(target_os = "macos")]
-        args.retain(|s| !s.starts_with("-psn_"));
+        {
+            args.retain(|s| !s.starts_with("-psn_"));
+            // A mismatched or expired handoff still launches the ordinary UI.
+            if matches!(args.as_slice(), [marker] if marker.starts_with("--airhand-updated=")) {
+                args.clear();
+            }
+        }
         if args.is_empty()
             && cfg!(debug_assertions)
             && std::env::var_os("AIRHAND_DEV_CONTROLLER").is_some()

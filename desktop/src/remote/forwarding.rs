@@ -1,6 +1,7 @@
 //! Forwarding belongs to one explicitly opened terminal session. Never restore
 //! listeners from a profile or reopen them on reconnect.
 use super::*;
+use gpui_kit::component::{Disableable, Sizable};
 
 pub(super) struct Form {
     local: Entity<InputState>,
@@ -34,9 +35,16 @@ impl Remote {
         if self.sid() != Some(sid) || self.view_only {
             return;
         }
-        let Some(form) = &mut self.forwarding else { return };
-        if form.pending == Some(sid) { return }
-        let (Some(local), Some(remote)) = (port(&form.local.read(cx).value()), port(&form.port.read(cx).value())) else {
+        let Some(form) = &mut self.forwarding else {
+            return;
+        };
+        if form.pending == Some(sid) {
+            return;
+        }
+        let (Some(local), Some(remote)) = (
+            port(&form.local.read(cx).value()),
+            port(&form.port.read(cx).value()),
+        ) else {
             form.error = Some(tr("端口范围为 1–65535", "Ports must be between 1 and 65535").into());
             cx.notify();
             return;
@@ -47,7 +55,10 @@ impl Remote {
         form.error = None;
         cx.notify();
         let task = tokio::spawn(async move {
-            controller.service.tunnel_add(sid, None, local, host, remote).await
+            controller
+                .service
+                .tunnel_add(sid, None, local, host, remote)
+                .await
         });
         cx.spawn(async move |view, cx| {
             let error = match task.await {
@@ -64,7 +75,8 @@ impl Remote {
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     pub(super) fn forwarding_panel(&self, sid: u32, cx: &Context<Self>) -> Div {
@@ -72,35 +84,67 @@ impl Remote {
         let mut header = row().flex_none().child(
             Button::new("ports-toggle")
                 .small()
-                .label(format!("{} ({})", tr("端口映射", "Port forwarding"), rules.len()))
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_forwarding(w, cx)))
+                .label(format!(
+                    "{} ({})",
+                    tr("端口映射", "Port forwarding"),
+                    rules.len()
+                ))
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_forwarding(w, cx))),
         );
         let mut panel = column().px_3().py_1().gap_1().flex_none().bg(rgb(0x192438));
-        let Some(form) = &self.forwarding else { return panel.child(header) };
+        let Some(form) = &self.forwarding else {
+            return panel.child(header);
+        };
         let input = |state: &Entity<InputState>, label: &'static str| {
-            div().min_w_0().flex_1().child(Input::new(state).small().aria_label(label))
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(Input::new(state).small().aria_label(label))
         };
         header = header
             .child(input(&form.local, tr("本地端口", "Local port")))
             .child("→")
             .child(input(&form.host, tr("远端主机", "Remote host")))
             .child(input(&form.port, tr("远端端口", "Remote port")))
-            .child(Button::new("ports-add").primary().small().label(tr("添加", "Add"))
-                .disabled(self.view_only || form.pending == Some(sid))
-                .on_click(cx.listener(move |this, _, _, cx| this.add_forwarding(sid, cx))));
+            .child(
+                Button::new("ports-add")
+                    .primary()
+                    .small()
+                    .label(tr("添加", "Add"))
+                    .disabled(self.view_only || form.pending == Some(sid))
+                    .on_click(cx.listener(move |this, _, _, cx| this.add_forwarding(sid, cx))),
+            );
         panel = panel.child(header).children(form.error.clone().map(note));
-        let mut list = column().id("forwarded-ports").max_h(px(118.)).overflow_y_scroll().gap_1();
+        let mut list = column()
+            .id("forwarded-ports")
+            .max_h(px(118.))
+            .overflow_y_scroll()
+            .gap_1();
         for rule in rules {
             let id = rule.id;
-            let label = format!("{}:{}  →  {}:{}   {}", rule.local_host, rule.local_port, rule.remote_host, rule.remote_port, rule.last_error.unwrap_or_default());
-            list = list.child(row().child(div().flex_1().min_w_0().truncate().child(label))
-                .child(Button::new(("ports-stop", id as usize)).small().label(tr("停止", "Stop"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.sid() == Some(sid) {
-                            let _ = this.controller.service.tunnel_remove(sid, id);
-                            cx.notify();
-                        }
-                    }))));
+            let label = format!(
+                "{}:{}  →  {}:{}   {}",
+                rule.local_host,
+                rule.local_port,
+                rule.remote_host,
+                rule.remote_port,
+                rule.last_error.unwrap_or_default()
+            );
+            list = list.child(
+                row()
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(
+                        Button::new(("ports-stop", id as usize))
+                            .small()
+                            .label(tr("停止", "Stop"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.sid() == Some(sid) {
+                                    let _ = this.controller.service.tunnel_remove(sid, id);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
         }
         panel.child(list)
     }

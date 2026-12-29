@@ -203,11 +203,21 @@ impl Preferences {
                     let title = airhand_host::tr!(
                         "安装 Airhand v{}？", "Install Airhand v{}?", expected.version
                     );
-                    confirm(window, cx, &title, tr(
-                        "安装会停止共享、断开当前远程会话并重新启动 Airhand。请先保存工作。",
-                        "Installation stops sharing, disconnects remote sessions and restarts Airhand. Save your work first.",
-                    ), install, move |cx| {
+                    let detail = if cfg!(target_os = "macos") {
+                        tr(
+                            "安装会中断共享和远程会话。重启后将尝试重新连接已保存的桌面，仅观看会话仍为仅观看。请先保存工作。",
+                            "Installation interrupts sharing and remote sessions. After restart, Airhand will try to reconnect to saved desktops. View-only sessions stay view-only. Save your work first.",
+                        )
+                    } else {
+                        tr(
+                            "安装会停止共享、断开当前远程会话并重新启动 Airhand。请先保存工作。",
+                            "Installation stops sharing, disconnects remote sessions and restarts Airhand. Save your work first.",
+                        )
+                    };
+                    confirm(window, cx, &title, detail, install, move |cx| {
                         if let Some(updater) = Shell::get(cx).and_then(|s| s.updater) {
+                            #[cfg(target_os = "macos")]
+                            crate::update_resume::confirm(&expected, cx);
                             updater.install(expected);
                         }
                     });

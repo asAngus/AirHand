@@ -24,8 +24,8 @@ pub mod mic;
 mod pace;
 mod pipeline;
 mod power;
-pub(super) mod resolution;
 mod relays;
+mod resolution;
 #[cfg(target_os = "macos")]
 pub(crate) mod sck;
 pub mod screen;

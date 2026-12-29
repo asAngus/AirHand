@@ -598,6 +598,65 @@ impl Hub {
             None
         };
         self.notice = None;
+        self.open_desktop(device, controller, mode, extension_override, false, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn restore_after_update(
+        &mut self,
+        targets: Vec<crate::update_resume::Target>,
+        cx: &mut Context<Self>,
+    ) {
+        // Queue after the initial profile/link load. A stale profile or a user
+        // who has already started a different task wins over automatic resume.
+        let fresh = self
+            .workspace
+            .update(cx, |state, cx| state.edit(cx, Profile::refresh));
+        cx.spawn(async move |this, cx| {
+            if fresh.await.is_err() {
+                return;
+            }
+            let _ = this.update(cx, |hub, cx| {
+                if !sessions::empty(cx)
+                    || !matches!(hub.page, Page::Quick)
+                    || !hub.code.read(cx).value().is_empty()
+                    || hub.workspace.read(cx).pending()
+                {
+                    return;
+                }
+                for target in targets {
+                    let Some(device) = target.find(hub.profile(cx)) else {
+                        continue;
+                    };
+                    let Some(controller) = hub
+                        .workspace
+                        .read(cx)
+                        .controller_for(&device.server)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let mode = if target.watch {
+                        ConnectionMode::Watch
+                    } else {
+                        ConnectionMode::Control
+                    };
+                    hub.open_desktop(device, controller, mode, None, true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_desktop(
+        &mut self,
+        device: Device,
+        controller: Arc<Controller>,
+        mode: ConnectionMode,
+        extension_override: Option<airhand_proto::handshake::ExtensionResolution>,
+        after_update: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ticket) = sessions::open(&device, mode, cx) else {
             cx.notify();
             return;
@@ -612,7 +671,7 @@ impl Hub {
         let title = launch.window_title();
         let workspace = self.workspace.clone();
         let task = open_glass(window(&title, 1120., 720., cx), cx, move |window, cx| {
-            cx.new(|cx| Remote::new(launch, controller, workspace, window, cx))
+            cx.new(|cx| Remote::new(launch, controller, workspace, after_update, window, cx))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -712,6 +771,7 @@ impl Hub {
             }
             let key = DeviceKey::new(d);
             let id = key.element_id("device");
+            let drop_target = d.clone();
             let page = Page::Device(key);
             let selected = self.page == page;
             let (color, status) = self.presence(d, cx);
@@ -775,6 +835,9 @@ impl Hub {
             entries =
                 entries.child(
                     nav_item(id, title.clone(), selected)
+                        .on_drop(cx.listener(move |this, files: &ExternalPaths, _, cx| {
+                            this.drop_on_device(&drop_target, files, cx);
+                        }))
                         .h(px(row_height))
                         .px(px(6.))
                         .tooltip(move |w, cx| {

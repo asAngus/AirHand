@@ -560,11 +560,10 @@ async fn run(
                 update = Some(msg);
             }
         }
-        let (state, target) = tokio::task::spawn_blocking(|| {
-            (super::state(), super::service::target_session())
-        })
-        .await
-        .unwrap_or((super::State::Running, None));
+        let (state, target) =
+            tokio::task::spawn_blocking(|| (super::state(), super::service::target_session()))
+                .await
+                .unwrap_or((super::State::Running, None));
         if seen_running
             && matches!(state, super::State::Missing | super::State::Stopped)
             && !super::QUITTING.load(std::sync::atomic::Ordering::Acquire)

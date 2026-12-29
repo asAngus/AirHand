@@ -27,6 +27,8 @@ pub enum Request {
     /// Process termination (SCM, OS signal, installer, updater), NOT a user
     /// request to stop the Windows service.
     Exit,
+    #[cfg(target_os = "macos")]
+    Updated,
     #[cfg(windows)]
     StepAside,
     #[cfg(windows)]
@@ -186,6 +188,9 @@ impl Shell {
             target,
             &crate::startup::paths().cache,
             move || {
+                #[cfg(target_os = "macos")]
+                let _ = tx.send(Request::Updated);
+                #[cfg(not(target_os = "macos"))]
                 let _ = tx.send(Request::Exit);
             },
         )

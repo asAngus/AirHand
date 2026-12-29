@@ -1284,7 +1284,7 @@ impl ControllerService {
         let files = {
             let sessions = self.inner.sessions.lock().unwrap();
             let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-            if s.tx.view_only() || s.terminal || s.files.paused() || !s.files.supports_file_drop() {
+            if s.tx.view_only() || s.terminal || !s.files.supports_file_drop() {
                 return Ok(false);
             }
             s.files.clone()
@@ -1302,8 +1302,14 @@ impl ControllerService {
         let files = {
             let sessions = self.inner.sessions.lock().unwrap();
             let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-            if s.tx.view_only() || s.terminal || s.files.paused()
-                || !s.clipboard_gate.as_ref().is_some_and(|gate| gate.lock().unwrap().enabled()) {
+            if s.tx.view_only()
+                || s.terminal
+                || s.files.paused()
+                || !s
+                    .clipboard_gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.lock().unwrap().enabled())
+            {
                 return Ok(false);
             }
             let Some(clip) = s.files.drop_files(provider) else {
@@ -1428,7 +1434,9 @@ impl ControllerService {
         let tunnels = {
             let sessions = self.inner.sessions.lock().unwrap();
             let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-            if !s.terminal { return Err(Problem::failed("open a terminal session first")); }
+            if !s.terminal {
+                return Err(Problem::failed("open a terminal session first"));
+            }
             s.tunnels.clone()
         };
         tunnels
@@ -1526,6 +1534,7 @@ async fn handshake_disconnect_does_not_hide_a_refusal_or_retry_invalid_messages(
 impl Drop for ControllerService {
     fn drop(&mut self) {
         for (_, s) in self.inner.sessions.lock().unwrap().drain() {
+            s.tunnels.close();
             s.task.abort();
         }
     }

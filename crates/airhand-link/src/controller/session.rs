@@ -495,9 +495,13 @@ impl From<Notice> for NoticeView {
             }
             Notice::Awdl { active } => NoticeView::Awdl { active },
             Notice::WindowsToGo => NoticeView::WindowsToGo,
-            Notice::WindowsDesktop { user_desktop, sign_in } => {
-                NoticeView::WindowsDesktop { user_desktop, sign_in }
-            }
+            Notice::WindowsDesktop {
+                user_desktop,
+                sign_in,
+            } => NoticeView::WindowsDesktop {
+                user_desktop,
+                sign_in,
+            },
         }
     }
 }
@@ -980,7 +984,10 @@ pub(super) async fn run(
                     }
                 }
                 // Only a controller may request a write to the other machine's Downloads.
-                HostMsg::Files(Some(airhand_proto::files::FileMsg::Download { .. } | airhand_proto::files::FileMsg::Drop { .. })) => {}
+                HostMsg::Files(Some(
+                    airhand_proto::files::FileMsg::Download { .. }
+                    | airhand_proto::files::FileMsg::Drop { .. },
+                )) => {}
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
                         match clipboard {

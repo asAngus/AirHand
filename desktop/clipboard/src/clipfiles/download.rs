@@ -14,12 +14,12 @@ use super::{Source, local_name};
 const MAX_DOWNLOADS: usize = 2;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-struct Active;
+pub(super) struct Active;
 
 impl Active {
-    fn acquire() -> Option<Self> {
+    pub(super) fn acquire() -> Option<Self> {
         ACTIVE
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_DOWNLOADS).then_some(n + 1)
             })
             .ok()

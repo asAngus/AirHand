@@ -549,8 +549,11 @@ async fn drive<P: Platform>(
         return Ok(());
     }
     // The same authenticated terminal admission is required for port forwarding.
-    let mut tunnels = super::tunnel::SessionTunnels::new(session_id, out.clone(),
-        admitted.mode == SessionMode::Terminal && terms.is_some());
+    let mut tunnels = super::tunnel::SessionTunnels::new(
+        session_id,
+        out.clone(),
+        admitted.mode == SessionMode::Terminal && terms.is_some(),
+    );
     let desktop = matches!(admitted.mode, SessionMode::Desktop | SessionMode::ViewOnly);
     let mut view_only = admitted.mode == SessionMode::ViewOnly;
     incoming.set_acks(platform.acks());

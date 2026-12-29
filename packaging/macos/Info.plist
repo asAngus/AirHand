@@ -8,7 +8,7 @@
 	<string>APPL</string>
 	<!-- Keep in sync with the desktop updater, login item and TCC permission checks. -->
 	<key>CFBundleIdentifier</key>
-	<string>app.airhand.desktop</string>
+	<string>app.airhand.client</string>
 	<key>CFBundleExecutable</key>
 	<string>airhand</string>
 	<key>CFBundleName</key>

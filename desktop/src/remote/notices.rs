@@ -207,9 +207,15 @@ mod tests {
     #[test]
     fn sign_in_hint_is_cleared_after_login() {
         let mut n = HostNotices::default();
-        n.update(WindowsDesktop { user_desktop: false, sign_in: true });
+        n.update(WindowsDesktop {
+            user_desktop: false,
+            sign_in: true,
+        });
         assert_eq!(n.visible(false).unwrap().0, Issue::WindowsSignIn);
-        n.update(WindowsDesktop { user_desktop: true, sign_in: false });
+        n.update(WindowsDesktop {
+            user_desktop: true,
+            sign_in: false,
+        });
         assert!(n.visible(false).is_none());
     }
 

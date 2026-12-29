@@ -86,9 +86,7 @@ pub struct SessionTunnels {
 }
 
 impl SessionTunnels {
-    pub fn new(
-        tx: queue::Sender,
-    ) -> Arc<Self> {
+    pub fn new(tx: queue::Sender) -> Arc<Self> {
         Arc::new(Self {
             next_rule_id: AtomicU32::new(1),
             next_conn_id: AtomicU32::new(1),
@@ -116,7 +114,9 @@ impl SessionTunnels {
             .unwrap_or("127.0.0.1")
             .parse()
             .map_err(|_| Problem::failed("invalid local bind address"))?;
-        if !bind_ip.is_loopback() { return Err(Problem::failed("only loopback listeners are supported")); }
+        if !bind_ip.is_loopback() {
+            return Err(Problem::failed("only loopback listeners are supported"));
+        }
         let remote_host = normalize_target(&remote_host)
             .ok_or_else(|| Problem::failed("invalid remote target host"))?;
         if remote_port == 0 {
@@ -241,7 +241,7 @@ impl SessionTunnels {
                 if let Some(c) = self.conns.lock().unwrap().get(&id) {
                     let _ = c
                         .credit
-                        .fetch_update(Ordering::Release, Ordering::Acquire, |cur| {
+                        .try_update(Ordering::Release, Ordering::Acquire, |cur| {
                             Some(cur.saturating_add(bytes).min(WINDOW))
                         });
                     c.credit_notify.notify_one();
@@ -290,7 +290,14 @@ impl SessionTunnels {
             let credit_notify = Arc::new(Notify::new());
 
             {
+                // remove_rule / close revoke the rule before draining connections.
+                // Never insert a connection accepted concurrently with that drain.
                 let mut conns = self.conns.lock().unwrap();
+                if self.closed.load(Ordering::Acquire)
+                    || !self.rules.lock().unwrap().contains_key(&entry.id)
+                {
+                    break;
+                }
                 if conns.len() >= MAX_TUNNELS {
                     *entry.last_error.lock().unwrap() = Some("too many active connections".into());
                     drop(conns);
@@ -454,8 +461,6 @@ impl SessionTunnels {
             }
         }
     }
-
-
 }
 
 impl Drop for SessionTunnels {
@@ -488,5 +493,36 @@ fn format_error(error: TunnelError, detail: Option<String>) -> String {
     match detail {
         Some(d) if !d.is_empty() => format!("{base}: {d}"),
         _ => base.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listeners_are_local_and_expire_with_the_session() {
+        let (tx, _rx) = queue::channel();
+        let tunnels = SessionTunnels::new(tx);
+        assert!(
+            tunnels
+                .add_rule(Some("0.0.0.0".into()), 0, String::new(), 42)
+                .await
+                .is_err()
+        );
+        assert!(tunnels.add_rule(None, 0, String::new(), 0).await.is_err());
+        let added = tunnels.add_rule(None, 0, String::new(), 42).await.unwrap();
+        assert_eq!(added.local_host, "127.0.0.1");
+        assert_eq!(tunnels.list_rules().len(), 1);
+        assert!(tunnels.remove_rule(added.id));
+        assert!(!tunnels.remove_rule(added.id));
+        let second = tunnels.add_rule(None, 0, String::new(), 42).await.unwrap();
+        tunnels.close();
+        tokio::task::yield_now().await;
+        assert!(tunnels.list_rules().is_empty());
+        assert!(tunnels.add_rule(None, 0, String::new(), 42).await.is_err());
+        TcpListener::bind(("127.0.0.1", second.local_port))
+            .await
+            .unwrap();
     }
 }

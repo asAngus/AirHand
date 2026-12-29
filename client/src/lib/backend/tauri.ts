@@ -9,6 +9,7 @@ import { currentMonitor, getCurrentWindow, Window as TauriWindow } from "@tauri-
 import type {
   Backend,
   HostState,
+  HistoryPreferences,
   KeyboardGrabStatus,
   LocalHost,
   NativeKeyEvent,
@@ -19,6 +20,7 @@ import type {
   ServerSettings,
   ServersConfig,
   TerminalChunk,
+  UpdateDesktop,
   UpdateStatus,
   Updates,
   WindowFrame,
@@ -75,6 +77,10 @@ const popoutFrames: PopoutFrames = {
 
 /** 自动更新（见 src-tauri/src/update/）：状态由 Rust 维护，托盘菜单里的操作也会发 update-changed */
 const updates: Updates = {
+  resume: {
+    snapshot: (desktops) => invoke<void>("update_resume_snapshot", { desktops }),
+    take: () => invoke<UpdateDesktop[]>("update_resume_take"),
+  },
   status: () => invoke<UpdateStatus>("update_status"),
   onChanged: (cb) => unlistenLater(listen<UpdateStatus>("update-changed", (e) => cb(e.payload))),
   check: () => invoke<void>("update_check"),
@@ -150,6 +156,12 @@ class DesktopConsole extends ConsoleLink implements Backend {
     );
   }
 
+  readonly previews: NonNullable<Backend["previews"]> = {
+    load: (key) => invoke("device_preview_load", { key }),
+    save: (key, jpeg) => invoke("device_preview_save", { key, jpeg }),
+    metal: (ch, generation) => invoke("device_preview_metal", { ch, generation }),
+  };
+
   loadDevices() {
     return invoke<SavedDevice[]>("devices_load");
   }
@@ -176,7 +188,7 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   // 快速连续切换时，不能让前一次的异步写入覆盖最后的选择。
   private preferenceSave = Promise.resolve();
-  private savePreference(command: string, args: { on: boolean } | { theme: ThemePref } | { toolbar: ToolbarPreferences }) {
+  private savePreference(command: string, args: { on: boolean } | { theme: ThemePref } | { toolbar: ToolbarPreferences } | { history: HistoryPreferences }) {
     const save = this.preferenceSave.then(() => invoke<void>(command, args));
     this.preferenceSave = save.catch(() => {});
     return save;
@@ -184,6 +196,10 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   savePlayRemoteSound(on: boolean) {
     return this.savePreference("set_play_remote_sound", { on });
+  }
+
+  saveDeviceHistory(history: HistoryPreferences) {
+    return this.savePreference("device_history_save", { history });
   }
 
   saveToolbar(toolbar: ToolbarPreferences) {

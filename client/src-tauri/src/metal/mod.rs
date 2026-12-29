@@ -3,6 +3,8 @@
 mod sample;
 #[cfg(target_os = "macos")]
 mod surface;
+#[cfg(target_os = "macos")]
+pub use surface::snapshot;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -52,11 +54,12 @@ pub fn output(app: &tauri::AppHandle) -> Option<Arc<dyn NativeVideo>> {
 }
 
 trait Decoder: Send + 'static {
-    type Image: Send + 'static;
+    type Image: Clone + Send + 'static;
     fn configure(&mut self, config: &Config) -> bool;
     fn decode(&mut self, bytes: &[u8], pts: u64) -> Option<Self::Image>;
 }
 
+#[derive(Clone)]
 struct Picture<I> {
     image: I,
     width: u16,
@@ -65,6 +68,7 @@ struct Picture<I> {
 }
 
 trait Renderer<I> {
+    fn bind(&mut self, _ch: u32, _generation: u32, _run: &Arc<Playback<I>>) {}
     fn layout(&mut self, rect: VideoRect);
     fn draw(&mut self, picture: &Picture<I>) -> bool;
     /// drawable 的呈现回调计数，不是网络包数或提交的命令缓冲数。
@@ -88,6 +92,7 @@ struct Playback<I> {
 struct Pending<I> {
     rect: Option<VideoRect>,
     picture: Option<Picture<I>>,
+    snapshot: Option<mpsc::SyncSender<Picture<I>>>,
 }
 
 impl<I> Playback<I> {
@@ -98,6 +103,7 @@ impl<I> Playback<I> {
             pending: Mutex::new(Pending {
                 rect: None,
                 picture: None,
+                snapshot: None,
             }),
             wake: Condvar::new(),
             notify,
@@ -110,8 +116,9 @@ impl<I> Playback<I> {
 
     fn stop(&self) -> bool {
         // 与 next 检查条件并进入等待互斥，避免切走标签后丢失唤醒、旧视图多留一个超时周期。
-        let _pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
         let was_live = self.live.swap(false, Ordering::AcqRel);
+        pending.snapshot = None;
         self.wake.notify_one();
         was_live
     }
@@ -130,18 +137,38 @@ impl<I> Playback<I> {
         drop(old);
     }
 
+    /// 只在请求时复制最后一帧的引用。静止桌面也能取，不触发重绘或索要关键帧。
+    fn snapshot(&self) -> Option<Picture<I>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut p = self.pending.lock().ok()?;
+            if !self.running() || p.snapshot.is_some() {
+                return None;
+            }
+            p.snapshot = Some(tx);
+            self.wake.notify_one();
+        }
+        rx.recv_timeout(Duration::from_millis(400)).ok()
+    }
+
     fn next(&self) -> Pending<I> {
         let (mut p, _) = self
             .wake
             .wait_timeout_while(
                 self.pending.lock().unwrap(),
                 Duration::from_millis(250),
-                |p| self.running() && p.rect.is_none() && p.picture.is_none(),
+                |p| {
+                    self.running()
+                        && p.rect.is_none()
+                        && p.picture.is_none()
+                        && p.snapshot.is_none()
+                },
             )
             .unwrap();
         Pending {
             rect: p.rect.take(),
             picture: p.picture.take(),
+            snapshot: p.snapshot.take(),
         }
     }
 }
@@ -213,6 +240,7 @@ impl<D: Decoder, R: Renderer<D::Image> + 'static> NativeVideo for Output<D, R> {
                 if !run.running() {
                     return;
                 }
+                renderer.bind(ch, generation, &run);
                 let decoding = run.clone();
                 if std::thread::Builder::new()
                     .name("airhand-vt".into())
@@ -338,7 +366,10 @@ fn decode<D: Decoder>(
     Ok(())
 }
 
-fn render<I>(renderer: &mut impl Renderer<I>, run: &Playback<I>) -> Result<(), &'static str> {
+fn render<I: Clone>(
+    renderer: &mut impl Renderer<I>,
+    run: &Playback<I>,
+) -> Result<(), &'static str> {
     let mut presented = 0;
     let mut observed = 0;
     let mut last_report = Instant::now();
@@ -346,7 +377,11 @@ fn render<I>(renderer: &mut impl Renderer<I>, run: &Playback<I>) -> Result<(), &
     let mut last = None;
     let mut size = None;
     while run.running() {
-        let Pending { rect, picture } = run.next();
+        let Pending {
+            rect,
+            picture,
+            snapshot,
+        } = run.next();
         if !run.running() {
             break;
         }
@@ -356,6 +391,9 @@ fn render<I>(renderer: &mut impl Renderer<I>, run: &Playback<I>) -> Result<(), &
         }
         if picture.is_some() {
             last = picture;
+        }
+        if let (Some(tx), Some(frame)) = (snapshot, &last) {
+            let _ = tx.try_send(frame.clone());
         }
         if let Some(frame) = &last
             && redraw
@@ -613,11 +651,16 @@ mod tests {
             );
             resume.send(()).unwrap();
             assert_eq!(event(), 10);
+            // 静止时可取到最新远端帧；不会触发多余重绘，也不会消费掉布局重画所需的帧。
+            let shot = run.snapshot().unwrap();
+            assert_eq!((shot.image, shot.width, shot.height), (10, 1920, 1080));
+            assert!(events.try_recv().is_err());
             // 静止桌面改变布局也能重画，且无需等解码线程。
             run.pending.lock().unwrap().rect = Some(RECT);
             run.wake.notify_one();
             assert_eq!(event(), 10);
             run.stop();
+            assert!(run.snapshot().is_none());
             rendering.join().unwrap().unwrap();
         });
     }

@@ -1,11 +1,11 @@
 //! player.m 的所有权边界。解码、显示各持有独立的句柄，跨线程只传只读像素缓冲。
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::Duration;
 
-use super::{Config, Decoder, Picture, Renderer, VideoRect};
-use objc2_core_foundation::CFRetained;
+use super::{Config, Decoder, Picture, Playback, Renderer, VideoRect};
+use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_video::CVPixelBuffer;
 use tauri::{AppHandle, Manager};
 
@@ -16,6 +16,7 @@ struct Parameter {
 }
 
 unsafe extern "C" {
+    fn ah_metal_snapshot(image: *mut CVPixelBuffer, width: u16, height: u16) -> *mut CFData;
     fn ah_metal_decoders() -> u8;
     fn ah_metal_open(webview: *mut c_void, rect: VideoRect) -> *mut c_void;
     fn ah_metal_prepare(player: *mut c_void, source: *const u8, size: usize) -> bool;
@@ -57,7 +58,42 @@ pub(super) fn codecs() -> Vec<&'static str> {
 
 pub(super) struct Surface(NonNull<c_void>);
 pub(super) struct VideoToolbox(NonNull<c_void>);
+#[derive(Clone)]
 pub(super) struct Image(CFRetained<CVPixelBuffer>);
+
+struct Active {
+    ch: u32,
+    generation: u32,
+    playback: Weak<Playback<Image>>,
+}
+
+static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+
+/// 仅供主控制台从后台线程按需调用。不持有播放器锁等待帧或压缩 JPEG。
+pub fn snapshot(ch: u32, generation: u32) -> Option<Vec<u8>> {
+    static BUSY: Mutex<()> = Mutex::new(());
+    let _guard = BUSY.try_lock().ok()?;
+    let current = || {
+        let active = ACTIVE.lock().ok()?;
+        let slot = active
+            .as_ref()
+            .filter(|s| (s.ch, s.generation) == (ch, generation))?;
+        slot.playback.upgrade().filter(|run| run.running())
+    };
+    let run = current()?;
+    let frame = run.snapshot()?;
+    // SAFETY: 仅借用只读缓冲至编码结束，非空结果为 +1 的不可变 CFData。
+    let jpeg = unsafe {
+        let ptr = ah_metal_snapshot(
+            CFRetained::as_ptr(&frame.image.0).as_ptr(),
+            frame.width,
+            frame.height,
+        );
+        CFRetained::from_raw(NonNull::new(ptr)?)
+    };
+    // 等待或编码期间可能已经切换标签、断线或重新打开同一通道。
+    Arc::ptr_eq(&run, &current()?).then(|| jpeg.to_vec())
+}
 
 // SAFETY: 句柄只移交一次，不共享。player.m 把所有 NSView 操作派回主线程。
 unsafe impl Send for Surface {}
@@ -125,6 +161,19 @@ impl Drop for VideoToolbox {
 }
 
 impl Renderer<Image> for Surface {
+    fn bind(&mut self, ch: u32, generation: u32, run: &Arc<Playback<Image>>) {
+        let mut active = ACTIVE.lock().unwrap();
+        // 老图层可能比新图层晚完成初始化，不能覆盖新会话的入口。
+        if !run.running() {
+            return;
+        }
+        *active = Some(Active {
+            ch,
+            generation,
+            playback: Arc::downgrade(run),
+        });
+    }
+
     fn layout(&mut self, rect: VideoRect) {
         // SAFETY: 句柄有效，坐标按值传入。
         unsafe { ah_metal_layout(self.0.as_ptr(), rect) }

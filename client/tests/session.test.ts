@@ -2172,6 +2172,24 @@ test("从我的设备打开不在线的设备：带着凭证等它上线，不�
   assert.equal(h.session.state, "waiting");
 });
 
+test("更新恢复只使用设备凭证，身份缺失或凭证过期不会回退到控制码", async () => {
+  const attempts: unknown[] = [];
+  const h = sessionHarness(async (_code, resume) => {
+    attempts.push(resume);
+    throw { kind: "kicked" };
+  });
+  h.session.resumeOnly = true;
+  h.session.resume = [1];
+  h.session.hostKey = null;
+  await assert.rejects(h.session.open(), { kind: "kicked" });
+  assert.deepEqual(attempts, []);
+  h.session.hostKey = "known";
+  await assert.rejects(h.session.open(), { kind: "kicked" });
+  assert.deepEqual(attempts, [[1]]);
+  await assert.rejects(h.session.open(), { kind: "kicked" });
+  assert.deepEqual(attempts, [[1]]);
+});
+
 test("凭证作废了（kicked）：还没连上过就用控制码直接连，连上过就不再自动重连", async () => {
   const tried: any[] = [];
   const h = sessionHarness(async (_code, resume) => {
@@ -3311,4 +3329,141 @@ test("用户安装版、仅观看、后台及断线后不发送登录用户名",
     assert.equal(s.typeWindowsUsername("test", 7), false);
     assert.deepEqual(sent, []);
   }
+});
+
+function dragWindows() {
+  const { session: s, sandbox, store } = sessionHarness();
+  const sent: any[] = [];
+  const displays = ["A", "B", "C"].map((name, index) => ({ name, index }));
+  const windows = [0, -1000, 1000].map((screenX, i) =>
+    Object.assign(i ? {} : sandbox.window, { screenX, screenY: i ? -100 : 0, innerWidth: 1000, innerHeight: 600 }));
+  const screens = windows.map(() => Object.assign(new EventTarget(), {
+    capture: 0, focus() {}, setPointerCapture(id: number) { this.capture = id; },
+    hasPointerCapture(id: number) { return this.capture === id; },
+  }));
+  const hits: number[] = [];
+  const canvases: any[] = windows.map((win, i) => ({
+    ownerDocument: {
+      defaultView: win, fullscreenElement: {}, hidden: false,
+      elementFromPoint() { hits.push(i); return canvases[i]; },
+    },
+    getBoundingClientRect: () => ({ left: 100, top: 50, width: 800, height: 500 }),
+  }));
+  sandbox.document = canvases[0].ownerDocument;
+  const homes = windows.map((win, i) => i
+    ? { win, doc: canvases[i].ownerDocument, screen: screens[i], hidden: false, closed: false } : null);
+  Object.assign(s, {
+    sid: 9, state: "live", displays, shown: [2, 0, 1], screen: screens[0], canvases, canvasHome: homes,
+    command: (c: any) => sent.push(...c.events),
+  });
+  for (const [i, home] of homes.entries()) {
+    const input = s.newInput(screens[i], (x: number, y: number) => home ? s.locatePopout(home, x, y) : s.locate(x, y), home);
+    input.interactive = true;
+    if (home) s.popouts.set(displays[s.shown[i]].name, { input, popout: home });
+    else s.input = input;
+  }
+  const fire = (i: number, name: string, screenX: number, screenY: number, buttons = 1) => {
+    screens[i].dispatchEvent(Object.assign(new Event(name, { cancelable: true }), {
+      pointerType: "mouse", pointerId: 7, button: name === "pointermove" ? -1 : 0, buttons,
+      screenX, screenY, clientX: screenX - windows[i].screenX, clientY: screenY - windows[i].screenY,
+    }));
+  };
+  return { s, sent, hits, fire, homes, canvases, store };
+}
+
+test("全屏跨窗口拖动只切换画面坐标：主窗、负坐标弹窗及另一弹窗共用原按键和队列", async () => {
+  const { s, sent, hits, fire } = dragWindows();
+  fire(0, "pointerdown", 500, 300);
+  fire(0, "pointermove", 700, 300);
+  assert.deepEqual(hits, [], "窗口内的移动不检查其它窗口");
+  fire(0, "pointermove", -500, 200);
+  s.input.repoint();
+  await Promise.resolve();
+  assert.deepEqual(sent.at(-1), { type: "mouseMove", stream: 1, x: 0.5, y: 0.5 });
+  fire(0, "pointermove", -600, 325);
+  fire(0, "pointerup", -700, 325, 0);
+  await Promise.resolve();
+  assert.deepEqual(hits, [1, 1, 1]);
+  const down = { type: "mouseButton", button: "left", down: true };
+  const up = { ...down, down: false };
+  assert.deepEqual(sent.splice(0), [
+    { type: "mouseMove", x: 0.5, y: 0.5 }, down,
+    { type: "mouseMove", stream: 1, x: 0.5, y: 0.5 },
+    { type: "mouseMove", stream: 1, x: 0.25, y: 0.75 }, up,
+  ]);
+  // 没有中间 move 也要在松手前定位到目标；目标的显示器编号不是流号。
+  fire(1, "pointerdown", -500, 200);
+  fire(1, "pointerup", 1500, 200, 0);
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), [
+    { type: "mouseMove", stream: 1, x: 0.5, y: 0.5 }, down,
+    { type: "mouseMove", stream: 2, x: 0.5, y: 0.5 }, up,
+  ]);
+  fire(2, "pointerdown", 1500, 200);
+  fire(2, "pointerup", 300, 175, 0);
+  await Promise.resolve();
+  assert.deepEqual(sent, [
+    { type: "mouseMove", stream: 2, x: 0.5, y: 0.5 }, down,
+    { type: "mouseMove", x: 0.25, y: 0.25 }, up,
+  ]);
+});
+
+test("跨窗口拖动不穿透工具栏，不借用隐藏、非全屏或已经换走的画面", async () => {
+  for (const reason of ["toolbar", "hidden", "windowed", "stale", "inactive"]) {
+    const { s, sent, fire, homes, canvases } = dragWindows();
+    const doc = canvases[1].ownerDocument;
+    if (reason === "toolbar") doc.elementFromPoint = () => ({});
+    if (reason === "hidden") homes[1]!.hidden = true;
+    if (reason === "windowed") doc.fullscreenElement = null;
+    if (reason === "stale") doc.elementFromPoint = () => canvases[2];
+    if (reason === "inactive") s.popouts.get("A").input.interactive = false;
+    fire(0, "pointerdown", 500, 300);
+    fire(0, "pointerup", -500, 200, 0);
+    await Promise.resolve();
+    assert.deepEqual(sent, [
+      { type: "mouseMove", x: 0.5, y: 0.5 },
+      { type: "mouseButton", button: "left", down: true },
+      { type: "mouseButton", button: "left", down: false },
+    ], reason);
+  }
+});
+
+test("macOS 原生全屏不依赖网页全屏状态，允许拖向弹窗和拖回主窗", async () => {
+  const { sent, fire, homes, canvases, store } = dragWindows();
+  for (const c of canvases) c.ownerDocument.fullscreenElement = null;
+  homes[1]!.fullscreen = true;
+  store.immersive = true;
+  fire(0, "pointerdown", 500, 300);
+  fire(0, "pointerup", -300, 200, 0);
+  await Promise.resolve();
+  assert.deepEqual(sent.at(-2), { type: "mouseMove", stream: 1, x: 0.75, y: 0.5 });
+  fire(1, "pointerdown", -300, 200);
+  fire(1, "pointerup", 300, 175, 0);
+  await Promise.resolve();
+  assert.deepEqual(sent.at(-2), { type: "mouseMove", x: 0.25, y: 0.25 });
+});
+
+test("快照只取当前桌面的已就绪画面，隐藏、隐私屏、登录和非桌面不拍", () => {
+  const { s } = metalHarness();
+  Object.assign(s, { mode: "desktop", foreground: true, mainVideo: "active", privacyWanted: false });
+  assert.equal(s.previewSource(), null);
+  s.previewCanvas = s.canvases[0];
+  assert.equal(s.previewSource(), s.canvases[0]);
+  for (const [field, value] of Object.entries({
+    mainVideo: "paused", foreground: false, disposed: true, mode: "application", windowsSession: { signIn: true },
+    privacyWanted: true, sid: null, state: "waiting",
+  })) {
+    const original = s[field];
+    s[field] = value;
+    assert.equal(s.previewSource(), null, field);
+    s[field] = original;
+  }
+  s.updateNative();
+  assert.equal(s.previewSource(), null, "不能复用被原生层盖住的旧 canvas");
+  s.nativeStatus(1, { state: "ready", width: 1920, height: 1080 }, 71);
+  assert.deepEqual(plain(s.previewSource()), { ch: 71, generation: 1 });
+  s.nativeStatus(0, { state: "ready", width: 1920, height: 1080 }, 99);
+  assert.deepEqual(plain(s.previewSource()), { ch: 71, generation: 1 });
+  s.stopNative(false);
+  assert.equal(s.previewSource(), null);
 });

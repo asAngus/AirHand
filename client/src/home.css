@@ -653,6 +653,9 @@
 .device-item .avatar svg { width: 53%; height: auto; }
 .device-open:disabled { opacity: .8; }
 .device-meta { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 3px; }
+.device-title-line { display: flex; align-items: center; min-width: 0; gap: 5px; }
+.device-title-line .device-name { flex: 1; }
+.device-title-line .device-relay { max-width: 34%; font-size: var(--type-caption); }
 .device-name, .device-rename { font-weight: 600; line-height: 1.4; }
 .device-rename {
   /* 编辑框向外留白，文字与下方控制码保持对齐。 */
@@ -672,8 +675,19 @@
 }
 .device-sub { gap: 5px; color: var(--text-2); white-space: nowrap; font-size: var(--type-caption); font-variant-numeric: tabular-nums; }
 .device-sub span:not(.ellipsis) { flex-shrink: 0; }
-.device-sub .dot.online { background: var(--good-dot); }
-.device-sub .dot.offline { background: transparent; border: 2px solid GrayText; }
+.device-presence {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  line-height: 1.25;
+}
+.device-presence .dot { width: 7px; height: 7px; box-shadow: none; }
+.device-presence.online { color: var(--good); }
+.device-presence.online .dot { background: var(--good-dot); }
+.device-presence.unknown .dot { border: 1.5px solid currentColor; background: transparent; }
 .device-pref-icon { display: inline-flex; color: var(--primary); }
 .device-preferences, .device-modes { grid-column: 1 / -1; min-width: 0; }
 .device-preferences { border-block: 1px solid var(--border); }
@@ -734,6 +748,117 @@
 .device-item.drop-target { background: var(--accent-soft); box-shadow: inset 0 0 0 2px var(--primary); }
 .device-transfer-hint { margin: 0 0 10px; font-size: .85rem; line-height: 1.5; color: var(--text-2); overflow-wrap: anywhere; }
 .device-relay { flex: none; max-width: 45%; padding: 1px 5px; border-radius: 4px; color: var(--primary); background: var(--accent-soft); }
+
+/* 快照视图和列表共用一个连接按钮及其拖放、粘贴、重命名行为。 */
+.device-grid.device-cards {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 198px), 1fr));
+  align-items: start;
+  gap: 12px;
+}
+.device-cards .device-item {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 30px 30px 50px;
+  gap: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
+  background: var(--surface-2);
+}
+.device-cards .device-item:is(:hover, :focus-within, .open) { border-color: var(--primary); }
+.device-cards .device-item.drop-target { outline: 2px solid var(--primary); background: var(--accent-soft); }
+.device-cards .device-main {
+  grid-area: 1 / 1 / 2 / -1;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  padding: 0;
+}
+.device-cover {
+  --cover: #3569a6;
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 11px 11px 0 0;
+  color: #f3faff;
+  background:
+    radial-gradient(ellipse 110% 95% at 30% 135%, transparent 67%, #caecff36 68%, transparent 86%),
+    radial-gradient(ellipse 90% 90% at 85% 0, #a7e0ff55, transparent),
+    linear-gradient(155deg, #102945, var(--cover));
+}
+.device-cover.platform-windows { --cover: #007699; }
+.device-cover.platform-linux { --cover: #6f5895; }
+.device-cover:is(.platform-android, .platform-ios) { --cover: #237c77; }
+.device-cover > svg { opacity: .73; }
+.device-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--stage); }
+.device-cover .device-presence, .device-cards .device-item .more {
+  background: var(--surface-2);
+  box-shadow: 0 1px 5px rgb(0 0 0 / .18);
+  border-radius: 20px;
+  height: 24px;
+}
+.device-cover .device-presence { position: absolute; inset: 8px auto auto 8px; padding: 0 9px; font-weight: 600; }
+.device-captured {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  position: absolute;
+  inset: auto 6px 5px auto;
+  color: white;
+  font-size: .6875rem;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgb(4 15 26 / .74);
+}
+.device-cards .device-meta { padding: 8px 10px 7px; }
+.device-cards .device-sub { min-height: 28px; font-size: var(--type-ui); letter-spacing: .03em; }
+.device-cards .device-connect {
+  position: absolute;
+  inset: auto 9px 7px auto;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--primary);
+  color: var(--on-primary);
+}
+.device-cards .device-open:enabled:hover .device-connect { background: var(--primary-hover); }
+.device-cards .device-item > .icon-btn {
+  z-index: 1;
+  grid-row: 1;
+  align-self: end;
+  margin-bottom: 7px;
+  height: 28px;
+  width: 30px;
+  color: var(--text-2);
+}
+.device-cards .device-shell { grid-column: 2; }
+.device-cards .device-view { grid-column: 3; }
+.device-cards .device-item .more { grid-column: 1 / -1; place-self: start end; margin: 8px; }
+.device-cards .device-item .more:is(:hover, [aria-expanded="true"]) { color: var(--on-primary); background: var(--primary); }
+.device-cards .device-item:has(.device-actions) { z-index: 2; }
+.device-cards .device-actions {
+  position: absolute;
+  top: 0;
+  translate: 0 var(--device-menu-y);
+  z-index: 2;
+  width: min(330px, 100cqw);
+  max-height: calc(100vh - 100px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-lg);
+  padding: 6px;
+  margin: 0;
+}
+.device-cards .device-actions button { overflow-wrap: anywhere; }
 
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   :where(.controller-only) .connect-form :is(.choices, .code-entry, .glass-select, .connect-button) {
@@ -859,6 +984,10 @@
   .home .icon-btn { min-width: 44px; }
   .device-search input, .code-entry input:placeholder-shown, .connect-form .glass-select select { font-size: 1rem; }
   .device-name, .device-rename { font-size: max(1em, 1rem); }
+  .device-grid.device-cards { grid-template-columns: repeat(auto-fill, minmax(min(100%, 238px), 1fr)); }
+  .device-cards .device-item { grid-template-columns: minmax(0, 1fr) 44px 44px 56px; }
+  .device-cards .device-connect, .device-cards .device-sub { min-height: 44px; }
+  .device-cards .device-connect { width: 44px; }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
   .connect-form :is(.choices, .code-entry, .glass-select, .connect-button) { -webkit-backdrop-filter: none; backdrop-filter: none; }

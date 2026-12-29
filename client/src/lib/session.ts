@@ -162,6 +162,9 @@ type TipKind = "awdl" | "windowsToGo" | "audioFailed";
 
 let nextId = 1;
 
+// 每条中转连接的通道号独立计数。让原生画面的代次在整个控制台里也不重复。
+let nextNativeGeneration = 0;
+
 export class RemoteSession implements GamepadTarget {
   /** 桌面会话（和终端会话一起放在标签里，见 store.ts 的 Session） */
   readonly kind = "desktop" as const;
@@ -320,6 +323,7 @@ export class RemoteSession implements GamepadTarget {
   rememberPairing = false;
   /** 这个标签里连上过：之后重连凭证作废了（对方断开过所有控制端）就不再自动重连，见 connect */
   private connectedOnce = false;
+  resumeOnly = false;
 
   /** 连上了（第一次和每次重连）：记进我的设备 */
   onConnected: ((s: RemoteSession) => void) | null = null;
@@ -350,6 +354,8 @@ export class RemoteSession implements GamepadTarget {
   private nativeRect: VideoRect | null = null;
   private nativeViewport = "";
   private nativeGeneration = 0;
+  private nativeChannel?: number;
+  private previewCanvas?: HTMLCanvasElement;
   nativeAvailable = false;
   private nativePrepared = false;
   private nativeReadyAt?: number;
@@ -512,10 +518,11 @@ export class RemoteSession implements GamepadTarget {
     this.canvases.push(first);
     this.canvasHome.push(null);
     this.view = this.link.view(first, {
-      nativeVideo: (generation, status) => this.nativeStatus(generation, status),
+      nativeVideo: (generation, status, ch) => this.nativeStatus(generation, status, ch),
       screenOutput: (generation, state) => this.onScreenStatus(generation, state),
       size: (stream, w, h, firstSeq) => {
         if (this.application && (firstSeq === undefined || firstSeq !== this.appFirstSeq)) return;
+        if (stream === 0) this.previewCanvas = this.canvases[0];
         this.frames[stream] = { w, h };
         this.layout();
         if (this.application && !this.appReady) {
@@ -568,7 +575,7 @@ export class RemoteSession implements GamepadTarget {
    * 一个画面（主窗口的，或者弹出窗口的，见 popout.ts）上的鼠标键盘。`locate`：指针在第几路画面上的哪里。
    * 几个画面的鼠标模式是同一个：在哪个画面上换了（快捷键），别的也跟着换
    */
-  private newInput(screen: HTMLElement, locate: (x: number, y: number) => { x: number; y: number; stream: number }) {
+  private newInput(screen: HTMLElement, locate: (x: number, y: number) => { x: number; y: number; stream: number }, home: Popout | null = null) {
     const input = new RemoteInput(
       screen,
       // 入队和发送时都检查，包括失焦时的 releaseAll、菜单快捷键以及所有弹出窗口。
@@ -585,6 +592,7 @@ export class RemoteSession implements GamepadTarget {
       this.application ? t("apps.input") : undefined,
     );
     input.allowGame = !this.application;
+    input.locateDrag = (e) => this.locateDrag(home, e);
     // 鼠标切换了绝对 / 相对、锁定了 / 解除了：本机指针显示与否、工具栏的状态跟着变
     input.onModeChange = () => {
       this.applyCursor();
@@ -712,6 +720,7 @@ export class RemoteSession implements GamepadTarget {
     this.sentView = null;
     const clipboard = !this.viewOnly && this.clipboardSync;
     try {
+      this.previewCanvas = undefined;
       info = await this.link.connect(
         this.code,
         {
@@ -754,6 +763,7 @@ export class RemoteSession implements GamepadTarget {
     this.safety = info.safety;
     this.pairing = null;
     this.connectedOnce = true;
+    this.resumeOnly = false;
     this.sid = info.sid;
     this.nativeFailures = 0;
     if (clipboard && this.viewOnly) this.command({ cmd: "clipboardSync", sid: info.sid, enabled: false });
@@ -789,12 +799,14 @@ export class RemoteSession implements GamepadTarget {
    * 还没连上过（从我的设备打开、等对方上线时）就用控制码直接连；连上过就不再自动重连（抛出 kicked，见 GIVE_UP）。
    */
   private async connect(): Promise<void> {
+    // 更新后的自动恢复不能触发一次新的配对或控制码尝试（包括离线重试）。
+    if (this.resumeOnly && (!this.resume?.length || !this.hostKey || this.pairing)) throw { kind: "kicked" };
     try {
       await this.start();
     } catch (e) {
       if (toProblem(e).kind !== "kicked" || this.resume === null || this.disposed) throw e;
       this.resume = null;
-      if (this.connectedOnce) throw e;
+      if (this.connectedOnce || this.resumeOnly) throw e;
       await this.start();
     }
   }
@@ -900,6 +912,7 @@ export class RemoteSession implements GamepadTarget {
   /** 手动重连（关闭状态下） */
   reconnect() {
     if (this.disposed) return;
+    this.resumeOnly = false;
     this.retries = 0;
     this.state = "reconnecting";
     this.emit();
@@ -1430,7 +1443,8 @@ export class RemoteSession implements GamepadTarget {
     if (prev && viewport === this.nativeViewport &&
         prev.x === next.x && prev.y === next.y && prev.w === next.w && prev.h === next.h) return;
     if (!prev) {
-      ++this.nativeGeneration;
+      nextNativeGeneration = (nextNativeGeneration + 1) >>> 0 || 1;
+      this.nativeGeneration = nextNativeGeneration;
       this.watchNative();
     }
     this.nativeRect = next;
@@ -1452,6 +1466,7 @@ export class RemoteSession implements GamepadTarget {
     const wasPrepared = this.nativePrepared;
     this.nativePrepared = false;
     this.nativeReadyAt = undefined;
+    this.nativeChannel = undefined;
     this.nativeRect = null;
     this.metalFps = null;
     clearTimeout(this.nativeTimeout);
@@ -1461,7 +1476,7 @@ export class RemoteSession implements GamepadTarget {
     this.view.setNativeVideo(this.nativeGeneration, null, store.get().webDecoders);
   }
 
-  private nativeStatus(generation: number, status: NativeVideoStatus) {
+  private nativeStatus(generation: number, status: NativeVideoStatus, ch?: number) {
     if (!this.nativeRect || generation !== this.nativeGeneration) return;
     if (status.state === "prepared") {
       if (this.nativePrepared) return;
@@ -1495,6 +1510,8 @@ export class RemoteSession implements GamepadTarget {
       this.nativeRetry = timer;
       return;
     }
+    this.nativeChannel = ch;
+    this.previewCanvas = undefined;
     this.nativeReadyAt ??= performance.now();
     this.watchNative();
     this.frames[0] = { w: status.width, h: status.height };
@@ -1749,6 +1766,47 @@ export class RemoteSession implements GamepadTarget {
     const c = this.canvases[i];
     const hit = c ? hitTest([c.getBoundingClientRect()], x, y) : null;
     return hit ? { x: hit.x, y: hit.y, stream: i } : { x: 0, y: 0, stream: Math.max(0, i) };
+  }
+
+  /** 只在按住鼠标拖出窗口时找同一会话的另一块画面。普通窗口的标题栏、边框高度未知，
+   * 只有真正全屏时才能把窗口的屏幕原点当作网页原点。屏幕和网页坐标都用 CSS 像素。 */
+  private locateDrag(from: Popout | null, e: PointerEvent) {
+    if (!this.popouts.size || this.shown.length < 2 || this.mode !== "desktop" || this.state !== "live" || this.annotating) return;
+    const source = from?.win ?? window;
+    if (e.clientX >= 0 && e.clientY >= 0 && e.clientX < source.innerWidth && e.clientY < source.innerHeight) return;
+    if (!Number.isFinite(e.screenX) || !Number.isFinite(e.screenY)
+      || !(from?.screen ?? this.screen).hasPointerCapture?.(e.pointerId)) return;
+
+    if (from) {
+      const at = this.dragIn(null, this.input, e);
+      if (at !== undefined) return at;
+    }
+    for (const { popout, input } of this.popouts.values()) {
+      if (popout === from || popout.closed || popout.hidden) continue;
+      const at = this.dragIn(popout, input, e);
+      if (at !== undefined) return at;
+    }
+    return null;
+  }
+
+  private dragIn(home: Popout | null, input: RemoteInput, e: PointerEvent) {
+    const doc = home?.doc ?? document;
+    // macOS 桌面端使用系统窗口全屏，不会设置网页的 fullscreenElement。
+    const nativeFullscreen = api.kind === "desktop" && OS === "mac" && (home ? home.fullscreen : store.get().immersive);
+    if ((!doc.fullscreenElement && !nativeFullscreen) || doc.hidden || !doc.defaultView) return;
+    const win = doc.defaultView;
+    const x = e.screenX - win.screenX, y = e.screenY - win.screenY;
+    if (!(x >= 0 && y >= 0 && x < win.innerWidth && y < win.innerHeight)) return;
+    if (!input.interactive || input.relative || input.gamePaused) return null;
+    // 主窗口可能还有几块拼接的画面。只量指针下面那一块，工具栏和黑边不算。
+    const hit = doc.elementFromPoint(x, y);
+    const stream = this.canvases.findIndex((canvas) => canvas === hit);
+    if (stream < 0 || stream >= this.streamCount || this.canvasHome[stream] !== home) return null;
+    const r = this.canvases[stream].getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return null;
+    const u = (x - r.left) / r.width, v = (y - r.top) / r.height;
+    if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) return null;
+    return stream ? { x: u, y: v, stream } : { x: u, y: v };
   }
 
   /**
@@ -2576,7 +2634,7 @@ export class RemoteSession implements GamepadTarget {
   /** 弹出窗口准备好了：这个显示器的画面换过去，挂上鼠标键盘 */
   private attachPopout(name: string, popout: Popout) {
     this.appPopupBlocked = false;
-    const input = this.newInput(popout.screen, (x, y) => this.locatePopout(popout, x, y));
+    const input = this.newInput(popout.screen, (x, y) => this.locatePopout(popout, x, y), popout);
     if (store.get().softwareCursor) input.cursor.attach(popout.root);
     input.setMode(this.input.mode, false);
     input.setRemoteCursorHidden(!this.cursorVisible);
@@ -2934,6 +2992,17 @@ export class RemoteSession implements GamepadTarget {
   /** 系统操作（对方是手机时的返回、主页……；只发对方在 hello 里列出的） */
   sendSystem(action: SystemAction) {
     if (this.hostActions.includes(action)) this.enqueue([{ type: "system", action }], true);
+  }
+
+  /** 只读当前远端视频，不抓本机窗口、鼠标或工具栏。切换解码路径时等待新帧。 */
+  previewSource() {
+    if (this.disposed || !this.foreground || this.mainVideo !== "active" || this.state !== "live" ||
+        this.sid === null || this.windowsSession?.signIn || this.privacyWanted ||
+        (this.mode !== "desktop" && this.mode !== "viewOnly")) return null;
+    if (this.nativeRect) {
+      return this.nativeChannel === undefined ? null : { ch: this.nativeChannel, generation: this.nativeGeneration };
+    }
+    return this.previewCanvas === this.canvases[0] ? this.previewCanvas ?? null : null;
   }
 
   get atWindowsSignIn() {

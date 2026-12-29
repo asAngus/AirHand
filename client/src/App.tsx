@@ -8,12 +8,14 @@ import { SettingsView } from "./components/SettingsView";
 import { TitleBar } from "./components/TitleBar";
 import { WallpaperProvider } from "./components/Wallpaper";
 import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
-import { allowClose, applyFullscreen, closeTab, loadDevices, reopenLast } from "./lib/actions";
+import { allowClose, applyFullscreen, closeTab, loadDevices, openSession, reopenLast } from "./lib/actions";
 import { api } from "./lib/api";
+import { watchPreviewHistory } from "./lib/device-preview";
 import { supportedWebDecoders } from "./lib/codec";
 import { setLang, useLang } from "./lib/i18n";
-import { markPlatform } from "./lib/platform";
+import { markPlatform, OS } from "./lib/platform";
 import { isDesktop, observeServer, store, useStore } from "./lib/store";
+import { resumeAfterUpdate, watchUpdateDesktops } from "./lib/update-resume";
 import { watchVisibility } from "./lib/visibility";
 
 markPlatform();
@@ -64,9 +66,19 @@ function Main() {
   const immersive = useStore((s) => s.immersive);
 
   useEffect(() => {
+    const unPreviews = watchPreviewHistory();
     const unVisibility = watchVisibility(document, store.setConsoleHidden, api.frame?.visibilityWindow());
     const unLang = api.onLangChanged(setLang);
     let live = true;
+    const resume = OS === "mac" && api.kind === "desktop" ? api.updates?.resume : undefined;
+    const unResume = resume && watchUpdateDesktops(store, resume);
+    const restore = new AbortController();
+    const cancelRestore = () => restore.abort();
+    if (resume) {
+      window.addEventListener("pointerdown", cancelRestore, { capture: true, signal: restore.signal });
+      window.addEventListener("keydown", cancelRestore, { capture: true, signal: restore.signal });
+    }
+    const decoders = supportedWebDecoders().then(store.setWebDecoders);
     // 设备偏好也就绪后才开放连接：直接输入控制码和点击设备要用同一份防窥和静音设置。
     void Promise.all([api.appInfo(), api.serverSettings?.get().catch((e) => {
       console.warn("can't load relay servers", e);
@@ -75,6 +87,8 @@ function Main() {
       if (!live) return;
       store.configureServers(info, cfg);
       setLang(info.lang);
+      if (resume) void decoders.then(() => live ? resumeAfterUpdate(store, resume, openSession, restore.signal) : undefined)
+        .catch((e) => console.warn("can't restore desktops after update", e)).finally(cancelRestore);
     });
     const unServer = observeServer(api);
     // 本机的被控端（桌面版）：主页上的控制码、谁在控制本机，设置里本机的选项
@@ -83,7 +97,6 @@ function Main() {
     // 自动更新（桌面版）：设置里显示，找到新版本时齿轮上有个小点
     const unUpdate = api.updates?.onChanged(store.setUpdate);
     void api.updates?.status().then(store.setUpdate);
-    void supportedWebDecoders().then(store.setWebDecoders);
     // 关闭窗口（标题栏的关闭按钮、任务栏、Alt+F4、macOS 的红灯）：有会话时先确认
     const unClose = api.frame?.onCloseRequested(allowClose);
     const onKey = (e: KeyboardEvent) => {
@@ -124,7 +137,10 @@ function Main() {
     const unWinFs = api.onWindowFullscreenExit(exitImmersive);
     return () => {
       unVisibility();
+      unPreviews();
       live = false;
+      cancelRestore();
+      unResume?.();
       unServer();
       unLang();
       unHost?.();

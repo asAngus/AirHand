@@ -51,7 +51,7 @@ export type NativeVideoStatus =
 
 /** 会话的画面在 Worker 里，它告诉主线程的 */
 export interface ViewOutput {
-  nativeVideo(generation: number, status: NativeVideoStatus): void;
+  nativeVideo(generation: number, status: NativeVideoStatus, ch: number): void;
   screenOutput(generation: number, state: import("./api").CameraState): void;
   /** 第 stream 路画面的大小（像素）变了 */
   size(stream: number, w: number, h: number, firstSeq?: number): void;
@@ -394,7 +394,7 @@ export class ConsoleLink {
         const view = this.chans.get(msg.ch)?.view;
         if (!view) return;
         // 如果要启用只有原生能解的格式，先按新格式发 settings，再让 Worker 请求关键帧。
-        this.views.get(view.id)?.nativeVideo(msg.generation, msg.status);
+        this.views.get(view.id)?.nativeVideo(msg.generation, msg.status, msg.ch);
         if (msg.status.state === "prepared") {
           this.post({ t: "nativePrepared", id: view.id, ch: msg.ch, generation: msg.generation });
         }

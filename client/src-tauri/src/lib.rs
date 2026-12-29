@@ -25,6 +25,7 @@ mod clipboard;
 mod clipfiles;
 mod config;
 mod console;
+mod device_preview;
 mod devices;
 #[cfg(test)]
 mod e2e;
@@ -353,6 +354,7 @@ fn show_console_window(app: &AppHandle) {
         let handle = app.clone();
         let size = window_size::initial(&app);
         let toolbar = serde_json::json!(toolbar::initial(&app));
+        let history = serde_json::json!(device_preview::initial(&app));
         let min = window_size::MIN.cast::<f64>();
         let builder =
             WebviewWindowBuilder::new(&app, CONSOLE, WebviewUrl::App("index.html".into()))
@@ -387,6 +389,7 @@ fn show_console_window(app: &AppHandle) {
             .initialization_script(format!(
                 "window.__AIRHAND_LANG__ = {:?}; window.__AIRHAND_THEME__ = {:?}; \
                  window.__AIRHAND_SOFTWARE_CURSOR__ = {software_cursor}; \
+                 window.__AIRHAND_HISTORY__ = {history}; \
                  window.__AIRHAND_TOOLBAR__ = {toolbar}; \
                  window.__AIRHAND_PLAY_REMOTE_SOUND__ = {play_remote_sound};",
                 i18n::current().code(),
@@ -551,6 +554,7 @@ fn on_console_destroyed(app: &AppHandle) {
     popout::close_all(app);
     #[cfg(target_os = "macos")]
     {
+        update::resume::clear();
         // 全屏中被关掉时菜单栏和程序坞还藏着
         fullscreen::reset(app);
         show_in_dock(app, false);
@@ -1693,6 +1697,11 @@ pub fn run() {
             console_url,
             set_language,
             set_theme,
+            device_preview::device_history_save,
+            device_preview::device_preview_load,
+            device_preview::device_preview_save,
+            #[cfg(target_os = "macos")]
+            device_preview::device_preview_metal,
             wallpaper::wallpaper_load,
             wallpaper::wallpaper_save,
             toolbar::toolbar_save,
@@ -1727,6 +1736,10 @@ pub fn run() {
             update_status,
             update_check,
             update_install,
+            #[cfg(target_os = "macos")]
+            update::resume::update_resume_snapshot,
+            #[cfg(target_os = "macos")]
+            update::resume::update_resume_take,
             update_open_page,
             update_set_channel,
             update_set_proxy,
@@ -1740,6 +1753,8 @@ pub fn run() {
             // macOS：第一次从"应用程序"文件夹运行（在 login_item_startup 记下 autostart 之前看）
             #[cfg(target_os = "macos")]
             let first_run = config::autostart_default_pending();
+            #[cfg(target_os = "macos")]
+            let updated = update::resume::startup();
             if tray::available() {
                 tray::create(&handle)?;
             }
@@ -1779,7 +1794,7 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let show = !background;
             #[cfg(target_os = "macos")]
-            let show = !background && first_run;
+            let show = !background && (first_run || updated);
             if dev_controller || show {
                 open_console(&handle);
             }
@@ -2028,7 +2043,11 @@ fn watch_permissions(hub: StatusHub) {
         let mut last = None;
         let mut startup = host::macos::StartupPrompt::default();
         while !EXITING.load(Ordering::Acquire) {
-            let now = host::macos::permissions();
+            // 仅能发送事件不能保证系统快捷键可以传递。主页与菜单要显示实际的辅助功能授权。
+            let now = host::macos::Permissions {
+                screen: host::macos::screen_allowed(),
+                input: host::macos::accessibility_allowed(),
+            };
             if last != Some(now) {
                 info!(screen = now.screen, input = now.input, "macOS permissions");
                 last = Some(now);

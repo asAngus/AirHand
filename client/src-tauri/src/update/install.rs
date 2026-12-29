@@ -3,12 +3,8 @@
 //! * **Windows**：以被动模式运行安装包（`/P`：有进度条、不问问题）。为所有用户安装的那一份要管理员权限：
 //!   以管理员身份运行（用户账户控制的确认）。安装包先停下这一份 Airhand（旧版本的 `--stop`，托盘也退出），
 //!   装完再以登录的用户的身份打开托盘（见 `windows/hooks.nsh`）。所以托盘只管启动安装包，之后被它关掉；
-//! * **macOS**：挂载下载的 dmg，把里面的 Airhand.app 复制到现在这个 App 的旁边，两个换一下名字，
-//!   退出之后由一个小脚本删掉旧的、打开新的。在普通用户写不了的地方（例如标准账户的"应用程序"文件夹）换不了：
-//!   提示用管理员账户更新，或者手动下载。下载的文件没有"隔离"标记（不是浏览器下载的），新的 App 不会被
-//!   门禁（Gatekeeper）拦下；不过它是 ad-hoc 签名的，换了版本系统就不认之前给的"屏幕与系统录音""辅助功能"权限了，
-//!   要重新允许一次（和手动更新一样）。旧的权限记录在系统设置里还显示为打开、其实不管用，不删掉的话新版本加不进去，
-//!   所以退出之后、打开新的之前清除它们（`tccutil reset All <bundle ID>`，和卸载一样），新版本像第一次安装那样请求权限；
+//! * **macOS**：校验 DMG 内的 App 和签名。手动更新系统“应用程序”里的 Airhand 时由 macOS 请求管理员确认，
+//!   其它可写位置直接替换。更新保留隐私设置，原进程退出后以登录用户身份重新打开并恢复已保存的桌面；
 //! * **Linux**：`pkexec apt-get install <deb>`（系统弹出输入管理员密码的对话框），装好后由小脚本等本进程退出再打开新的。
 //!   只在用 deb 装的（`/usr/bin/airhand`）上这样做。
 
@@ -407,7 +403,13 @@ pub(super) enum Done {
     InstallerExited,
 }
 
-pub(super) fn install(target: &Target, file: &Path) -> Result<Done, UpdateProblem> {
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub(super) fn install(
+    target: &Target,
+    file: &Path,
+    version: &str,
+    manual: bool,
+) -> Result<Done, UpdateProblem> {
     match target {
         Target::Manual => Err(UpdateProblem::Install {
             detail: "this copy of Airhand can't update itself".into(),
@@ -419,7 +421,7 @@ pub(super) fn install(target: &Target, file: &Path) -> Result<Done, UpdateProble
         #[cfg(windows)]
         Target::WindowsUser => windows::run_installer(file, false),
         #[cfg(target_os = "macos")]
-        Target::App(app) => macos::replace(app, file),
+        Target::App(app) => macos::replace(app, file, version, manual),
         #[cfg(target_os = "linux")]
         Target::Deb(exe) => linux::install(exe, file),
     }
@@ -614,6 +616,9 @@ mod macos {
             .map(|e| e.path())
             .find(|p| p.extension() == Some(OsStr::new("app")))
             .ok_or_else(|| failed("the disk image", "no app inside"))?;
+        if !app.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(UpdateProblem::Corrupted);
+        }
         let out = Command::new("/usr/bin/plutil")
             .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
             .arg(app.join("Contents/Info.plist"))
@@ -629,17 +634,32 @@ mod macos {
         Ok(app)
     }
 
-    /// 用 `dmg` 里的新版本换掉 `app`，退出之后打开新的
-    pub(super) fn replace(app: &Path, dmg: &Path) -> Result<Done, UpdateProblem> {
+    const SYSTEM_APP: &str = "/Applications/Airhand.app";
+
+    /// 从 DMG 复制到临时位置，先校验新 App，再请求系统确认。授权只用于替换系统应用，
+    /// 无论安装方式如何都不修改系统隐私设置。重启由原来的用户执行。
+    pub(super) fn replace(
+        app: &Path,
+        dmg: &Path,
+        version: &str,
+        manual: bool,
+    ) -> Result<Done, UpdateProblem> {
         let parent = app.parent().ok_or(UpdateProblem::NoPermission)?;
-        // 换名字要能写 App 所在的文件夹（换到别处的目录还要能写它自己）
-        if !writable(parent) || !writable(app) {
-            return Err(UpdateProblem::NoPermission);
+        let system = app == Path::new(SYSTEM_APP);
+        let admin = manual && system;
+        if !admin && (!writable(parent) || !writable(app)) {
+            // 无人值守时不弹管理员对话框，保留安装包供用户主动重试。
+            return Err(if system {
+                UpdateProblem::Declined
+            } else {
+                UpdateProblem::NoPermission
+            });
         }
         let work = dmg
             .parent()
             .ok_or_else(|| failed("download", "no folder"))?;
-        let mnt = work.join("mnt");
+        let tag = format!("{:016x}", rand::random::<u64>());
+        let mnt = work.join(format!("mnt-{tag}"));
         std::fs::create_dir(&mnt).map_err(|e| failed("mount point", e))?;
         run(Command::new("/usr/bin/hdiutil")
             .args([
@@ -652,69 +672,134 @@ mod macos {
             ])
             .arg(&mnt)
             .arg(dmg))?;
-        let tag = format!("{:016x}", rand::random::<u64>());
-        let staged = parent.join(format!("{STAGED}{tag}.app"));
+        let staged = if admin { work } else { parent }.join(format!("{STAGED}{tag}.app"));
         let copied = find_app(&mnt)
             .and_then(|src| run(Command::new("/usr/bin/ditto").arg(src).arg(&staged)));
         let _ = Command::new("/usr/bin/hdiutil")
             .args(["detach", "-quiet", "-force"])
             .arg(&mnt)
             .status();
-        if let Err(e) = copied {
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(e);
-        }
-        // 换名字之前看：换好之后旧的就不在原来的位置了
-        let stale = permissions_go_stale(app, &staged);
+        let _ = std::fs::remove_dir(&mnt);
         let old = parent.join(format!("{OLD}{tag}.app"));
-        if let Err(e) = std::fs::rename(app, &old) {
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
-                UpdateProblem::NoPermission
+        let installed = copied.and_then(|_| {
+            verify_replacement(app, &staged)?;
+            if admin {
+                install_system_app(&staged)
             } else {
-                failed("can't move the old version aside", e)
-            });
-        }
-        if let Err(e) = std::fs::rename(&staged, app) {
-            let _ = std::fs::rename(&old, app);
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(failed("can't put the new version in place", e));
-        }
-        info!(stale, "replaced {}", app.display());
-        // 权限记录在本进程退出之后清：还在运行时清的话，正在录屏的被控端会被系统拦下、可能弹出请求权限的对话框。
-        // 这时新的 App 已经在原来的位置，系统按 bundle ID 找得到它（找不到就清不了，见 uninstall.rs）
-        let reset = if stale {
-            OsStr::new(crate::config::BUNDLE_ID)
-        } else {
-            OsStr::new("")
-        };
+                replace_writable(app, &staged, &old)
+            }
+        });
+        let _ = std::fs::remove_dir_all(&staged);
+        installed?;
+        info!("replaced {}", app.display());
+        let restart = crate::update::resume::restart_arg(version);
+        // 旧 App 等原进程退出后再清理。系统安装由安装程序自行清理自己的备份。
         after_exit(
-            r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; [ -z "$4" ] || /usr/bin/tccutil reset All "$4"; rm -rf "$2"; exec /usr/bin/open "$3""#,
-            &[old.as_os_str(), app.as_os_str(), reset],
+            REOPEN,
+            &[
+                app.as_os_str(),
+                OsStr::new(&restart),
+                if admin {
+                    OsStr::new("")
+                } else {
+                    old.as_os_str()
+                },
+            ],
         )?;
         Ok(Done::Restart)
     }
 
-    /// 换成 `new` 之后，之前给 `app` 的权限是不是就不管用了。系统记下权限时连同 App 的指定要求（designated requirement）
-    /// 一起记下，之后按它认 App：ad-hoc 签名的是 `cdhash H"…"`，每个版本都不一样；用开发者证书签名的是
-    /// bundle ID 加团队，换了版本也认，不用清。看不出来就当不管用了（发布的都是 ad-hoc 签名的）
-    fn permissions_go_stale(app: &Path, new: &Path) -> bool {
-        match (requirement(app), requirement(new)) {
-            (Some(a), Some(b)) => a != b,
-            _ => true,
+    const REOPEN: &str = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+if [ -n "$4" ]; then /bin/rm -rf "$4"; fi
+exec /usr/bin/open -n "$2" --args "$3""#;
+
+    fn replace_writable(app: &Path, staged: &Path, old: &Path) -> Result<(), UpdateProblem> {
+        std::fs::rename(app, old).map_err(|e| failed("can't move the old version aside", e))?;
+        if let Err(e) = std::fs::rename(staged, app) {
+            std::fs::rename(old, app).map_err(|e| failed("can't restore the old version", e))?;
+            return Err(failed("can't put the new version in place", e));
         }
+        Ok(())
     }
 
-    /// `codesign -d -r-` 输出的指定要求（`# designated => …`）
-    fn requirement(app: &Path) -> Option<String> {
-        let out = Command::new("/usr/bin/codesign")
+    /// 正式签名的版本必须继续满足原应用的签名要求，避免更新降级成临时签名、
+    /// 或误装其他团队的包。临时签名的 cdhash 随版本变化，允许升级到正式签名。
+    fn verify_replacement(app: &Path, new: &Path) -> Result<(), UpdateProblem> {
+        let output = Command::new("/usr/bin/codesign")
             .args(["-d", "-r-"])
             .arg(app)
             .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let text = text.trim();
-        (out.status.success() && text.contains("designated")).then(|| text.to_owned())
+            .map_err(|e| failed("reading signing identity", e))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let requirement = text.lines().find_map(|s| s.strip_prefix("designated => "));
+        let mut verify = Command::new("/usr/bin/codesign");
+        verify.args(["--verify", "--strict", "--deep"]);
+        if let Some(requirement) = requirement {
+            verify.arg(format!("-R={requirement}"));
+        } else if !output.status.success() || !text.contains("# designated => cdhash ") {
+            return Err(failed(
+                "reading signing identity",
+                "unknown designated requirement",
+            ));
+        }
+        run(verify.arg(new))
+    }
+
+    fn install_system_app(staged: &Path) -> Result<(), UpdateProblem> {
+        use crate::awdl::helper::{AdminError, run_as_admin};
+        let script = system_install_script(staged)?;
+        let prompt = tr!(
+            "AirHand 要更新“应用程序”中的 Airhand.app。安装后会自动重新打开，不会清除隐私授权。",
+            "AirHand will update Airhand.app in Applications and reopen it without resetting privacy settings."
+        );
+        match run_as_admin(&script, &prompt) {
+            Ok(()) => Ok(()),
+            Err(AdminError::Cancelled) => Err(UpdateProblem::Declined),
+            Err(AdminError::Failed(e)) => Err(failed("installing Airhand.app", e)),
+        }
+    }
+
+    // 目标固定，只有已校验的 App 路径和摘要来自外部。管理员确认期间文件可能变化，
+    // 在系统目录的私有临时文件夹里再次核对签名和摘要后才替换，不以管理员身份启动应用。
+    fn system_install_script(staged: &Path) -> Result<String, UpdateProblem> {
+        use sha2::{Digest, Sha256};
+        // 通用程序的两个架构有不同的 cdhash。核对整个已签名的可执行文件，覆盖所有架构。
+        let mut exe = std::fs::File::open(staged.join("Contents/MacOS/airhand"))
+            .map_err(|e| failed("opening the new executable", e))?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut exe, &mut digest)
+            .map_err(|e| failed("reading the new executable", e))?;
+        let hash = format!("{:x}", digest.finalize());
+        let source = staged
+            .to_str()
+            .ok_or(UpdateProblem::Corrupted)?
+            .replace('\'', "'\\''");
+        Ok(format!(
+            r#"set -eu
+app='{SYSTEM_APP}'
+source='{source}'
+[ -d "$app" ] && [ ! -L "$app" ] || exit 1
+[ -d "$source" ] && [ ! -L "$source" ] || exit 1
+work=$(/usr/bin/mktemp -d /Applications/.Airhand-install.XXXXXXXX)
+trap 'if [ ! -e "$work/old.app" ]; then /bin/rm -rf "$work"; fi' EXIT
+/usr/bin/ditto "$source" "$work/new.app"
+[ ! -L "$work/new.app" ] || exit 1
+/usr/bin/codesign --verify --deep --strict "$work/new.app"
+[ "$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$work/new.app/Contents/Info.plist")" = airhand ] || exit 1
+exe="$work/new.app/Contents/MacOS/airhand"
+[ -f "$exe" ] && [ ! -L "$exe" ] || exit 1
+actual=$(/usr/bin/shasum -a 256 < "$exe")
+[ "${{actual%% *}}" = "{hash}" ] || exit 1
+[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$work/new.app/Contents/Info.plist")" = '{id}' ] || exit 1
+/bin/mv -h "$app" "$work/old.app"
+if ! /bin/mv -h "$work/new.app" "$app"; then
+    /bin/mv -h "$work/old.app" "$app"
+    exit 1
+fi
+/bin/rm -rf "$work/old.app"
+"#,
+            id = crate::config::BUNDLE_ID
+        ))
     }
 
     #[cfg(test)]
@@ -730,11 +815,11 @@ mod macos {
                 format!(
                     r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>app.airhand.update-test</string>
-<key>CFBundleExecutable</key><string>x</string><key>CFBundleShortVersionString</key><string>{marker}</string></dict></plist>"#
+<key>CFBundleExecutable</key><string>airhand</string><key>CFBundleShortVersionString</key><string>{marker}</string></dict></plist>"#
                 ),
             )
             .unwrap();
-            let exe = app.join("Contents/MacOS/x");
+            let exe = app.join("Contents/MacOS/airhand");
             if sign {
                 std::fs::copy("/usr/bin/true", &exe).unwrap();
                 run(Command::new("/usr/bin/codesign")
@@ -749,19 +834,56 @@ mod macos {
         }
 
         #[test]
-        fn ad_hoc_permissions_go_stale_across_versions() {
+        fn system_install_rechecks_staged_code_before_replacing_the_app() {
+            // 只在测试目录运行换包脚本，不请求管理员权限，不打开 App，不碰真实的“应用程序”目录。
             let dir =
-                std::env::temp_dir().join(format!("airhand-update-test-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+                std::env::temp_dir().join(format!("airhand-stage-{:016x}", rand::random::<u64>()));
+            let current = make_app(&dir, "Airhand.app", "1.0", true);
+            let new = make_app(&dir, "User's new.app", "2.0", true);
+            let simulate = |script: &str| {
+                let script = script
+                    .replace("/Applications/", &format!("{}/", dir.display()))
+                    .replace(crate::config::BUNDLE_ID, "app.airhand.update-test");
+                assert!(!script.contains("/Applications/"));
+                run(Command::new("/bin/sh").args(["-c", &script]))
+            };
+            let install = system_install_script(&new).unwrap();
+            let old_info = std::fs::read(current.join("Contents/Info.plist")).unwrap();
+            let new_info = std::fs::read(new.join("Contents/Info.plist")).unwrap();
+            std::fs::write(new.join("Contents/Info.plist"), &old_info).unwrap();
+            assert!(simulate(&install).is_err());
+            assert_eq!(
+                std::fs::read(current.join("Contents/Info.plist")).unwrap(),
+                old_info
+            );
+            std::fs::write(new.join("Contents/Info.plist"), &new_info).unwrap();
+            simulate(&install).unwrap();
+            assert_eq!(
+                std::fs::read(current.join("Contents/Info.plist")).unwrap(),
+                new_info
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn updating_keeps_permissions_and_checks_the_new_signature() {
+            let dir =
+                std::env::temp_dir().join(format!("airhand-verify-{:016x}", rand::random::<u64>()));
             let a = make_app(&dir, "A.app", "1.0", true);
             let b = make_app(&dir, "B.app", "2.0", true);
             let unsigned = make_app(&dir, "C.app", "3.0", false);
-            assert!(requirement(&a).is_some_and(|r| r.contains("cdhash")));
-            assert!(permissions_go_stale(&a, &b));
-            assert!(!permissions_go_stale(&a, &a));
-            // 看不出来：当不管用了
-            assert!(requirement(&unsigned).is_none());
-            assert!(permissions_go_stale(&a, &unsigned));
+            verify_replacement(&a, &b).unwrap();
+            assert!(verify_replacement(&a, &unsigned).is_err());
+            let script = system_install_script(&b).unwrap();
+            for command in [REOPEN, &script] {
+                assert!(!command.contains("tccutil"));
+                run(Command::new("/bin/sh").args(["-n", "-c", command])).unwrap();
+            }
+            let old = dir.join("previous.app");
+            assert!(replace_writable(&a, &dir.join("missing.app"), &old).is_err());
+            verify_replacement(&a, &b).unwrap();
+            replace_writable(&a, &b, &old).unwrap();
+            assert!(old.exists() && a.exists() && !b.exists());
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }

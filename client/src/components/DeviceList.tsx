@@ -7,6 +7,7 @@ import { bestCodec } from "../lib/codec";
 import { devicePlatform, deviceTitle, devicesOnRelays, fmtCode, matchDevice, relativeTime, sameDevice, type DeviceId } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { sendToDevice } from "../lib/device-transfer";
+import { clearDevicePreview, useDevicePreview } from "../lib/device-preview";
 import { LocalFiles } from "../lib/files";
 import { errorText, sessionStateText } from "../lib/messages";
 import { matchPreset, presetName, presetSettings } from "../lib/presets";
@@ -16,7 +17,7 @@ import type { Draft } from "../lib/store";
 import { ToggleRow } from "./SettingsView";
 import devicesIllustration from "./devices.svg";
 import {
-  IconAndroid, IconApple, IconAppWindow, IconExtension, IconEye, IconHistory, IconLayers, IconLinux, IconMonitor,
+  IconAndroid, IconApple, IconAppWindow, IconArrowRight, IconExtension, IconEye, IconGrid, IconHistory, IconImage, IconLayers, IconLinux, IconMonitor,
   IconMore, IconPencil, IconPlus, IconSearch, IconShield, IconTerminal, IconTrash, IconTunnel, IconVolumeOff, IconWindows,
 } from "./Icons";
 
@@ -28,6 +29,8 @@ const DEVICE_ICONS = {
 export function DeviceList() {
   const t = useT();
   const web = api.kind === "web";
+  const cards = useStore((s) => !web && s.history.cards);
+  const switchLabel = t(cards ? "devices.showList" : "devices.showCards");
   const servers = useStore((s) => s.servers);
   const onlyServer = useStore((s) => web ? s.selectedServer : undefined);
   const allDevices = useStore((s) => s.devices);
@@ -38,13 +41,17 @@ export function DeviceList() {
   useLayoutEffect(() => {
     setPresence(new Map());
     if (savingServers) return;
+    let active = true;
     const subscriptions = servers.map(({ link, server, status }) => {
       if (!link || !server || status.state !== "connected" || (onlyServer !== undefined && onlyServer !== server)) return;
       return link.watchDevices(server, allDevices, (snapshot) => {
-        setPresence((prev) => new Map(prev).set(server, snapshot));
+        if (active) setPresence((prev) => new Map(prev).set(server, snapshot));
       });
     });
-    return () => { for (const stop of subscriptions) stop?.(); };
+    return () => {
+      active = false;
+      for (const stop of subscriptions) stop?.();
+    };
   }, [servers, onlyServer, allDevices, savingServers]);
   const saved = useStore((s) => s.devicesSaved);
   const saveFailed = useStore((s) => s.devicesSaveFailed);
@@ -103,8 +110,9 @@ export function DeviceList() {
 
   // 原生拖放回调来自整个窗口，必须重新命中当前列表，不能沿用最后高亮的设备。
   const nativeTarget = useEffectEvent(({ x, y, paths }: { x?: number; y?: number; paths?: string[] }) => {
-    const card = canSend && x !== undefined && y !== undefined
-      ? document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-device-code]") : null;
+    const target = canSend && x !== undefined && y !== undefined ? document.elementFromPoint(x, y) : null;
+    // 浮动菜单可能盖住旁边的设备。此时不把文件发送给任意一方。
+    const card = target && !target.closest(".device-actions") ? target.closest<HTMLElement>("[data-device-code]") : null;
     const row = card && shown.find(({ device }) =>
       device.code === card.dataset.deviceCode && device.server === card.dataset.deviceServer);
     const d = row && row.relay.status.state === "connected" ? row.device : null;
@@ -137,6 +145,16 @@ export function DeviceList() {
           <IconLayers size={22} />{t(web ? "devices.recent" : "devices.title")}
           {devices.length > 0 && <span className="count">{devices.length}</span>}
         </h2>
+        {!web && devices.length > 0 && (
+          <button type="button" className="icon-btn device-layout" title={switchLabel} aria-label={switchLabel}
+            onClick={() => void store.setDeviceHistory({ cards: !cards })}>
+            {cards ? (
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" aria-hidden="true">
+                <path d="M3 5h1m4 0h13M3 12h1m4 0h13M3 19h1m4 0h13" />
+              </svg>
+            ) : <IconGrid />}
+          </button>
+        )}
         <button className="icon-btn" title={t("grid.add")} aria-label={t("grid.add")} disabled={baseBusy}
           onClick={() => {
             resetDraft();
@@ -169,11 +187,12 @@ export function DeviceList() {
         </div>
       )}
       {shown.length > 0 ? (
-        <ul className="device-grid" role="list">
+        <ul className={`device-grid${cards ? " device-cards" : ""}`} role="list">
           {shown.map(({ device: d, relay }) => (
-            <DeviceItem key={`${d.server}/${d.code}`} device={d} videoReady={!!codec} online={presence.get(d.server)?.get(d.code)}
+            <DeviceItem key={`${d.server}/${d.code}/${d.hostKey ?? ""}`} device={d} cards={cards} videoReady={!!codec}
+              online={relay.status.state === "connected" ? presence.get(d.server)?.get(d.code) : undefined}
               serverName={!web && servers.length > 1 ? relay.name || d.server : undefined}
-              session={desktops.find((s) => sameDevice(s, d))}
+              session={desktops.find((s) => sameDevice(s, d) && (!d.hostKey || s.hostKey === d.hostKey))}
               disabled={baseBusy || relay.status.state !== "connected"}
               canSend={canSend && relay.status.state === "connected"}
               highlighted={canSend && !!hover && sameDevice(hover, d)}
@@ -212,7 +231,8 @@ export function DeviceList() {
   );
 }
 
-function DeviceItem({ device, serverName, online, videoReady, session, disabled, canSend, highlighted, hover, onFiles, onClipboard, onOpen, onForget }: {
+function DeviceItem({ device, cards, serverName, online, videoReady, session, disabled, canSend, highlighted, hover, onFiles, onClipboard, onOpen, onForget }: {
+  cards: boolean;
   canSend: boolean;
   highlighted: boolean;
   hover: (on: boolean) => void;
@@ -229,13 +249,58 @@ function DeviceItem({ device, serverName, online, videoReady, session, disabled,
 }) {
   const t = useT();
   useSession(session);
+  const preview = useDevicePreview(device);
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const more = useRef<HTMLButtonElement>(null);
   const actions = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (expanded) actions.current?.scrollIntoView({ block: "nearest" });
+    const trigger = more.current;
+    const item = trigger?.closest("li");
+    if (!expanded || !trigger || !item) return;
+    // macOS WebKit 按下开关时会先失焦且没有新焦点，等点击完成或焦点确实移到行外再收起。
+    const outside = (e: Event) => {
+      if (!e.composedPath().includes(item)) setExpanded(false);
+    };
+    const doc = item.ownerDocument;
+    const controller = new AbortController();
+    const options = { capture: true, signal: controller.signal };
+    doc.addEventListener("click", outside, options);
+    doc.addEventListener("focusin", outside, options);
+    doc.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        setExpanded(false);
+        trigger.focus({ preventScroll: true });
+      }
+    }, options);
+    return () => controller.abort();
   }, [expanded]);
+  useLayoutEffect(() => {
+    const menu = actions.current;
+    const trigger = more.current;
+    if (!expanded || !menu || !trigger) return;
+    if (!cards) {
+      menu.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    // 卡片模式的菜单浮在网格上，不把同一行其他设备一起撑高。靠边的按钮向内展开。
+    const grid = menu.closest(".device-grid")!;
+    const home = menu.closest(".home")!;
+    const place = () => {
+      const rect = trigger.getBoundingClientRect();
+      const bounds = home.getBoundingClientRect();
+      const remaining = bounds.bottom - rect.bottom;
+      const above = remaining < menu.offsetHeight + 8 && rect.top - bounds.top >= menu.offsetHeight + 8;
+      menu.style.setProperty("--device-menu-y", above ? "calc(-100% + 2px)" : `${trigger.offsetTop + trigger.offsetHeight + 6}px`);
+      menu.style.right = `${Math.min(8, rect.right + 8 - grid.getBoundingClientRect().left - menu.offsetWidth)}px`;
+      menu.scrollIntoView({ block: "nearest" });
+    };
+    const observer = new ResizeObserver(place);
+    observer.observe(grid);
+    observer.observe(menu);
+    place();
+    return () => observer.disconnect();
+  }, [expanded, cards]);
   const title = deviceTitle(device);
   const code = fmtCode(device.code);
   const moreLabel = t("devices.actions", { name: title });
@@ -255,17 +320,23 @@ function DeviceItem({ device, serverName, online, videoReady, session, disabled,
     : relativeTime(device.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
   const quality = !session && device.quality && (preset ? presetName(preset) : t("connect.customQuality"));
   const subtitle = [status, quality].filter(Boolean).join(" · ");
-  const presenceLabel = !session && online !== undefined ? t(online ? "devices.online" : "devices.offline") : undefined;
+  // 有效会话比中转状态更及时。没有回复、凭证失效、中转断线都不能据此判定对方离线。
+  const available = session?.state === "live" ? true : online;
+  const presence = available === undefined ? "unknown" : available ? "online" : "offline";
+  const presenceLabel = t(`devices.${presence}`);
+  const badge = (
+    <span className={`device-presence ${presence}`} title={presence === "unknown" ? t("devices.unknownHint") : presenceLabel}>
+      <span className="dot" aria-hidden="true" />{presenceLabel}
+    </span>
+  );
+  const previewLabel = cards && preview && t("devices.snapshotTime", {
+    time: new Date(preview.capturedAt).toLocaleString(getLang() === "zh" ? "zh-CN" : "en", { dateStyle: "short", timeStyle: "short" }),
+  });
   const detail = [
-    t("connect.desktop"), title, presenceLabel, device.name !== title && device.name, serverName, device.os, code !== title && code, subtitle,
+    t("connect.desktop"), title, presenceLabel, device.name !== title && device.name, serverName, device.os, code !== title && code, subtitle, previewLabel,
   ].filter(Boolean).join(" · ");
-  const meta = (
-    <span className="device-sub">
-      {session ? (
-        <span className={`dot ${session.state}`} aria-hidden="true" />
-      ) : presenceLabel && (
-        <span className={`dot ${online ? "online" : "offline"}`} role="img" aria-label={presenceLabel} title={presenceLabel} />
-      )}
+  const preferences = (
+    <>
       {!session && windowsOrMac && device.autoPrivacy && (
         <span className="device-pref-icon" title={t("devices.autoPrivacy")}>
           <IconShield size={14} /><span className="visually-hidden">{t("devices.autoPrivacy")}</span>
@@ -276,14 +347,24 @@ function DeviceItem({ device, serverName, online, videoReady, session, disabled,
           <IconVolumeOff size={14} /><span className="visually-hidden">{t("devices.autoHostMute")}</span>
         </span>
       )}
-      <span>{code}</span>
-      {serverName && <span className="device-relay ellipsis" title={serverName}>{serverName}</span>}
-      {subtitle && <span className="ellipsis">· {subtitle}</span>}
-    </span>
+    </>
   );
+  const relay = serverName && <span className="device-relay ellipsis" title={serverName}>{serverName}</span>;
   const summary = (
     <>
-      <span className="avatar"><Icon size={19} /></span>
+      {cards ? (
+        <span className={`device-cover platform-${platform}`}>
+          {preview ? (
+            <>
+              <img src={preview.src} alt="" draggable={false} decoding="async" />
+              <span className="device-captured" title={previewLabel || undefined}>
+                <IconHistory size={12} />{t("devices.snapshot")}
+              </span>
+            </>
+          ) : <Icon size={36} />}
+          {badge}
+        </span>
+      ) : <span className="avatar"><Icon size={19} /></span>}
       <span className="device-meta">
         {editing ? (
           <input className="device-rename" autoFocus defaultValue={title} maxLength={60} aria-label={t("devices.rename")}
@@ -304,12 +385,21 @@ function DeviceItem({ device, serverName, online, videoReady, session, disabled,
         ) : (
           <>
             <span className="visually-hidden">{t("connect.desktop")} </span>
-            <span className="device-name ellipsis">{title}</span>
+            <span className="device-title-line">
+              <span className="device-name ellipsis">{title}</span>
+              {preferences}
+              {relay}
+            </span>
             {device.os && <span className="visually-hidden">{device.os}</span>}
           </>
         )}
-        {meta}
+        <span className="device-sub">
+          {!cards && badge}
+          <span>{code}</span>
+          {subtitle && <span className={cards ? "visually-hidden" : "ellipsis"}>· {subtitle}</span>}
+        </span>
       </span>
+      {cards && !editing && <span className="device-connect"><IconArrowRight size={17} /></span>}
     </>
   );
   return (
@@ -334,15 +424,6 @@ function DeviceItem({ device, serverName, online, videoReady, session, disabled,
       // 点击标签时也要等浏览器把焦点交给开关。
       onMouseDown={(e) => {
         if (e.target instanceof Element && e.target.closest("button, label")) e.preventDefault();
-      }}
-      onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget)) setExpanded(false);
-      }}
-      onKeyDown={(e) => {
-        if (expanded && e.key === "Escape") {
-          setExpanded(false);
-          more.current?.focus();
-        }
       }}>
       {editing ? (
         <div className="device-main">{summary}</div>
@@ -364,9 +445,15 @@ function DeviceItem({ device, serverName, online, videoReady, session, disabled,
         </button>
       )}
       {isComputer && (
-        <button type="button" className="icon-btn" disabled={disabled} title={t("devices.terminal")}
+        <button type="button" className="icon-btn device-shell" disabled={disabled} title={t("devices.terminal")}
           aria-label={`${t("connect.openTerminal")} · ${title}`} onClick={open("terminal")}>
           <IconTerminal size={17} />
+        </button>
+      )}
+      {cards && (
+        <button type="button" className="icon-btn device-view" disabled={disabled || !videoReady} title={t("connect.viewOnlyTip")}
+          aria-label={`${t("connect.viewOnly")} · ${title}`} onClick={open("viewOnly")}>
+          <IconEye size={17} />
         </button>
       )}
       <button type="button" ref={more} className="icon-btn more" aria-label={moreLabel} title={moreLabel}
@@ -418,6 +505,13 @@ function DeviceItem({ device, serverName, online, videoReady, session, disabled,
             <button type="button" disabled={disabled} title={t("devices.tunnel")} onClick={open("tunnel")}>
               <IconTunnel size={17} />{t("devices.tunnel")}
             </button>
+          )}
+          {preview && (
+            <button type="button" onClick={() => {
+              clearDevicePreview(device);
+              setExpanded(false);
+              more.current?.focus({ preventScroll: true });
+            }}><IconImage size={16} />{t("devices.clearSnapshot")}</button>
           )}
           <button type="button" onClick={() => { setExpanded(false); setEditing(true); }}><IconPencil size={16} />{t("devices.rename")}</button>
           <button type="button" onClick={onForget}><IconTrash size={16} />{t("devices.forget")}</button>

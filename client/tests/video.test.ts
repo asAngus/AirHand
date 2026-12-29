@@ -463,3 +463,13 @@ test("画面增强：canvas 变成显示的大小、用最后一帧马上重画�
     (globalThis as any).EncodedVideoChunk = chunks;
   }
 });
+
+test("同分辨率重连后向快照和布局报告新连接的首帧，连续帧不重复上报", (t) => {
+  const { push, players, sizes } = playback(t);
+  push(0, 1, true);
+  push(0, 2);
+  players[0].reset();
+  push(0, 3, true);
+  push(0, 4);
+  assert.deepEqual(sizes, [[0, 64, 64], [0, 64, 64]]);
+});

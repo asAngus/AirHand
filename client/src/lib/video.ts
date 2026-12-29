@@ -408,7 +408,8 @@ export class VideoPlayer {
       this.decodeAvg = this.decodeAvg === 0 ? ms : this.decodeAvg * 0.9 + ms * 0.1;
     }
     const [w, h] = imageSize(frame);
-    if (w !== this.frameW || h !== this.frameH) {
+    // 断线后重连可能分辨率不变，仍须让主线程知道新会话已经有了自己的画面。
+    if (!this.presented || w !== this.frameW || h !== this.frameH) {
       this.frameW = w;
       this.frameH = h;
       this.options.resized(w, h);

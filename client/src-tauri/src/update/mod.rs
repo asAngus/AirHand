@@ -18,6 +18,8 @@
 
 mod install;
 mod manifest;
+#[cfg(target_os = "macos")]
+pub(crate) mod resume;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -560,7 +562,7 @@ impl Worker {
             }
             match cmd {
                 Some(Cmd::Check { manual }) => self.check(manual),
-                Some(Cmd::Install) => self.install(),
+                Some(Cmd::Install) => self.install(true),
                 // 刚打开自动检查：过一会儿就查（不用等 6 小时）
                 Some(Cmd::Auto) => next = next.min(Instant::now() + Duration::from_secs(5)),
                 None if auto => {
@@ -647,7 +649,7 @@ impl Worker {
         };
         if should_auto_install {
             info!("starting automatic update installation");
-            self.install();
+            self.install(false);
         }
     }
 
@@ -683,7 +685,7 @@ impl Worker {
         });
     }
 
-    fn install(&mut self) {
+    fn install(&mut self, manual: bool) {
         let mut release = self.hub.borrow().update.state.release().cloned();
         if self.hub.borrow().update.state.busy() {
             return;
@@ -718,7 +720,7 @@ impl Worker {
         self.set(UpdateState::Installing {
             release: release.clone(),
         });
-        match install::install(&self.target, &file.path) {
+        match install::install(&self.target, &file.path, &release.version, manual) {
             Ok(install::Done::Restart) => {
                 info!("the new version is in place, restarting");
                 (self.restart)();
@@ -1166,7 +1168,7 @@ mod tests {
             declined: None,
         };
         let attempt = |w: &mut Worker, expected_requests| {
-            w.install();
+            w.install(true);
             assert_eq!(requests.try_iter().count(), expected_requests);
             assert!(matches!(
                 w.hub.borrow().update.state,
@@ -1201,7 +1203,7 @@ mod tests {
 
         // 其它安装错误不保留重试用的文件。
         worker.target = Target::Manual;
-        worker.install();
+        worker.install(true);
         assert!(worker.declined.is_none());
         std::fs::remove_dir_all(new.parent().unwrap()).unwrap();
     }

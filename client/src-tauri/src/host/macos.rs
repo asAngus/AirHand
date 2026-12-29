@@ -112,7 +112,7 @@ impl StartupPrompt {
 
 /// 在主线程上请求辅助功能。用户也可以不等录屏授权，主动点这一项的“打开设置”。
 pub fn request_input_if_needed() {
-    if crate::EXITING.load(std::sync::atomic::Ordering::Acquire) || input_allowed() {
+    if crate::EXITING.load(std::sync::atomic::Ordering::Acquire) || accessibility_allowed() {
         return;
     }
     unsafe {

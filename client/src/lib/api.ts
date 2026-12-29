@@ -469,8 +469,20 @@ export type UpdateStatus = {
   | { state: "failed"; problem: UpdateProblem; release: UpdateRelease | null }
 );
 
+/** 更新时用来在“我的设备”中精确找回桌面的标识。控制码与凭证只从原设备记录读取。 */
+export interface UpdateDesktop {
+  server: string;
+  hostKey: string;
+  lastUsed: number;
+  viewOnly: boolean;
+}
+
 /** 桌面版的自动更新（由 Rust 做，见 src-tauri/src/update/） */
 export interface Updates {
+  resume?: {
+    snapshot(desktops: UpdateDesktop[]): Promise<void>;
+    take(): Promise<UpdateDesktop[]>;
+  };
   status(): Promise<UpdateStatus>;
   /** 状态变了（包括在托盘菜单里操作的）。返回取消订阅的函数 */
   onChanged(cb: (s: UpdateStatus) => void): () => void;
@@ -483,6 +495,11 @@ export interface Updates {
   setProxy(proxy: string): Promise<void>;
   setAutoCheck(on: boolean): Promise<void>;
   setAutoInstall?(on: boolean): Promise<void>;
+}
+
+export interface HistoryPreferences {
+  cards: boolean;
+  autoSnapshot: boolean;
 }
 
 /** "我的设备"里的一台：连接过的电脑（与 Rust 端 devices::Device 对应，保存在 config.toml 的 [[device]] 里） */
@@ -968,6 +985,7 @@ export interface Backend {
   saveWallpaper(value: Wallpaper): Promise<void>;
   savePlayRemoteSound?(on: boolean): Promise<void>;
   saveToolbar?(toolbar: ToolbarPreferences): Promise<void>;
+  saveDeviceHistory?(history: HistoryPreferences): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
   onLangChanged(cb: (lang: Lang) => void): () => void;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */
@@ -990,6 +1008,12 @@ export interface Backend {
   readonly popouts?: PopoutFrames;
   /** 我的设备（桌面版：config.toml 里的）。返回 null 表示不能保存（网页版：只在本页面的内存里） */
   loadDevices(): Promise<SavedDevice[] | null>;
+  /** 仅桌面版在当前用户目录保存小图。传 null 清除，不把图片写进配对配置。 */
+  readonly previews?: {
+    load(key: string): Promise<{ jpeg: string; capturedAt: number } | null>;
+    save(key: string, jpeg: string | null): Promise<void>;
+    metal(ch: number, generation: number): Promise<string | null>;
+  };
   /** 保存整个列表 */
   saveDevices(devices: SavedDevice[]): Promise<void>;
   /**

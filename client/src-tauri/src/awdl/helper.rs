@@ -270,7 +270,7 @@ fn uninstall_script() -> String {
 }
 
 /// 以管理员权限运行 `script`（`/bin/sh`）。阻塞到用户输完密码、脚本跑完
-fn run_as_admin(script: &str, prompt: &str) -> Result<(), AdminError> {
+pub(crate) fn run_as_admin(script: &str, prompt: &str) -> Result<(), AdminError> {
     let out = Command::new("/usr/bin/osascript")
         .args([
             "-e",

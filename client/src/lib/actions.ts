@@ -21,6 +21,8 @@ let pending: Pending | null = null;
  * 配对码认的就是对方，记着的旧公钥不作数，见 airhand_proto::handshake 的"身份"）
  */
 export interface OpenOptions {
+  /** 更新后还原桌面时只用已保存的重连凭证，绝不退回控制码。 */
+  resumeOnly?: boolean;
   pairing?: string | null;
   /** 从已有会话开应用或重新打开标签时，沿用原服务器。 */
   server?: string;
@@ -83,6 +85,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   let s: RemoteSession;
   try {
     s = new RemoteSession(target, code, settings, saved, opts.pairing, mode, extension, privacy, rememberPairing);
+    s.resumeOnly = !!opts.resumeOnly;
     attempt.session = s;
     await s.open();
   } catch (e) {

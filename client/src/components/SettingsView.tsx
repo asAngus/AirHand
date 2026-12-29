@@ -257,6 +257,8 @@ function GeneralPage() {
   const playRemoteSound = useStore((s) => s.playRemoteSound);
   const soundSaveFailed = useStore((s) => s.soundSaveFailed);
   const toolbarSaveFailed = useStore((s) => s.toolbarSaveFailed);
+  const autoSnapshot = useStore((s) => s.history.autoSnapshot);
+  const historySaveFailed = useStore((s) => s.historySaveFailed);
   const web = api.kind === "web";
   return (
     <>
@@ -277,6 +279,12 @@ function GeneralPage() {
           checked={playRemoteSound}
           onChange={store.setPlayRemoteSound}
         />
+        {!web && <ToggleRow
+          title={t("preview.auto")}
+          desc={historySaveFailed ? <span role="alert">{t("preview.preferenceFailed")}</span> : t("preview.autoHint")}
+          checked={autoSnapshot}
+          onChange={(on) => void store.setDeviceHistory({ autoSnapshot: on })}
+        />}
         <Row title="Language / 语言">
           <LangSwitch />
         </Row>
@@ -1790,6 +1798,7 @@ function UpdateProxy({ value, disabled }: { value: string; disabled: boolean }) 
 function UpdatesPage({ u }: { u: UpdateStatus }) {
   const t = useT();
   const updates = api.updates!;
+  const permissions = useStore((s) => s.host?.permissions);
   const release = "release" in u ? u.release : null;
   const pct = u.state === "downloading" && u.total > 0 ? Math.min(100, Math.floor((u.received * 100) / u.total)) : 0;
   const showRestartHint = u.canInstall && (u.state === "available" || (u.state === "failed" && release));
@@ -1819,10 +1828,21 @@ function UpdatesPage({ u }: { u: UpdateStatus }) {
               {t("update.notes")}
             </button>
           )}
-          {showRestartHint && <div className="row-desc">{t("update.restartHint")}</div>}
+          {showRestartHint && <div className="row-desc">{t(OS === "mac" ? "update.macRestartHint" : "update.restartHint")}</div>}
           {!u.canInstall && release && <div className="row-desc">{t("update.manualHint")}</div>}
         </div>
       </Group>
+      {OS === "mac" && permissions && (
+        <Group title={t("update.macPermissions")} foot={t("update.macPermissionsHint")}>
+          {(["screen", "input"] as const).map((pane) => permissions[pane] && (
+            <Row key={pane} title={t(pane === "screen" ? "host.perm.screen" : "host.perm.input")}>
+              <button className="ghost-btn small" onClick={() => hostAction({ cmd: "openPermission", pane })}>
+                {t("host.perm.open")}
+              </button>
+            </Row>
+          ))}
+        </Group>
+      )}
       <Group title={t("update.channel")} foot={t(`update.channelHint.${u.channel}` as const)}>
         <Row title={t("update.channel")}>
           <div className="segmented" role="group" aria-label={t("update.channel")}>

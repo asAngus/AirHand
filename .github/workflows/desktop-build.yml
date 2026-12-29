@@ -300,11 +300,20 @@ jobs:
         if: env.SET_VERSION == 'true'
         run: node .github/scripts/set-version.mjs "$VERSION"
 
-      - name: Build
+      - name: Install client dependencies
         working-directory: client
-        run: |
-          npm ci --no-audit --no-fund
-          npx tauri build --target ${{ matrix.target }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Build macOS app
+        working-directory: client
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: bash ../.github/scripts/build-macos.sh "${{ matrix.target }}"
 
       - name: Collect
         run: |

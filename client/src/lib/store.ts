@@ -2,7 +2,7 @@
 // 桌面版的"我的设备"、软件光标和播放声音偏好保存在 config.toml 里，悬浮条偏好按登录用户保存；画面增强、本地光标、滚屏方式
 // 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
-import { api } from "./api";
+import { api, type HistoryPreferences } from "./api";
 import { decoderSupport } from "./codec";
 import type { AppInfo, Codec, HostState, Problem, QualitySettings, Relay, RoutePolicy, SavedDevice, ServerConfig, ServerEndpointState, ServerState, SessionLink, UpdateStatus } from "./api";
 import type { ExtensionChoice, ResolutionDraft } from "./connection-form";
@@ -118,6 +118,8 @@ interface State {
   webDecoders: Codec[];
   nativeDecoders: Codec[];
   immersive: boolean;
+  history: HistoryPreferences;
+  historySaveFailed: boolean;
   toolbar: ToolbarPreferences;
   toolbarSaveFailed: boolean;
   /** 发起会话和重连时读取；修改设置不会打断当前连接。 */
@@ -180,6 +182,7 @@ export function loadLocalCursor(): boolean {
 const injected = globalThis as {
   __AIRHAND_SOFTWARE_CURSOR__?: boolean | null;
   __AIRHAND_PLAY_REMOTE_SOUND__?: boolean;
+  __AIRHAND_HISTORY__?: HistoryPreferences;
   __AIRHAND_TOOLBAR__?: ToolbarPreferences;
   __AIRHAND_METAL_CODECS__?: unknown;
 };
@@ -263,6 +266,8 @@ let state: State = {
   update: null,
   ...decoderSupport([], api.kind === "desktop" ? injected.__AIRHAND_METAL_CODECS__ : undefined),
   immersive: false,
+  history: injected.__AIRHAND_HISTORY__ ?? { cards: true, autoSnapshot: true },
+  historySaveFailed: false,
   toolbar: loadToolbar(),
   toolbarSaveFailed: false,
   route: loadRoute(),
@@ -472,6 +477,15 @@ export const store = {
       ? await api.savePlayRemoteSound(playRemoteSound).then(() => false, () => true)
       : !saveLocal(PLAY_REMOTE_SOUND_KEY, playRemoteSound ? "1" : "0");
     if (state.playRemoteSound === playRemoteSound && state.soundSaveFailed !== soundSaveFailed) set({ soundSaveFailed });
+  },
+  setDeviceHistory: async (change: Partial<HistoryPreferences>) => {
+    const history = { ...state.history, ...change };
+    set({ history, historySaveFailed: false });
+    try {
+      await api.saveDeviceHistory?.(history);
+    } catch {
+      if (state.history === history) set({ historySaveFailed: true });
+    }
   },
   setToolbar: async (change: Partial<ToolbarPreferences>) => {
     const toolbar = { ...state.toolbar, ...change };

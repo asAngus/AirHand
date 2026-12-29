@@ -572,18 +572,31 @@ async fn resume_and_wait_for_the_host() {
         ConnectError::Revoked
     );
 
-    // 每条连接最多等 MAX_WAITING 个被控端；连接断开后全部忘掉
+    // A full subscription rejects new codes explicitly without orphaning
+    // existing waiters. Re-registering the same code is idempotent.
+    let mut pending = Vec::new();
     for i in 0..MAX_WAITING as u32 + 8 {
         let c = CODE_MIN + i;
         if c != code {
             let t = broker.resume_token(c, &[0; 16]);
-            assert_eq!(
-                ask(&mut stranger, 100 + i, c, Some(t)).await.unwrap_err(),
-                ConnectError::Offline
-            );
+            let answer = ask(&mut stranger, 100 + i, c, Some(t)).await.unwrap_err();
+            if pending.len() == MAX_WAITING {
+                assert_eq!(answer, ConnectError::RateLimited);
+            } else {
+                assert_eq!(answer, ConnectError::Offline);
+                pending.push((c, t));
+            }
         }
     }
     assert_eq!(waiter_count(&broker), MAX_WAITING);
+    let (first, token) = pending[0];
+    assert!(broker.waiters.lock().contains_key(&first));
+    assert_eq!(
+        ask(&mut stranger, 500, first, Some(token))
+            .await
+            .unwrap_err(),
+        ConnectError::Offline
+    );
     stranger.conn.close(VarInt::from_u32(0), b"");
     wait_until("the waiters are forgotten", || waiter_count(&broker) == 0).await;
 }

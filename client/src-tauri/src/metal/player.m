@@ -1,6 +1,8 @@
 // NSView 只在主线程操作。解码线程独占 AHDecoder，显示线程独占 Metal 资源；
 // 跨线程的画面只有持有 +1 引用的只读 CVPixelBuffer，不共享可变的解码器状态。
 #import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -26,6 +28,25 @@ uint8_t ah_metal_decoders(void) {
         return codecs;
     }
 }
+
+// 播放器关闭后，Metal 完成回调仍可能在回收这一帧。两张纹理析构时都要归还缓存，
+// 因此每帧单独持有缓存，显式保证它最后释放，不能依赖容器的元素释放顺序。
+@interface AHMetalFrame : NSObject {
+@public
+    CVMetalTextureCacheRef cache;
+    CVPixelBufferRef image;
+    CVMetalTextureRef y, uv;
+}
+@end
+
+@implementation AHMetalFrame
+- (void)dealloc {
+    if (uv) CFRelease(uv);
+    if (y) CFRelease(y);
+    if (image) CVPixelBufferRelease(image);
+    if (cache) CFRelease(cache);
+}
+@end
 
 @interface AHMetalPlayer : NSObject {
 @public
@@ -86,16 +107,14 @@ uint8_t ah_metal_decoders(void) {
     if (matrix) CFRelease(matrix);
     const float color[] = {kr, kb, limited ? 219.f : 255.f, limited ? 224.f : 255.f};
 
-    // CVMetalTexture 和原像素缓冲都要一直活到 GPU 用完。没有 CPU 映射、回读或逐像素复制。
-    CVMetalTextureRef y = NULL, uv = NULL;
+    // 未提交时由 ARC 在提前返回处清理；已提交时由完成回调持有到 GPU 用完。
+    AHMetalFrame *frame = [AHMetalFrame new];
+    frame->cache = (CVMetalTextureCacheRef)CFRetain(cache);
+    frame->image = CVPixelBufferRetain(last);
     if (CVMetalTextureCacheCreateTextureFromImage(NULL, cache, last, NULL, MTLPixelFormatR8Unorm,
-            w, h, 0, &y) != kCVReturnSuccess) return NO;
+            w, h, 0, &frame->y) != kCVReturnSuccess) return NO;
     if (CVMetalTextureCacheCreateTextureFromImage(NULL, cache, last, NULL, MTLPixelFormatRG8Unorm,
-            CVPixelBufferGetWidthOfPlane(last, 1), CVPixelBufferGetHeightOfPlane(last, 1), 1, &uv) != kCVReturnSuccess) {
-        CFRelease(y);
-        return NO;
-    }
-    NSArray *keep = @[(__bridge id)last, CFBridgingRelease(y), CFBridgingRelease(uv)];
+            CVPixelBufferGetWidthOfPlane(last, 1), CVPixelBufferGetHeightOfPlane(last, 1), 1, &frame->uv) != kCVReturnSuccess) return NO;
     const BOOL down = target.width < width || target.height < height;
     CGSize output = down ? target : CGSizeMake(width, height);
     if (output.width < 1 || output.height < 1) return NO;
@@ -128,8 +147,8 @@ uint8_t ah_metal_decoders(void) {
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return NO;
     [encoder setRenderPipelineState:pipeline];
-    [encoder setFragmentTexture:CVMetalTextureGetTexture(y) atIndex:0];
-    [encoder setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
+    [encoder setFragmentTexture:CVMetalTextureGetTexture(frame->y) atIndex:0];
+    [encoder setFragmentTexture:CVMetalTextureGetTexture(frame->uv) atIndex:1];
     [encoder setFragmentBytes:color length:sizeof(color) atIndex:0];
     [encoder setFragmentBytes:crop length:sizeof(crop) atIndex:1];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -137,7 +156,7 @@ uint8_t ah_metal_decoders(void) {
     if (down) [scale encodeToCommandBuffer:commands sourceTexture:intermediate destinationTexture:drawable.texture];
     __weak AHMetalPlayer *weakPlayer = self;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-        (void)keep;
+        (void)frame;
         AHMetalPlayer *p = weakPlayer;
         if (p && buffer.status == MTLCommandBufferStatusError) atomic_store(&p->failed, true);
     }];
@@ -295,6 +314,38 @@ CVPixelBufferRef ah_vt_decode(AHDecoder *p, const uint8_t *data, size_t len, int
             return NULL;
         }
         return image;
+    }
+}
+
+// 仅从已解码的远端帧取图。调用者在后台线程持有独立的 CVPixelBuffer 引用，
+// 不访问 NSView、drawable 或 AHMetalPlayer，切走标签时可照常拆除播放器。
+CFDataRef ah_metal_snapshot(CVPixelBufferRef buffer, uint16_t width, uint16_t height) CF_RETURNS_RETAINED {
+    @autoreleasepool {
+        if (!buffer || !width || !height || width > CVPixelBufferGetWidth(buffer) ||
+            height > CVPixelBufferGetHeight(buffer)) return NULL;
+        static CIContext *context;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates: @NO}];
+        });
+        CIImage *image = [CIImage imageWithCVPixelBuffer:buffer];
+        if (!context || !image) return NULL;
+        // 镜像显示端的有效区域。Core Image 的原点在左下角，宏块补边在右侧和底部。
+        CGRect crop = CVImageBufferGetCleanRect(buffer);
+        if (crop.size.width != width || crop.size.height != height || !CGRectContainsRect(image.extent, crop))
+            crop = CGRectMake(0, CVPixelBufferGetHeight(buffer) - height, width, height);
+        image = [[image imageByCroppingToRect:crop]
+            imageByApplyingTransform:CGAffineTransformMakeTranslation(-crop.origin.x, -crop.origin.y)];
+        CGFloat factor = MIN(1.0, MIN(480.0 / width, 270.0 / height));
+        CGFloat w = MAX(1.0, round(width * factor)), h = MAX(1.0, round(height * factor));
+        image = [[image imageByApplyingTransform:CGAffineTransformMakeScale(w / width, h / height)
+                        highQualityDownsample:YES] imageByCroppingToRect:CGRectMake(0, 0, w, h)];
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!rgb) return NULL;
+        NSData *data = [context JPEGRepresentationOfImage:image colorSpace:rgb
+            options:@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.78}];
+        CGColorSpaceRelease(rgb);
+        return data.length ? (__bridge_retained CFDataRef)data : NULL;
     }
 }
 

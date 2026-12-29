@@ -1,3 +1,4 @@
+import { saveDevicePreview, useSessionPreview } from "../lib/device-preview";
 import {
   type ReactNode,
   useCallback,
@@ -168,6 +169,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
     }
   }, [s.viewOnly]);
   const [toast, setToast] = useState<string | null>(null);
+  const canTakePreview = useSessionPreview(s);
+  const takePreview = async () => {
+    closeMenu();
+    setToast(t(await saveDevicePreview(s) ? "preview.saved" : "preview.failed"));
+  };
   const wasAnnotating = useRef(false);
   useEffect(() => {
     // 被控端锁屏或无法显示标注：提示接下来的点击会恢复为操作。
@@ -994,7 +1000,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
             >
               <IconFit size={17} />
             </button>
-            {menu === "scale" && <ScaleMenu s={s} onClose={closeMenu} />}
+            {menu === "scale" && <ScaleMenu s={s} onClose={closeMenu} onPreview={canTakePreview ? takePreview : undefined} />}
           </div>}
         </div>
         <ToolbarControls fullscreen={immersive} target={s} onToggle={fullscreen}>
@@ -1155,7 +1161,7 @@ function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
 }
 
 /** 显示方式：两种适应窗口、原始大小、本地缩放，以及原始大小时的滚屏方式（见 scroll-style.ts） */
-function ScaleMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
+function ScaleMenu({ s, onClose, onPreview }: { s: RemoteSession; onClose: () => void; onPreview?: () => void }) {
   const scrollStyle = useStore((st) => st.scrollStyle);
   // 按百分比缩放后仍超出窗口时只用滚动条，自动滚动、边缘滚动只用在 1:1。
   const fixedZoom = s.displayScaleMode === "native" && s.zoom !== 1;
@@ -1178,6 +1184,12 @@ function ScaleMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   };
   return (
     <Dropdown onClose={onClose} className="scale-menu">
+      {onPreview && <>
+        <button type="button" className="dd-item" onClick={onPreview}>
+          <IconMonitor size={16} /> {t("preview.update")}
+        </button>
+        <div className="dd-sep" />
+      </>}
       {/* 扩展屏本来就不按窗口限制分辨率，两种适应窗口一样。 */}
       {SCALE_MODES.map((m) => (m === "localFit" && s.extension) ||
         (m === "fill" && (s.extension || s.allDisplays || s.application)) ? null : option(m))}

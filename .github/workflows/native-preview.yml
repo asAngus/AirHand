@@ -1,0 +1,85 @@
+name: Build AirHand native desktop
+on:
+  push:
+    branches:
+      - "build/desktop-0.6.*"
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  VERSION: "0.6.0-rc.2"
+  AIRHAND_SERVER: ${{ vars.AIRHAND_SERVER || '39.105.40.56:4433' }}
+  AIRHAND_SERVER_FP: ${{ vars.AIRHAND_SERVER_FP || '5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe' }}
+  AIRHAND_UPDATE_REPO: ${{ github.repository }}
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - name: macos-x64
+            os: macos-26-intel
+            target: x86_64-apple-darwin
+          - name: macos-arm64
+            os: macos-26-intel
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+      - name: Configure macOS tools
+        if: runner.os == 'macOS'
+        run: |
+          xcodebuild -version
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          if [[ "${{ matrix.name }}" == "macos-x64" ]]; then brew install nasm; fi
+      - name: Configure Windows tools
+        if: runner.os == 'Windows'
+        run: |
+          choco install nasm nsis -y --no-progress
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+      - name: Set preview version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git
+            desktop/target
+          key: native-v1-${{ matrix.name }}-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: native-v1-${{ matrix.name }}-
+      - name: Windows build
+        if: runner.os == 'Windows'
+        run: |
+          node packaging/windows/test.mjs
+          cargo build --locked --release --manifest-path desktop/Cargo.toml
+          node packaging/windows/build.mjs
+          mv "dist/Airhand_${VERSION}_x64-setup.exe" "dist/Airhand_${VERSION}_windows-x64-setup.exe"
+      - name: Mac build
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked --release --manifest-path desktop/Cargo.toml --target "${{ matrix.target }}"
+          bash packaging/macos/build.sh "${{ matrix.target }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/Airhand_${{ env.VERSION }}_${{ matrix.name }}*
+          if-no-files-found: error

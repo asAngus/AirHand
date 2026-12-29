@@ -30,8 +30,11 @@ const KEEP_OFFERS: usize = 2;
 /// 对方给的东西、本端在取的
 pub(super) struct Remote {
     /// 对方的公告（编号），最新的在后面
-    offers: VecDeque<u32>,
-    download: Option<u32>,
+    offers: VecDeque<(u32, u64)>,
+    // A fresh local capability even if a peer reuses a clip number, or the
+    // active desktop gives up its clipboard but keeps a transfer selection.
+    serial: u64,
+    download: Option<(u32, u64)>,
     /// 最新的公告已经被对方的文字取代了
     cleared: bool,
     next_req: u32,
@@ -46,6 +49,7 @@ impl Default for Remote {
     fn default() -> Self {
         Self {
             offers: VecDeque::new(),
+            serial: 0,
             download: None,
             cleared: false,
             next_req: 0,
@@ -82,6 +86,7 @@ enum Delivery {
 pub struct RemoteOffer {
     inner: Arc<Inner>,
     clip: u32,
+    serial: u64,
     items: Arc<Vec<FileEntry>>,
     png: bool,
     download: bool,
@@ -100,7 +105,7 @@ impl std::fmt::Debug for RemoteOffer {
 /// 同一个会话的同一个公告
 impl PartialEq for RemoteOffer {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) && self.clip == other.clip
+        Arc::ptr_eq(&self.inner, &other.inner) && self.serial == other.serial
     }
 }
 
@@ -122,7 +127,7 @@ pub(super) fn offered(
         })
         .collect();
     let mut r = inner.remote.lock().unwrap();
-    r.offers.push_back(clip);
+    let serial = r.register(clip);
     while r.offers.len() > KEEP_OFFERS {
         r.offers.pop_front();
     }
@@ -136,6 +141,7 @@ pub(super) fn offered(
     RemoteOffer {
         inner: inner.clone(),
         clip,
+        serial,
         items: Arc::new(items),
         png,
         download: false,
@@ -154,7 +160,7 @@ pub(super) fn download(
     let mut r = inner.remote.lock().unwrap();
     if clip == 0
         || r.download.is_some()
-        || r.offers.contains(&clip)
+        || r.offers.iter().any(|(id, _)| *id == clip)
         || items.is_empty()
         || items.len() > MAX_OFFER
         || !items.iter().all(|i| {
@@ -171,10 +177,13 @@ pub(super) fn download(
         });
         return None;
     }
-    r.download = Some(clip);
+    r.serial = r.serial.wrapping_add(1);
+    let serial = r.serial;
+    r.download = Some((clip, serial));
     Some(RemoteOffer {
         inner: inner.clone(),
         clip,
+        serial,
         items: Arc::new(items),
         png: false,
         download: true,
@@ -252,6 +261,22 @@ pub(super) fn failed(inner: &Inner, fetch: u32, error: FileError) {
 
 pub(super) fn close(inner: &Inner) {
     let mut r = inner.remote.lock().unwrap();
+    reset(inner, &mut r);
+}
+
+impl Remote {
+    fn permits(&self, clip: u32, serial: u64) -> bool {
+        self.download == Some((clip, serial)) || self.offers.contains(&(clip, serial))
+    }
+
+    fn register(&mut self, clip: u32) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        self.offers.push_back((clip, self.serial));
+        self.serial
+    }
+}
+
+fn reset(inner: &Inner, r: &mut Remote) {
     r.offers.clear();
     r.download = None;
     r.cleared = true;
@@ -266,6 +291,39 @@ pub(super) fn close(inner: &Inner) {
 }
 
 impl RemoteOffer {
+    /// End all OS clipboard access. Only the returned capability can read
+    /// this selection afterwards, not an old OLE, FUSE or pasteboard reader.
+    pub(super) fn detach(mut self, owner: &Arc<Inner>) -> Option<Self> {
+        if !Arc::ptr_eq(owner, &self.inner) || self.png || self.items.is_empty() {
+            return None;
+        }
+        {
+            let mut r = owner.remote.lock().unwrap();
+            if owner.is_closed() || r.cleared || r.offers.back() != Some(&(self.clip, self.serial))
+            {
+                return None;
+            }
+            reset(owner, &mut r);
+            self.serial = r.register(self.clip);
+            r.cleared = false;
+        }
+        Some(self)
+    }
+
+    pub(super) fn can_forward_to(&self, owner: &Arc<Inner>) -> bool {
+        !self.png && !Arc::ptr_eq(owner, &self.inner) && self.is_current()
+    }
+
+    /// Abandon an unclaimed cross-window selection. Do not revoke a later
+    /// copy, even if the source reused the same wire identifier.
+    pub fn discard(&self) {
+        let mut r = self.inner.remote.lock().unwrap();
+        if r.offers.back() == Some(&(self.clip, self.serial)) {
+            r.cleared = true;
+        }
+        r.offers.retain(|&(_, serial)| serial != self.serial);
+    }
+
     /// 公告的编号
     pub fn clip(&self) -> u32 {
         self.clip
@@ -294,7 +352,7 @@ impl RemoteOffer {
     /// 还是对方剪贴板里最新的东西（对方之后又复制了别的就不是了；正在读的照样读得完）
     pub fn is_current(&self) -> bool {
         let r = self.inner.remote.lock().unwrap();
-        !r.cleared && r.offers.back() == Some(&self.clip) && !self.inner.is_closed()
+        !r.cleared && r.offers.back() == Some(&(self.clip, self.serial)) && !self.inner.is_closed()
     }
 
     /// 会话的运行时（平台在自己的线程上用 [`RemoteOffer::list_blocking`]、[`RemoteFile::read_blocking`]）
@@ -302,14 +360,18 @@ impl RemoteOffer {
         &self.inner.rt
     }
 
-    pub fn is_drop(&self) -> bool { self.dropped }
+    pub fn is_drop(&self) -> bool {
+        self.dropped
+    }
 
     pub fn is_download(&self) -> bool {
         self.download
     }
 
     pub fn accepting_download(&self) {
-        if self.download {
+        if self.download
+            && self.inner.remote.lock().unwrap().download == Some((self.clip, self.serial))
+        {
             self.inner.send(FileMsg::DownloadStatus {
                 clip: self.clip,
                 saved: None,
@@ -329,7 +391,7 @@ impl RemoteOffer {
     fn finish(&self, success: bool) {
         if self.download {
             let mut r = self.inner.remote.lock().unwrap();
-            if r.download != Some(self.clip) {
+            if r.download != Some((self.clip, self.serial)) {
                 return;
             }
             r.download = None;
@@ -354,11 +416,20 @@ impl RemoteOffer {
     ) -> Result<Vec<FileEntry>, FileError> {
         let mut out = Vec::new();
         let mut cursor = 0;
+        let mut bytes = 0usize;
         loop {
             let (entries, next) = self.page(path, recursive, cursor).await?;
+            // The entry count alone doesn't bound long paths across pages.
+            bytes = bytes.saturating_add(super::serve::encoded_len(&entries));
+            if bytes > 32 * 1024 * 1024 {
+                return Err(FileError::TooMany);
+            }
+            if out.len() + entries.len() > airhand_proto::files::MAX_TREE {
+                return Err(FileError::TooMany);
+            }
             out.extend(entries);
             match next {
-                Some(n) if n > cursor && out.len() <= airhand_proto::files::MAX_TREE => cursor = n,
+                Some(n) if n > cursor && n as usize == out.len() => cursor = n,
                 Some(_) => return Err(FileError::TooMany),
                 None => return Ok(out),
             }
@@ -381,7 +452,7 @@ impl RemoteOffer {
         let (tx, rx) = oneshot::channel();
         let req = {
             let mut r = self.inner.remote.lock().unwrap();
-            if r.download != Some(self.clip) && !r.offers.contains(&self.clip) {
+            if !r.permits(self.clip, self.serial) {
                 return Err(FileError::Expired);
             }
             r.next_req = r.next_req.wrapping_add(1);
@@ -396,8 +467,24 @@ impl RemoteOffer {
             recursive,
             cursor,
         });
+        // A forwarding task can be cancelled while waiting on B.
+        struct Pending<'a>(&'a Inner, u32);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                self.0.remote.lock().unwrap().lists.remove(&self.1);
+            }
+        }
+        let _pending = Pending(&self.inner, req);
         let got = tokio::time::timeout(LIST_TIMEOUT, rx).await;
-        self.inner.remote.lock().unwrap().lists.remove(&req);
+        if !self
+            .inner
+            .remote
+            .lock()
+            .unwrap()
+            .permits(self.clip, self.serial)
+        {
+            return Err(FileError::Expired);
+        }
         match got {
             Ok(Ok(page)) => page,
             Ok(Err(_)) => Err(FileError::Closed),
@@ -410,6 +497,7 @@ impl RemoteOffer {
         RemoteFile {
             inner: self.inner.clone(),
             clip: self.clip,
+            serial: self.serial,
             path,
             size,
             mtime,
@@ -425,6 +513,7 @@ impl RemoteOffer {
 pub struct RemoteFile {
     inner: Arc<Inner>,
     clip: u32,
+    serial: u64,
     path: Vec<String>,
     size: u64,
     mtime: Option<u64>,
@@ -443,7 +532,7 @@ struct Active {
     buf: Bytes,
     /// 额度给到了哪里
     granted: u64,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 }
 
 impl RemoteFile {
@@ -478,6 +567,12 @@ impl RemoteFile {
                 self.start().await?;
             }
             let a = self.active.as_mut().expect("started above");
+            // reset() closes the semaphore even when chunks were already
+            // buffered in this reader. No lock or round trip on the hot path.
+            if a.permit.semaphore().is_closed() {
+                self.cancel();
+                return Err(FileError::Expired);
+            }
             if !a.buf.is_empty() {
                 let n = out.len().min(a.buf.len());
                 out[..n].copy_from_slice(&a.buf[..n]);
@@ -494,7 +589,7 @@ impl RemoteFile {
                 let a = self.active.as_mut().expect("reading from it");
                 // 读走了一半的额度：再给一个窗口
                 if a.granted < self.size && a.granted - a.at < WINDOW / 2 {
-                    a.granted = (a.at + WINDOW).min(self.size);
+                    a.granted = a.at.saturating_add(WINDOW).min(self.size);
                     self.inner.send(FileMsg::Credit {
                         fetch: a.fetch,
                         until: a.granted,
@@ -502,7 +597,10 @@ impl RemoteFile {
                 }
                 return Ok(n);
             }
-            let error = match a.rx.recv().await {
+            let error = match tokio::time::timeout(STREAM_TIMEOUT, a.rx.recv())
+                .await
+                .unwrap_or(None)
+            {
                 Some(Delivery::Data(b)) => {
                     a.buf = b;
                     continue;
@@ -547,10 +645,10 @@ impl RemoteFile {
             return Err(FileError::Closed);
         }
         let (tx, rx) = mpsc::channel((WINDOW as usize).div_ceil(airhand_proto::files::CHUNK) + 4);
-        let until = (self.pos + WINDOW).min(self.size);
+        let until = self.pos.saturating_add(WINDOW).min(self.size);
         let fetch = {
             let mut r = self.inner.remote.lock().unwrap();
-            if r.download != Some(self.clip) && !r.offers.contains(&self.clip) {
+            if !r.permits(self.clip, self.serial) {
                 return Err(FileError::Expired);
             }
             r.next_fetch = r.next_fetch.wrapping_add(1).max(1);
@@ -589,7 +687,7 @@ impl RemoteFile {
             at: self.pos,
             buf: Bytes::new(),
             granted: until,
-            _permit: permit,
+            permit,
         });
         Ok(())
     }

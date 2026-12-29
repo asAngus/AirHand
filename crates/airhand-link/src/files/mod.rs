@@ -177,7 +177,27 @@ impl Files {
     /// 本机剪贴板里有了这些文件：公告给对方（之前的公告作废，正在取的照样给完）。返回公告的编号；
     /// 一项都没有时不公告（`None`）
     pub fn offer(&self, provider: Arc<dyn Provider>) -> Option<u32> {
-        serve::offer(&self.0, provider, false)
+        serve::offer(&self.0, serve::Source::Local(provider), false)
+    }
+
+    /// On a desktop window switch revoke all published local files and
+    /// platform readers. Never pass on a bitmap, a stale offer or a path on A.
+    pub(crate) fn detach_copy(&self, offer: Option<RemoteOffer>) -> Option<RemoteOffer> {
+        if let Some(copy) = offer.and_then(|o| o.detach(&self.0)) {
+            serve::close(&self.0);
+            self.0.ready.send_replace(ReadyState::Idle);
+            Some(copy)
+        } else {
+            self.set_clipboard_enabled(false);
+            None
+        }
+    }
+
+    pub(crate) fn forward_copy(&self, copy: RemoteOffer) -> Option<u32> {
+        if !copy.can_forward_to(&self.0) {
+            return None;
+        }
+        serve::offer(&self.0, serve::Source::Forward(copy), false)
     }
 
     pub(crate) fn announce_file_drop(&self, enabled: bool) {
@@ -185,11 +205,13 @@ impl Files {
     }
 
     pub(crate) fn supports_file_drop(&self) -> bool {
-        self.0.file_drop.load(Ordering::Acquire) && !self.0.is_closed()
+        self.0.file_drop.load(Ordering::Acquire) && !self.0.transfer_blocked()
     }
 
     pub(crate) fn drop_files(&self, provider: Arc<dyn Provider>) -> Option<u32> {
-        if !self.supports_file_drop() { return None; }
+        if !self.supports_file_drop() || self.paused() {
+            return None;
+        }
         serve::offer_drop(&self.0, provider)
     }
 
@@ -200,7 +222,7 @@ impl Files {
     /// 复制的是图片本身。与普通文件走相同的加密、流控和中转限额，但不用临时文件。
     pub fn offer_image(&self, png: bytes::Bytes) -> Option<u32> {
         let image = image::Png::new(png)?;
-        serve::offer(&self.0, Arc::new(image), true)
+        serve::offer(&self.0, serve::Source::Local(Arc::new(image)), true)
     }
 
     /// 登记内存中的单份数据（如剪贴板图片），返回 `(clip, size)` 供上层经大块通道通知对方。
@@ -267,14 +289,21 @@ impl Files {
 
     /// 对方发来的文件消息。公告交给平台放进本机剪贴板（返回它）；别的在这里处理掉
     pub fn handle(&self, msg: FileMsg) -> Option<RemoteOffer> {
-        if self.0.is_closed() {
+        // When the hub takes focus the system clipboard lease is released.
+        // Route replies only for the specific batch explicitly dropped there.
+        if self.0.is_closed()
+            && (self.0.transfer_blocked() || !serve::download_message(&self.0, &msg))
+        {
             return None;
         }
         match msg {
             FileMsg::Drop { clip, items } => {
                 let count = items.len();
                 let mut offer = fetch::offered(&self.0, clip, items, false);
-                if count == 0 || count > airhand_proto::files::MAX_OFFER || offer.items().len() != count {
+                if count == 0
+                    || count > airhand_proto::files::MAX_OFFER
+                    || offer.items().len() != count
+                {
                     offer.unavailable();
                     return None;
                 }
@@ -354,7 +383,7 @@ impl Files {
     fn block(&self, reason: u8, blocked: bool) {
         if !blocked {
             self.0.blocked.fetch_and(!reason, Ordering::AcqRel);
-        } else if self.0.blocked.fetch_or(reason, Ordering::AcqRel) == 0 {
+        } else if self.0.blocked.fetch_or(reason, Ordering::AcqRel) & reason == 0 {
             self.reset();
         }
     }
@@ -413,6 +442,10 @@ impl Inner {
                 error,
             });
         }
+    }
+
+    fn transfer_blocked(&self) -> bool {
+        self.blocked.load(Ordering::Acquire) & VIEW_ONLY != 0 || *self.closed.borrow()
     }
 
     fn is_closed(&self) -> bool {

@@ -232,6 +232,99 @@ async fn exact_ready_wait_only_accepts_the_matching_offer() {
 }
 
 #[tokio::test]
+async fn cross_session_copy_is_lazy_scoped_and_seekable() {
+    let tmp = Temp::new("bridge");
+    let root = tmp.0.join("folder");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let data = content(2 * WINDOW as usize + 91, 17);
+    std::fs::write(root.join("sub/example"), &data).unwrap();
+    let mut source = pair(None).await;
+    let mut target = pair(Some(data.len() as u64)).await;
+    source.giver.offer(Arc::new(LocalFs::new(&[root]))).unwrap();
+    let old = next_offer(&mut source).await;
+    let selection = source.taker.detach_copy(Some(old.clone())).unwrap();
+    assert!(!old.is_current());
+    assert_eq!(
+        old.list(&p(&["folder"]), true).await,
+        Err(FileError::Expired)
+    );
+    assert!(source.taker.forward_copy(selection.clone()).is_none());
+    target.giver.set_paused(true);
+    assert!(target.giver.forward_copy(selection.clone()).is_none());
+    target.giver.set_paused(false);
+    target.giver.forward_copy(selection).unwrap();
+    let offered = next_offer(&mut target).await;
+    offered.ready();
+    let items = offered.list(&p(&["folder"]), true).await.unwrap();
+    let file = items.iter().find(|e| e.name() == "example").unwrap();
+    assert_eq!(file.path, p(&["sub", "example"]));
+    assert_eq!(serve::serving(&source.giver.0), 0);
+    assert_eq!(
+        offered.list(&p(&["folder", ".."]), false).await,
+        Err(FileError::Invalid)
+    );
+    let open = || offered.open(p(&["folder", "sub", "example"]), file.size, file.mtime);
+    let mut stream = open();
+    stream.seek(33);
+    assert_eq!(read_all(&mut stream).await.unwrap(), data[33..]);
+    source.taker.set_paused(true);
+    source.taker.set_paused(false);
+    assert!(read_all(&mut open()).await.is_err());
+}
+
+#[tokio::test]
+async fn cross_session_copy_respects_both_relay_limits_and_refuses_images() {
+    let tmp = Temp::new("bridge-limits");
+    let file = tmp.0.join("document");
+    std::fs::write(&file, b"hello").unwrap();
+    for (src, dst) in [(Some(4), None), (None, Some(4))] {
+        let mut a = pair(src).await;
+        let mut b = pair(dst).await;
+        a.giver
+            .offer(Arc::new(LocalFs::new(std::slice::from_ref(&file))));
+        let original = next_offer(&mut a).await;
+        let copy = a.taker.detach_copy(Some(original)).unwrap();
+        b.giver.forward_copy(copy).unwrap();
+        let offered = next_offer(&mut b).await;
+        let mut reader = offered.open(p(&["document"]), 5, None);
+        assert!(read_all(&mut reader).await.is_err());
+        a.giver.offer_image(bytes::Bytes::from_static(b"png"));
+        let image = next_offer(&mut a).await;
+        assert!(a.taker.detach_copy(Some(image)).is_none());
+        assert!(a.taker.paused());
+    }
+}
+
+#[tokio::test]
+async fn handoff_revokes_buffered_readers_and_binds_source_metadata() {
+    let tmp = Temp::new("handoff");
+    let path = tmp.0.join("document");
+    std::fs::write(&path, b"original").unwrap();
+    let mut a = pair(None).await;
+    let mut b = pair(None).await;
+    let publish = || Arc::new(LocalFs::new(std::slice::from_ref(&path)));
+    a.giver.offer(publish());
+    let original = next_offer(&mut a).await;
+    let mut old = original.open(p(&["document"]), 8, None);
+    assert_eq!(old.read(&mut [0]).await.unwrap(), 1);
+    let selection = a.taker.detach_copy(Some(original)).unwrap();
+    assert_eq!(old.read(&mut [0]).await, Err(FileError::Expired));
+    b.giver.forward_copy(selection).unwrap();
+    let forwarded = next_offer(&mut b).await;
+    std::fs::write(&path, b"new").unwrap();
+    // C cannot claim the new size or remove the original mtime to fetch
+    // something different from the selection that A approved.
+    let mut forged = forwarded.open(p(&["document"]), 3, None);
+    assert_eq!(read_all(&mut forged).await, Err(FileError::Changed));
+
+    a.giver.offer(publish());
+    let next = next_offer(&mut a).await;
+    let unused = a.taker.detach_copy(Some(next)).unwrap();
+    unused.discard();
+    assert!(b.giver.forward_copy(unused).is_none());
+}
+
+#[tokio::test]
 async fn revoking_clipboard_access_survives_a_viewer_round_trip() {
     let mut pair = pair(None).await;
     let data = bytes::Bytes::from_static(b"clipboard");
@@ -692,4 +785,66 @@ async fn device_download_failure_and_pause_wake_the_sender() {
                 .unwrap()
         );
     }
+}
+
+#[tokio::test]
+async fn drops_need_explicit_capability_and_an_active_control_grant() {
+    let mut link = pair(None).await;
+    assert!(!link.giver.supports_file_drop());
+    assert!(link.giver.drop_files(one_file("no-capability")).is_none());
+    assert!(link.offers.try_recv().is_err());
+    link.giver.announce_file_drop(true);
+    let id = link.giver.drop_files(one_file("place-me")).unwrap();
+    let offer = next_offer(&mut link).await;
+    assert!(offer.is_drop() && !offer.is_download());
+    offer.unavailable();
+    assert!(
+        !link
+            .giver
+            .await_clip_ready(id, Duration::from_secs(1))
+            .await
+    );
+
+    link.giver.set_clipboard_enabled(false);
+    assert!(link.giver.drop_files(one_file("no-lease")).is_none());
+    assert!(link.giver.offer(one_file("native-clipboard")).is_none());
+    let copy = link.giver.clone();
+    let task = tokio::spawn(async move { copy.save_to_downloads(one_file("explicit")).await });
+    let batch = next_offer(&mut link).await;
+    batch.accepting_download();
+    assert_eq!(
+        read_all(&mut batch.open(p(&["explicit"]), 4, None))
+            .await
+            .unwrap(),
+        b"file"
+    );
+    assert!(link.giver.paused());
+    link.giver.set_paused(true);
+    assert!(!link.giver.supports_file_drop());
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    link.giver.set_paused(false);
+    assert!(link.giver.paused());
+    assert!(link.giver.offer(one_file("still-off")).is_none());
+}
+
+#[tokio::test]
+async fn old_download_cannot_claim_a_reused_clip_number() {
+    let link = pair(None).await;
+    let request = || FileMsg::Download {
+        clip: 45,
+        items: one_file("data").items(),
+    };
+    let first = link.giver.handle(request()).unwrap();
+    first.unavailable();
+    let second = link.giver.handle(request()).unwrap();
+    assert_ne!(first, second);
+    first.ready();
+    assert!(link.giver.handle(request()).is_none());
+    second.ready();
+    assert!(link.giver.handle(request()).is_some());
 }

@@ -1198,7 +1198,7 @@ impl Hub {
             ))
             .child({
                 #[cfg(any(windows, target_os = "macos"))]
-                let options = self.system_key_options(&d, cx);
+                let options = self.system_key_options(d, cx);
                 #[cfg(not(any(windows, target_os = "macos")))]
                 let options = div();
                 options

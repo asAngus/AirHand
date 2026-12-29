@@ -450,13 +450,10 @@ since = 2025-04-02T19:00:00Z
     fn verify_local_host_copy() {
         let path = std::env::var_os("AIRHAND_TEST_LEGACY_COPY").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let old = parse_source(&text)
-            .ok()
-            .expect("expected 0.5 host snapshot");
-        let doc = convert(&text).ok().expect("host migration failed");
-        let (settings, hosts) = validate_host(&doc.to_string())
-            .ok()
-            .expect("invalid migrated host");
+        let old = parse_source(&text).unwrap_or_else(|_| panic!("expected 0.5 host snapshot"));
+        let doc = convert(&text).unwrap_or_else(|_| panic!("host migration failed"));
+        let (settings, hosts) =
+            validate_host(&doc.to_string()).unwrap_or_else(|_| panic!("invalid migrated host"));
         let relays = old["servers"].as_array_of_tables().unwrap();
         assert_eq!(hosts.relays.len(), relays.len());
         assert_eq!(Some(settings.autostart), old["autostart"].as_bool());

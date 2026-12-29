@@ -16,6 +16,7 @@ mod legacy;
 mod relays;
 mod storage;
 pub mod timestamp;
+pub mod visits;
 pub use relays::Relay;
 
 use std::env;

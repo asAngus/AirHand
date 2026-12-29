@@ -510,6 +510,7 @@ impl Remote {
         let info = &connection.info;
         let sid = info.sid;
         let target = &mut self.launch.device;
+        launch::initial_modifiers(target, &info.host_os, cfg!(target_os = "macos"));
         let save = self.workspace.update(cx, |state, cx| {
             let (device, session) = (target.clone(), info.clone());
             state.edit(cx, move |p| workspace::remember(p, &device, &session))

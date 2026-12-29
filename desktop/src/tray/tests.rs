@@ -62,6 +62,9 @@ fn only_a_live_host_can_offer_its_code_and_controllers() {
     st.host.controllers.push(Controller {
         relay: server.into(),
         session_id: 1,
+        os: String::new(),
+        used_pairing: false,
+        admitted_ms: 0,
         peer: Peer {
             name: "guest".into(),
             ip: [127, 0, 0, 1].into(),

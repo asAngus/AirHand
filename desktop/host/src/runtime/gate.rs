@@ -43,15 +43,30 @@ impl PairingStore for ConfigStore {
             warn!("can't save the pairing state: {e:#}");
         }
         self.unsaved.store(result.is_err(), Ordering::Release);
-        publish(&self.hub, &self.server, state, result.is_err());
+    }
+
+    fn display(&self, state: &PairingState, temporary: Option<&str>) {
+        publish(
+            &self.hub,
+            &self.server,
+            state,
+            temporary,
+            self.unsaved.load(Ordering::Acquire),
+        );
     }
 }
 
-fn publish(hub: &StatusHub, server: &str, state: &PairingState, unsaved: bool) {
-    let pairing = Some(state.code.clone());
+fn publish(
+    hub: &StatusHub,
+    server: &str,
+    state: &PairingState,
+    temporary: Option<&str>,
+    unsaved: bool,
+) {
+    let pairing = Some(temporary.unwrap_or(&state.code).to_owned());
     let (locked, paired) = (state.locked, state.paired.len());
     hub.send_if_modified(|s| {
-        let (code, paused, count, dirty) = if server == airhand_link::lan::NAMESPACE {
+        let (code, paused, count, dirty, one_time) = if server == airhand_link::lan::NAMESPACE {
             let lan = &mut s.host.lan;
             if !lan.settings.enabled {
                 return false;
@@ -61,6 +76,7 @@ fn publish(hub: &StatusHub, server: &str, state: &PairingState, unsaved: bool) {
                 &mut lan.pairing_locked,
                 &mut lan.paired,
                 &mut lan.pairing_unsaved,
+                &mut lan.pairing_temporary,
             )
         } else if let Some(r) = s
             .host
@@ -73,12 +89,15 @@ fn publish(hub: &StatusHub, server: &str, state: &PairingState, unsaved: bool) {
                 &mut r.pairing_locked,
                 &mut r.paired,
                 &mut r.pairing_unsaved,
+                &mut r.pairing_temporary,
             )
         } else {
             return false;
         };
         let changed =
             *code != pairing || *paused != locked || *count != paired || *dirty != unsaved;
+        let changed = changed || *one_time != temporary.is_some();
+        *one_time = temporary.is_some();
         *dirty = unsaved;
         *code = pairing;
         *paused = locked;
@@ -132,12 +151,15 @@ impl DesktopGate {
     }
 
     pub(super) fn publish(&self) {
-        publish(
-            &self.hub,
-            &self.server,
-            &self.pairing.state(),
-            self.needs_save(),
-        );
+        self.pairing.publish();
+    }
+
+    pub(super) fn temporary_pairing(&self, enabled: bool) {
+        self.pairing.set_temporary(enabled);
+    }
+
+    pub(super) fn expire_temporary(&self) {
+        self.pairing.expire_temporary();
     }
 
     pub(super) fn needs_save(&self) -> bool {
@@ -210,6 +232,11 @@ impl DesktopGate {
             s.host.controllers.push(crate::status::Controller {
                 relay: self.server.clone(),
                 session_id,
+                os: a.os.clone(),
+                used_pairing: matches!(a.admission, airhand_link::secure::Admission::Paired),
+                admitted_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |time| time.as_millis() as i64),
                 peer: airhand_proto::signal::Peer {
                     name: a.name.clone(),
                     ip,
@@ -268,6 +295,36 @@ mod tests {
         };
         hub.send_modify(|s| s.host.relays.push(crate::status::RelayStatus::new(relay)));
         DesktopGate::load(hub.clone(), server.to_owned(), Default::default())
+    }
+
+    #[test]
+    fn temporary_pairing_publishes_only_the_active_code_and_never_saves_the_guest() {
+        let text =
+            "autostart = false\n[[relays]]\nserver = 'a:4433'\nfingerprint = ''\nenabled = true\n";
+        config::tests::with_file(text, |_| {
+            let hub = crate::status::new_hub();
+            let gate = gate(&hub, "a:4433");
+            let original = gate.pairing.state();
+            gate.temporary_pairing(true);
+            let guest = *Identity::generate().public();
+            let attempt = gate.begin_pairing().unwrap();
+            assert_ne!(attempt.code(), original.code);
+            gate.pairing.persist();
+            {
+                let view = hub.borrow();
+                let relay = &view.host.relays[0];
+                assert!(relay.pairing_temporary);
+                assert_eq!(relay.pairing.as_deref(), Some(attempt.code()));
+            }
+            assert_eq!(config::tests::saved().remove(0).security.pairing, original);
+            assert!(attempt.complete(guest, "guest"));
+            assert!(!gate.is_known(&guest));
+            assert_eq!(config::tests::saved().remove(0).security.pairing, original);
+            let view = hub.borrow();
+            let relay = &view.host.relays[0];
+            assert!(!relay.pairing_temporary);
+            assert_eq!(relay.pairing.as_deref(), Some(original.code.as_str()));
+        });
     }
 
     #[test]

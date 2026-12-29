@@ -31,7 +31,9 @@ impl Field {
         Some(match action {
             Action::StartService => Self::Service,
             Action::NewCode { server } => Self::Code(server.clone()),
-            Action::NewPairing { server } => Self::Pairing(server.clone()),
+            Action::NewPairing { server } | Action::TemporaryPairing { server, .. } => {
+                Self::Pairing(server.clone())
+            }
             Action::ForgetPaired { server } => Self::Paired(server.clone()),
             Action::SetViewOnly { .. } => Self::View,
             Action::SetLockOnEnd { .. } => Self::Lock,
@@ -64,7 +66,9 @@ impl Field {
                     || a.server != b.server
                     || a.code != b.code
                     || (matches!(self, Self::Pairing(_))
-                        && (a.pairing != b.pairing || a.pairing_locked != b.pairing_locked))
+                        && (a.pairing != b.pairing
+                            || a.pairing_locked != b.pairing_locked
+                            || a.pairing_temporary != b.pairing_temporary))
                     || (matches!(self, Self::Paired(_)) && a.paired != b.paired)
             }
             Self::View => before.view_only != after.view_only,
@@ -111,11 +115,15 @@ impl Target {
         Some(match action {
             Action::NewCode { server }
             | Action::NewPairing { server }
+            | Action::TemporaryPairing { server, .. }
             | Action::ForgetPaired { server } => {
                 let relay = view.relay(server)?;
                 if !relay.ready()
                     || (matches!(action, Action::NewCode { .. }) && relay.code.is_none())
                     || (matches!(action, Action::ForgetPaired { .. }) && relay.paired == 0)
+                    || (matches!(action, Action::NewPairing { .. }) && relay.pairing_temporary)
+                    || matches!(action, Action::TemporaryPairing { enabled, .. }
+                        if relay.pairing.is_none() || *enabled == relay.pairing_temporary)
                 {
                     return None;
                 }
@@ -560,6 +568,30 @@ mod tests {
             app.host.relays.push(relay);
         }
         app
+    }
+
+    #[test]
+    fn temporary_pairing_requires_a_current_unlocked_code_and_cannot_toggle_twice() {
+        let mut app = state();
+        let start = Action::TemporaryPairing {
+            server: A.into(),
+            enabled: true,
+        };
+        let cancel = Action::TemporaryPairing {
+            server: A.into(),
+            enabled: false,
+        };
+        let before = HostView::of(&app);
+        assert!(Target::of(&start, &before).is_some());
+        assert!(Target::of(&cancel, &before).is_none());
+        app.host.relays[0].pairing_temporary = true;
+        let active = HostView::of(&app);
+        assert!(Field::of(&start).unwrap().changed(&before, &active));
+        assert!(Target::of(&start, &active).is_none());
+        assert!(Target::of(&cancel, &active).is_some());
+        app.host.relays[0].pairing_temporary = false;
+        app.host.relays[0].pairing_locked = true;
+        assert!(Target::of(&start, &HostView::of(&app)).is_none());
     }
 
     #[test]

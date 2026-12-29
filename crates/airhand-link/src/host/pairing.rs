@@ -11,6 +11,7 @@
 //! * 更换控制码时配对码也换一个、配对过的控制端全部忘掉（[`Pairing::reset`]）。
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use airhand_proto::handshake::PublicKey;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,10 @@ pub trait PairingStore: Send + Sync + 'static {
     /// 配对状态变了：保存下来，刷新界面。在配对状态的锁里调用，保存的顺序和变化的顺序一致；
     /// 不要在这里回头调用 [`Pairing`]。保存失败也不能撤销本次运行里的授权变更。
     fn changed(&self, state: &PairingState);
+
+    /// Local UI only. The temporary code must never enter the persisted state.
+    /// Like changed(), this runs under the pairing lock.
+    fn display(&self, _state: &PairingState, _temporary: Option<&str>) {}
 }
 
 pub struct Pairing {
@@ -60,8 +65,31 @@ pub struct Pairing {
     store: Box<dyn PairingStore>,
 }
 
+const TEMPORARY_TTL: Duration = Duration::from_secs(5 * 60);
+
+struct Temporary {
+    code: String,
+    started: Instant,
+    wall: SystemTime,
+}
+
+impl Temporary {
+    fn expired(&self) -> bool {
+        // Also count time asleep on platforms that suspend the monotonic clock.
+        self.started.elapsed() >= TEMPORARY_TTL
+            || !self
+                .wall
+                .elapsed()
+                .is_ok_and(|elapsed| elapsed < TEMPORARY_TTL)
+    }
+}
+
 struct Inner {
     saved: PairingState,
+    // A mode change invalidates submissions but does not release reserved
+    // attempts or reset the failure budget as a permanent rotation would.
+    temporary: Option<Temporary>,
+    revision: u64,
     /// 未成功几次（配对成功、换配对码时清零；不保存：重启之后从零数，但暂停是保存的）
     failures: u32,
     /// 在途的尝试
@@ -73,6 +101,15 @@ struct Inner {
 /// 新的配对码：[`airhand_proto::PAIRING_DIGITS`] 位随机数字
 fn new_code() -> String {
     format!("{:06}", rand::random_range(0..1_000_000u32))
+}
+
+fn rotated_code(st: &Inner) -> String {
+    loop {
+        let code = new_code();
+        if code != st.saved.code && !st.temporary.as_ref().is_some_and(|t| t.code == code) {
+            return code;
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -118,6 +155,8 @@ impl Pairing {
                     locked: locked && !fresh,
                     paired,
                 },
+                temporary: None,
+                revision: 0,
                 failures: 0,
                 pending: 0,
                 generation: 0,
@@ -126,7 +165,7 @@ impl Pairing {
         };
         if fresh {
             let st = pairing.lock();
-            pairing.store.changed(&st.saved);
+            pairing.save(&st);
         }
         pairing
     }
@@ -143,19 +182,80 @@ impl Pairing {
     /// Serialize a retry with live edits. Never write a queued copy of an
     /// earlier list after an intervening revocation.
     pub fn persist(&self) {
-        let state = self.lock();
-        self.store.changed(&state.saved);
+        let mut st = self.lock();
+        self.expire(&mut st);
+        self.save(&st);
+    }
+
+    fn save(&self, st: &Inner) {
+        self.store.changed(&st.saved);
+        self.show(st);
+    }
+
+    fn show(&self, st: &Inner) {
+        self.store
+            .display(&st.saved, st.temporary.as_ref().map(|t| t.code.as_str()));
+    }
+
+    pub fn publish(&self) {
+        let mut st = self.lock();
+        self.expire(&mut st);
+        self.show(&st);
+    }
+
+    fn clear_temporary(&self, st: &mut Inner) {
+        if st.temporary.take().is_some() {
+            st.revision += 1;
+            self.show(st);
+        }
+    }
+
+    fn expire(&self, st: &mut Inner) {
+        if st.temporary.as_ref().is_some_and(Temporary::expired) {
+            self.clear_temporary(st);
+        }
+    }
+
+    /// Refresh idle UI without blocking other registrations on a disk write.
+    /// begin and complete always enforce the deadline themselves.
+    pub fn expire_temporary(&self) {
+        if let Ok(mut st) = self.state.try_lock() {
+            self.expire(&mut st);
+        }
+    }
+
+    /// Temporarily replace the code for new controllers only. Neither
+    /// repeated requests nor cancellation can reset a lockout or a guess.
+    pub fn set_temporary(&self, enabled: bool) {
+        let mut st = self.lock();
+        self.expire(&mut st);
+        if !enabled {
+            self.clear_temporary(&mut st);
+        } else if !st.saved.locked && st.temporary.is_none() {
+            let mut code = new_code();
+            while code == st.saved.code {
+                code = new_code();
+            }
+            st.temporary = Some(Temporary {
+                code,
+                started: Instant::now(),
+                wall: SystemTime::now(),
+            });
+            st.revision += 1;
+            self.show(&st);
+        }
     }
 
     /// 本机用户换一个配对码：暂停的配对也随之恢复，之前开始的配对作废。配对过的控制端不受影响
     pub fn new_code(&self) {
         let mut st = self.lock();
-        st.saved.code = new_code();
+        st.saved.code = rotated_code(&st);
+        st.temporary = None;
         st.saved.locked = false;
         st.failures = 0;
         st.pending = 0;
         st.generation += 1;
-        self.store.changed(&st.saved);
+        self.save(&st);
         info!("new pairing code");
     }
 
@@ -163,10 +263,10 @@ impl Pairing {
     pub fn forget(&self) {
         let mut st = self.lock();
         st.saved.paired.clear();
-        // 已经拿到旧授权、尚未提交的配对不能在清空之后重新加入
-        st.pending = 0;
-        st.generation += 1;
-        self.store.changed(&st.saved);
+        // Invalidate in-flight attempts without refunding the failure budget.
+        st.temporary = None;
+        st.revision += 1;
+        self.save(&st);
         info!("forgot all paired controllers");
     }
 
@@ -174,28 +274,35 @@ impl Pairing {
     pub fn reset(&self) {
         let mut st = self.lock();
         st.saved = PairingState {
-            code: new_code(),
+            code: rotated_code(&st),
             locked: false,
             paired: Vec::new(),
         };
+        st.temporary = None;
         st.failures = 0;
         st.pending = 0;
         st.generation += 1;
-        self.store.changed(&st.saved);
+        self.save(&st);
         info!("new pairing code, forgot all paired controllers");
     }
 
     /// 原子地占一个配对名额；暂停了、预算用完了为 `None`（见 [`crate::secure::Gate::begin_pairing`]）
     pub fn begin(&self) -> Option<Box<dyn PairingAttempt + '_>> {
         let mut st = self.lock();
+        self.expire(&mut st);
         if st.saved.locked || st.failures + st.pending >= MAX_FAILURES {
             return None;
         }
         st.pending += 1;
         Some(Box::new(Attempt {
             pairing: self,
-            code: st.saved.code.clone(),
+            code: st
+                .temporary
+                .as_ref()
+                .map_or(&st.saved.code, |t| &t.code)
+                .clone(),
             generation: st.generation,
+            revision: st.revision,
             completed: false,
         }))
     }
@@ -216,6 +323,7 @@ struct Attempt<'a> {
     pairing: &'a Pairing,
     code: String,
     generation: u64,
+    revision: u64,
     completed: bool,
 }
 
@@ -226,11 +334,18 @@ impl PairingAttempt for Attempt<'_> {
 
     fn complete(mut self: Box<Self>, key: PublicKey, name: &str) -> bool {
         let mut st = self.pairing.lock();
-        if st.generation != self.generation || st.saved.locked {
+        self.pairing.expire(&mut st);
+        if st.generation != self.generation || st.revision != self.revision || st.saved.locked {
             return false;
         }
         st.pending -= 1;
         self.completed = true;
+        if st.temporary.is_some() {
+            // Authorize only this successful handshake. No remembered key,
+            // no change to existing pairings, no reset of previous failures.
+            self.pairing.clear_temporary(&mut st);
+            return true;
+        }
         let k = hex(&key);
         let paired = &mut st.saved.paired;
         paired.retain(|p| p.key != k);
@@ -242,7 +357,7 @@ impl PairingAttempt for Attempt<'_> {
         let extra = paired.len().saturating_sub(MAX_PAIRED);
         paired.drain(..extra);
         st.failures = 0;
-        self.pairing.store.changed(&st.saved);
+        self.pairing.save(&st);
         true
     }
 }
@@ -261,7 +376,8 @@ impl Drop for Attempt<'_> {
         warn!(failures = st.failures, "a pairing attempt did not complete");
         if st.failures >= MAX_FAILURES && !st.saved.locked {
             st.saved.locked = true;
-            self.pairing.store.changed(&st.saved);
+            st.temporary = None;
+            self.pairing.save(&st);
         }
     }
 }
@@ -400,5 +516,143 @@ mod tests {
         }
         assert_eq!(p.state().paired.len(), MAX_PAIRED);
         assert!(!p.is_known(&first));
+    }
+
+    #[test]
+    fn temporary_code_is_single_use_and_never_persisted() {
+        let saved = Saved::default();
+        let p = Pairing::new(None, saved.clone());
+        let known = key();
+        assert!(p.begin().unwrap().complete(known, "known"));
+        let permanent = p.state();
+        let before = p.begin().unwrap();
+        p.set_temporary(true);
+        assert!(!before.complete(key(), "stale"));
+        assert!(p.is_known(&known));
+        let first = p.begin().unwrap();
+        let other = p.begin().unwrap();
+        assert_ne!(first.code(), permanent.code);
+        assert_eq!(first.code(), other.code());
+        p.persist();
+        assert_eq!(saved.last(), permanent);
+        let guest = key();
+        assert!(first.complete(guest, "guest"));
+        assert!(!other.complete(guest, "replay"));
+        assert!(!p.is_known(&guest));
+        assert!(p.is_known(&known));
+        assert_eq!(p.state(), permanent);
+        assert_eq!(p.begin().unwrap().code(), permanent.code);
+        assert_eq!(saved.last(), permanent);
+    }
+
+    #[test]
+    fn cancellation_and_expiry_revoke_pending_attempts() {
+        for cancel in [true, false] {
+            let p = Pairing::new(None, Saved::default());
+            let normal = p.state();
+            p.set_temporary(true);
+            let attempt = p.begin().unwrap();
+            if cancel {
+                p.set_temporary(false);
+            } else {
+                p.lock().temporary.as_mut().unwrap().started = Instant::now() - TEMPORARY_TTL;
+            }
+            assert!(!attempt.complete(key(), "stale"));
+            assert_eq!(p.begin().unwrap().code(), normal.code);
+            p.set_temporary(true);
+            p.lock().temporary.as_mut().unwrap().wall = SystemTime::now() - TEMPORARY_TTL;
+            p.expire_temporary();
+            assert!(p.lock().temporary.is_none());
+        }
+    }
+
+    #[test]
+    fn temporary_mode_never_refunds_failures_or_bypasses_a_pause() {
+        let saved = Saved::default();
+        let p = Pairing::new(None, saved.clone());
+        let original = p.state().code;
+        for _ in 1..MAX_FAILURES {
+            drop(p.begin().unwrap());
+            p.set_temporary(true);
+            p.set_temporary(false);
+        }
+        p.set_temporary(true);
+        assert!(p.begin().unwrap().complete(key(), "guest"));
+        let last = p.begin().unwrap();
+        p.set_temporary(true);
+        assert!(p.begin().is_none());
+        drop(last);
+        assert!(saved.last().locked);
+        assert_eq!(saved.last().code, original);
+        assert!(p.lock().temporary.is_none());
+        p.set_temporary(true);
+        assert!(p.begin().is_none());
+        assert!(p.lock().temporary.is_none());
+        p.new_code();
+        assert!(p.begin().is_some());
+    }
+
+    #[tokio::test]
+    async fn guest_handshake_cannot_reconnect_with_a_saved_host_key_or_reuse_the_code() {
+        use crate::secure::{
+            Gate, InitiatorParams, ResponderParams, controller_intro, initiate, respond,
+        };
+
+        struct Host(Identity, Pairing);
+        impl Gate for Host {
+            fn identity(&self) -> Identity {
+                self.0.clone()
+            }
+            fn begin_pairing(&self) -> Option<Box<dyn PairingAttempt + '_>> {
+                self.1.begin()
+            }
+            fn is_known(&self, key: &PublicKey) -> bool {
+                self.1.is_known(key)
+            }
+        }
+
+        async fn connect(host: &Host, guest: &Identity, pairing: Option<&str>) -> bool {
+            let intro = controller_intro("guest", "test", Default::default(), false, vec![], false);
+            let (initiator, init) = initiate(InitiatorParams {
+                code: 123456,
+                me: guest,
+                host_key: Some(*host.0.public()),
+                pairing,
+                intro: &intro,
+            })
+            .unwrap();
+            let (a, b) = tokio::io::duplex(65536);
+            let (mut ar, mut aw) = tokio::io::split(a);
+            let (br, mut bw) = tokio::io::split(b);
+            let (controller, receiver) = tokio::join!(
+                async move { initiator.finish(&mut ar, &mut aw).await },
+                async move {
+                    respond(
+                        &init,
+                        &mut bw,
+                        async { Ok(br) },
+                        ResponderParams {
+                            code: 123456,
+                            gate: host,
+                        },
+                    )
+                    .await
+                },
+            );
+            assert_eq!(controller.is_ok(), receiver.is_ok());
+            controller.is_ok()
+        }
+
+        let host = Host(Identity::generate(), Pairing::new(None, Saved::default()));
+        let regular = host.1.state().code;
+        let guest = Identity::generate();
+        host.1.set_temporary(true);
+        let code = host.1.lock().temporary.as_ref().unwrap().code.clone();
+        assert!(connect(&host, &guest, Some(&code)).await);
+        assert!(!host.is_known(guest.public()));
+        assert!(!connect(&host, &guest, None).await);
+        assert!(!connect(&host, &guest, Some(&code)).await);
+        assert!(connect(&host, &guest, Some(&regular)).await);
+        assert!(host.is_known(guest.public()));
     }
 }

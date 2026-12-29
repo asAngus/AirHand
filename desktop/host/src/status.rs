@@ -123,6 +123,7 @@ pub struct RelayStatus {
     pub pairing: Option<String>,
     /// 有人多次输错配对码，配对暂停了：本机用户换一个配对码才恢复
     pub pairing_locked: bool,
+    pub pairing_temporary: bool,
     /// 配对过的控制端有几个
     pub paired: usize,
     pub pairing_unsaved: bool,
@@ -136,6 +137,7 @@ impl RelayStatus {
             code: None,
             pairing: None,
             pairing_locked: false,
+            pairing_temporary: false,
             paired: 0,
             pairing_unsaved: false,
         }
@@ -173,6 +175,7 @@ pub struct LanStatus {
     pub addresses: Vec<SocketAddr>,
     pub pairing: Option<String>,
     pub pairing_locked: bool,
+    pub pairing_temporary: bool,
     pub paired: usize,
     pub pairing_unsaved: bool,
 }
@@ -191,6 +194,7 @@ impl LanStatus {
             addresses: Vec::new(),
             pairing: None,
             pairing_locked: false,
+            pairing_temporary: false,
             paired: 0,
             pairing_unsaved: false,
         }
@@ -264,6 +268,13 @@ pub struct Controller {
     pub relay: String,
     pub session_id: u64,
     pub peer: Peer,
+    /// Local tray metadata only. Older services omit these fields.
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub used_pairing: bool,
+    #[serde(default)]
+    pub admitted_ms: i64,
     /// 端到端握手之后才有：安全码（控制端显示的是同一个，见 `airhand_proto::handshake`）
     pub safety: Option<String>,
     /// 开的是远程终端（不看画面，见 `runtime::terminal`）
@@ -317,6 +328,7 @@ pub struct RelayView {
     pub code: Option<String>,
     pub pairing: Option<String>,
     pub pairing_locked: bool,
+    pub pairing_temporary: bool,
     pub paired: usize,
     pub pairing_unsaved: bool,
 }
@@ -329,6 +341,7 @@ impl RelayView {
             code: r.control_code().map(|c| format!("{c:06}")),
             pairing: r.pairing_code().map(str::to_owned),
             pairing_locked: r.pairing_locked,
+            pairing_temporary: r.pairing_temporary,
             paired: r.paired,
             pairing_unsaved: r.pairing_unsaved,
         }
@@ -341,6 +354,7 @@ impl RelayView {
             code: None,
             pairing: lan.pairing_code().map(str::to_owned),
             pairing_locked: lan.pairing_locked,
+            pairing_temporary: lan.pairing_temporary,
             paired: lan.paired,
             pairing_unsaved: lan.pairing_unsaved,
         }
@@ -645,6 +659,9 @@ mod tests {
         st.host.controllers.push(Controller {
             relay: NAMESPACE.to_owned(),
             session_id: 42,
+            os: String::new(),
+            used_pairing: false,
+            admitted_ms: 0,
             peer: Peer {
                 name: "guest".into(),
                 ip: [192, 168, 1, 3].into(),
@@ -788,6 +805,9 @@ mod tests {
             controllers: vec![Controller {
                 relay: B.to_owned(),
                 session_id: 7,
+                os: String::new(),
+                used_pairing: false,
+                admitted_ms: 0,
                 peer: Peer {
                     name: "guest".into(),
                     ip: [127, 0, 0, 1].into(),

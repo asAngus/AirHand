@@ -50,7 +50,7 @@ pub(super) fn location(paths: &airhand_paths::DesktopPaths) -> Option<PathBuf> {
     }
 }
 
-pub(super) fn import(state: &mut State, path: &Path) -> Result<()> {
+pub(super) fn document(path: &Path) -> Result<DocumentMut> {
     let parent = path.parent().context("missing configuration directory")?;
     let meta = parent.symlink_metadata()?;
     ensure!(
@@ -75,6 +75,11 @@ pub(super) fn import(state: &mut State, path: &Path) -> Result<()> {
     let doc: DocumentMut = std::str::from_utf8(&raw)?
         .parse()
         .map_err(|_| anyhow!("invalid legacy config"))?;
+    Ok(doc)
+}
+
+pub(super) fn import(state: &mut State, path: &Path) -> Result<()> {
+    let doc = document(path)?;
     let primary = address(
         text(doc.as_table(), "server")?
             .filter(|s| !s.is_empty())

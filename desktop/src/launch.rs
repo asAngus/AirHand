@@ -265,6 +265,21 @@ pub fn check_session(device: &Device, info: &SessionInfo) -> Result<(), Problem>
     Ok(())
 }
 
+/// Preserve explicit false as well as true on every saved or imported device.
+pub(super) fn initial_modifiers(device: &mut Device, host_os: &str, mac_controller: bool) {
+    if mac_controller
+        && device.host_key.is_none()
+        && device.last_used == 0
+        && device.os.is_empty()
+        && matches!(
+            device_platform(host_os),
+            Some(Platform::Windows | Platform::Linux)
+        )
+    {
+        device.swap_ctrl_command = true;
+    }
+}
+
 pub fn remember_device(
     list: &[Device],
     device: &Device,
@@ -291,6 +306,24 @@ mod tests {
     use super::*;
     use crate::video_quality::{QualityEdit, fallback};
     use airhand_proto::session::Codec;
+
+    #[test]
+    fn only_a_new_mac_to_windows_or_linux_session_defaults_to_swap() {
+        for (mac, os, swap) in [
+            (true, "Windows 11", true),
+            (true, "Ubuntu 24.04", true),
+            (true, "macOS", false),
+            (false, "Windows", false),
+            (true, "Android", false),
+        ] {
+            let mut new = Device::default();
+            initial_modifiers(&mut new, os, mac);
+            assert_eq!(new.swap_ctrl_command, swap);
+        }
+        let mut paired = launch().device;
+        initial_modifiers(&mut paired, "Windows", true);
+        assert!(!paired.swap_ctrl_command);
+    }
 
     fn launch() -> SessionLaunch {
         SessionLaunch {

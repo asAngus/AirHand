@@ -30,6 +30,7 @@ pub(super) fn same_codes(before: Option<&RelayView>, after: Option<&RelayView>) 
         && a.code == b.code
         && a.pairing == b.pairing
         && a.pairing_locked == b.pairing_locked
+        && a.pairing_temporary == b.pairing_temporary
 }
 
 fn id(name: &str, server: &str) -> SharedString {
@@ -144,6 +145,7 @@ impl Local {
 
     pub(super) fn code_row(&self, relay: &RelayView, kind: Code, cx: &mut Context<Self>) -> Div {
         let server = relay.choice.namespace();
+        let temporary = kind == Code::Pairing && relay.pairing_temporary;
         let (title, copy_id, copy_label, change_id, change_label, field, action) = match kind {
             Code::Control => (
                 tr("控制码", "Control code"),
@@ -157,7 +159,11 @@ impl Local {
                 },
             ),
             Code::Pairing => (
-                tr("配对码", "Pairing code"),
+                if temporary {
+                    tr("一次性配对码", "One-time pairing code")
+                } else {
+                    tr("配对码", "Pairing code")
+                },
                 "copy-pairing",
                 tr("复制配对码", "Copy pairing code"),
                 "change-pairing",
@@ -228,22 +234,48 @@ impl Local {
                 })),
             );
         }
-        actions = actions.child(
-            self.button(
-                id(change_id, server),
-                if locked {
-                    tr("换码并恢复", "Reset and resume")
-                } else {
-                    tr("更换", "Change")
-                },
-                action,
-                cx,
-            )
-            .small()
-            .accessibility_label(change_label)
-            .tooltip(change_label)
-            .disabled(rotating || (kind == Code::Control && value.is_none())),
-        );
+        if !temporary {
+            actions = actions.child(
+                self.button(
+                    id(change_id, server),
+                    if locked {
+                        tr("换码并恢复", "Reset and resume")
+                    } else {
+                        tr("更换", "Change")
+                    },
+                    action,
+                    cx,
+                )
+                .small()
+                .accessibility_label(change_label)
+                .tooltip(change_label)
+                .disabled(rotating || (kind == Code::Control && value.is_none())),
+            );
+        }
+        if kind == Code::Pairing && !locked && (temporary || value.is_some()) {
+            let label = if temporary {
+                tr("取消临时码", "Cancel one-time code")
+            } else {
+                tr("生成一次性码", "Create one-time code")
+            };
+            actions = actions.child(
+                self.button(
+                    id("one-time-pairing", server),
+                    label,
+                    Action::TemporaryPairing {
+                        server: server.to_owned(),
+                        enabled: !temporary,
+                    },
+                    cx,
+                )
+                .small()
+                .disabled(rotating)
+                .tooltip(tr(
+                    "5 分钟内限用一次，临时替代常规配对码，不保存新设备授权。",
+                    "Replaces the regular code for one use within 5 minutes. No new device is remembered.",
+                )),
+            );
+        }
         column()
             .gap_2()
             .flex_1()
@@ -277,6 +309,12 @@ impl Local {
                     .child(label),
             )
             .child(actions.flex_wrap())
+            .when(temporary && !changing, |r| {
+                r.child(note(tr(
+                    "5 分钟内限用一次，不记住新设备。使用、取消或到期后恢复原码。",
+                    "Valid once for 5 minutes. No new device is remembered. The regular code returns after use, cancellation or expiry.",
+                )))
+            })
             .when(locked, |r| {
                 r.child(warning(tr(
                     "多次输入错误，配对已暂停。更换配对码后才能继续。",
@@ -335,8 +373,8 @@ impl Local {
             )));
         }
         cards = cards.child(note(tr(
-            "请让对方选择相同的服务器，首次连接需要配对码。请只将号码提供给信任的人，配对后对方可以直接连接本机。",
-            "Use the same relay on both devices. Share these codes only with someone you trust. The pairing code is needed the first time; paired devices can reconnect without asking.",
+            "请让对方选择相同的服务器，首次连接需要配对码。只向信任的人提供号码。使用常规配对码后，对方可再次直接连接。",
+            "Use the same relay on both devices. Share these codes only with someone you trust. A regular pairing code lets the device reconnect without asking.",
         )));
         for relay in &self.state.relays {
             let server = relay.choice.namespace();

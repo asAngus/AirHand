@@ -14,6 +14,8 @@ The same program is both the **host** (the device being controlled) and the **co
 
 Join the [Airhand Discord community](https://discord.gg/HJrPpkHB92) to share tips, ask questions or report issues.
 
+**Using the asAngus/AirHand Windows or macOS preview?** This fork includes a first-run import from 0.5. Keep the old data and read the [desktop migration and rollback guide](docs/desktop-upgrade.zh-CN.md) before replacing the app. The following note applies to upstream builds.
+
 > [!IMPORTANT]
 > **Before installing [Airhand 0.6](https://github.com/sqlpxc/airhand/releases), we recommend [backing up your data](docs/storage.md) and [uninstalling the previous version](docs/usage.md#uninstalling).** On Android and iOS, deleting the app also removes your settings, saved devices and control codes.
 >

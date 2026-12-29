@@ -514,7 +514,9 @@ impl Remote {
             }
             Edit::Swap => {
                 self.release();
-                self.launch.device.swap_ctrl_command = !self.launch.device.swap_ctrl_command;
+                let swap = !self.launch.device.swap_ctrl_command;
+                self.launch.device.swap_ctrl_command = swap;
+                self.save_device_option(move |d| d.swap_ctrl_command = swap, cx);
             }
             Edit::Reset if device => {
                 self.set_bindings(true, None, cx);
@@ -767,11 +769,11 @@ impl Remote {
                     cx,
                     "swap-ctrl",
                     if cfg!(target_os = "macos") || self.platform == Some(Platform::Mac) {
-                        tr("本次互换 Ctrl / ⌘", "Swap Ctrl / ⌘ this session")
+                        tr("互换 Ctrl / ⌘", "Swap Ctrl / ⌘")
                     } else if self.platform == Some(Platform::Linux) {
-                        tr("本次互换 Ctrl / Super", "Swap Ctrl / Super this session")
+                        tr("互换 Ctrl / Super", "Swap Ctrl / Super")
                     } else {
-                        tr("本次互换 Ctrl / Win", "Swap Ctrl / Win this session")
+                        tr("互换 Ctrl / Win", "Swap Ctrl / Win")
                     },
                     self.swap_modifiers(),
                 ),

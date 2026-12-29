@@ -25,6 +25,7 @@ pub enum RelayAction {
     Disconnect,
     NewCode,
     NewPairing,
+    TemporaryPairing { enabled: bool },
     ForgetPaired,
 }
 
@@ -328,6 +329,10 @@ impl Slot {
                     let _ = reg.commands.send(HostCmd::NewCode);
                 }
             }
+            RelayAction::TemporaryPairing { enabled } => {
+                let gate = reg.gate.clone();
+                let _ = tokio::task::spawn_blocking(move || gate.temporary_pairing(enabled)).await;
+            }
             RelayAction::NewPairing | RelayAction::ForgetPaired => {
                 let gate = reg.gate.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -381,8 +386,9 @@ async fn run(
         tokio::select! {
             _ = retry.tick() => {
                 for slot in slots.values_mut().chain(std::iter::once(&mut lan)) {
-                    if let Some(reg) = &mut slot.registration
-                        && reg.gate.needs_save()
+                    let Some(reg) = &mut slot.registration else { continue; };
+                    reg.gate.expire_temporary();
+                    if reg.gate.needs_save()
                         && reg.retry.as_ref().is_none_or(|task| task.is_finished())
                     {
                         // Do not block other registrations or queue duplicate retries.

@@ -56,6 +56,10 @@ pub enum Action {
     NewPairing {
         server: String,
     },
+    TemporaryPairing {
+        server: String,
+        enabled: bool,
+    },
     ForgetPaired {
         server: String,
     },
@@ -136,6 +140,9 @@ pub fn dispatch(h: &Hosting, hub: &StatusHub, action: Action) {
         Action::KickRelay { server } => relay_action(h, server, RelayAction::Disconnect),
         Action::NewCode { server } => relay_action(h, server, RelayAction::NewCode),
         Action::NewPairing { server } => relay_action(h, server, RelayAction::NewPairing),
+        Action::TemporaryPairing { server, enabled } => {
+            relay_action(h, server, RelayAction::TemporaryPairing { enabled })
+        }
         Action::ForgetPaired { server } => relay_action(h, server, RelayAction::ForgetPaired),
         Action::SetLockOnEnd { on } => match h {
             Hosting::InProcess(_) => configure(hub, move |hub| runtime::set_lock_on_end(hub, on)),

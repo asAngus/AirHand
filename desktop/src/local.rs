@@ -6,6 +6,7 @@ mod lan;
 mod privacy;
 mod settings;
 mod terminals;
+pub(crate) mod visits;
 #[cfg(windows)]
 mod windows;
 
@@ -44,6 +45,7 @@ enum Area {
     #[default]
     Sharing,
     Permissions,
+    Visits,
 }
 
 pub struct Local {
@@ -52,6 +54,8 @@ pub struct Local {
     state: HostView,
     lan: lan::Panel,
     _updates: Task<()>,
+    _history: Option<Task<()>>,
+    confirm_clear: bool,
     progress: HashMap<Field, Progress>,
     confirmation: Option<commands::Confirmation>,
     // Dropping these tasks cancels them, including any pending terminal read.
@@ -91,6 +95,8 @@ impl Local {
                 state,
                 lan: Default::default(),
                 _updates: watcher,
+                _history: visits::watch_history(cx),
+                confirm_clear: false,
                 progress: HashMap::new(),
                 confirmation: None,
                 reveal: None,
@@ -104,6 +110,7 @@ impl Local {
 
     /// Don't keep terminal contents or a revealed pairing code behind another page.
     pub fn conceal(&mut self) {
+        self.confirm_clear = false;
         self.reveal = None;
         self.copied = None;
         self.reader = None;
@@ -309,16 +316,20 @@ impl Render for Local {
             .gap_4()
             .child(self.header());
         if h.runtime != HostRuntime::Running {
-            return page.child(self.service(cx));
+            return page.child(self.service(cx)).child(self.visits(cx));
         }
         let access = self.access(cx);
         let mut tools = row().flex_wrap();
-        if access.is_some() || h.privacy_settings.is_some() {
+        if access.is_some() || h.privacy_settings.is_some() || self._history.is_some() {
             let mut tabs = capsule();
-            for (area, title) in [
-                (Area::Sharing, tr("共享与配对", "Sharing & pairing")),
-                (Area::Permissions, tr("访问与隐私", "Access & privacy")),
-            ] {
+            let mut areas = vec![(Area::Sharing, tr("共享与配对", "Sharing & pairing"))];
+            if access.is_some() || h.privacy_settings.is_some() {
+                areas.push((Area::Permissions, tr("访问与隐私", "Access & privacy")));
+            }
+            if self._history.is_some() {
+                areas.push((Area::Visits, tr("被连接历史", "Connections")));
+            }
+            for (area, title) in areas {
                 tabs = tabs.child(
                     segment(title, title, self.area == area).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -379,6 +390,7 @@ impl Render for Local {
                 pane
             }
             Area::Sharing => self.codes(cx),
+            Area::Visits => self.visits(cx),
         };
         page.child(appear(body, ("local-area", self.area as usize)))
     }

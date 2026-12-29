@@ -55,6 +55,9 @@ pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut 
     let tray = Rc::new(RefCell::new(None));
     if let Some(shell) = &shell {
         cx.set_global(shell.clone());
+        if !mode.isolated {
+            crate::local::visits::start(&shell.hub, cx);
+        }
         if mode.resident {
             // Subscribe before taking the snapshot, and release both watches
             // before constructing a native menu (which can dispatch events).

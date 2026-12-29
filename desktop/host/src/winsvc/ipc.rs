@@ -738,6 +738,27 @@ mod tests {
     }
 
     #[test]
+    fn temporary_pairing_uses_existing_scoped_relay_command_without_a_code() {
+        let message = ToAgent::Relay {
+            server: "home:4433".into(),
+            action: RelayAction::TemporaryPairing { enabled: true },
+        };
+        let encoded = serde_json::to_value(message).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "type": "relay", "server": "home:4433",
+                "action": {"temporaryPairing": {"enabled": true}}
+            })
+        );
+        assert!(
+            matches!(serde_json::from_value::<ToAgent>(encoded).unwrap(),
+            ToAgent::Relay { server, action: RelayAction::TemporaryPairing { enabled: true } }
+            if server == "home:4433")
+        );
+    }
+
+    #[test]
     fn agent_status_needs_current_relay_and_pairing_state() {
         let status = AgentStatus {
             host: HostStatus {

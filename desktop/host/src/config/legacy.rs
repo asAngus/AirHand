@@ -444,6 +444,50 @@ since = 2025-04-02T19:00:00Z
         )
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "set AIRHAND_TEST_LEGACY_COPY to an offline copy of the private 0.5 configuration"]
+    fn verify_local_host_copy() {
+        let path = std::env::var_os("AIRHAND_TEST_LEGACY_COPY").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let old = parse_source(&text)
+            .ok()
+            .expect("expected 0.5 host snapshot");
+        let doc = convert(&text).ok().expect("host migration failed");
+        let (settings, hosts) = validate_host(&doc.to_string())
+            .ok()
+            .expect("invalid migrated host");
+        let relays = old["servers"].as_array_of_tables().unwrap();
+        assert_eq!(hosts.relays.len(), relays.len());
+        assert_eq!(Some(settings.autostart), old["autostart"].as_bool());
+        assert!(!doc.contains_key("controller") && !doc.contains_key("device"));
+        for (entry, saved) in relays.iter().zip(&hosts.relays) {
+            let server = entry["server"].as_str().unwrap();
+            let code = old["codes"].get(server).unwrap_or_else(|| {
+                assert!(Some(server) == old["server"].as_str());
+                &old["code"]
+            });
+            let reclaimed = saved.code.expect("missing reclaim data");
+            assert!(server == saved.relay.choice.server);
+            assert!(Some(reclaimed.code as i64) == code["code"].as_integer());
+            assert!(STANDARD.encode(reclaimed.secret) == code["secret"].as_str().unwrap());
+            assert!(
+                Some(STANDARD.encode(saved.security.key.unwrap()).as_str())
+                    == old["host"]["key"].as_str()
+            );
+            assert!(
+                Some(STANDARD.encode(&saved.security.pairing.code).as_str())
+                    == old["host"]["pairing"].as_str()
+            );
+            assert!(Some(saved.security.pairing.locked) == old["host"]["pairing_locked"].as_bool());
+        }
+        assert!(std::fs::read_to_string(&path).unwrap() == text);
+        println!(
+            "Verified {} host relays with original codes and credentials",
+            hosts.relays.len()
+        );
+    }
+
     #[test]
     fn scopes_credentials_and_keeps_host_policy() {
         let doc = convert(&sample()).unwrap();

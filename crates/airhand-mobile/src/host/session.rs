@@ -176,6 +176,7 @@ impl Platform for Phone {
         {
             let info = sh.info.lock().unwrap();
             self.out.send(&HostMsg::Hello(HostHello {
+                file_drop: false,
                 hostname: info.hostname.clone(),
                 os: info.os.clone(),
                 version: info.version.clone(),
@@ -293,11 +294,12 @@ impl Platform for Phone {
             | Request::OrientExtension(_)
             | Request::PositionExtension(_)
             | Request::VirtualDisplay(_)
+            | Request::SetResolution { .. }
             | Request::VirtualLayout(_)
             | Request::HostMute(_)
             | Request::Annotate { .. } => {}
             // 手机开不了终端（Gate::terminal 默认不提供，终端会话进不来；终端的请求也不会到平台）
-            Request::Terminal(_) => {}
+            Request::Terminal(_) | Request::Tunnel(_) => {}
         }
         Ok(())
     }

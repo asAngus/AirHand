@@ -186,9 +186,18 @@ pub enum Request {
     OrientExtension(bool),
     PositionExtension(airhand_proto::handshake::ExtensionPosition),
     VirtualDisplay(airhand_proto::session::VirtualDisplaySettings),
+    /// 切换物理显示器的系统分辨率。平台必须核对 `generation` 和显示模式列表。
+    SetResolution {
+        display: u8,
+        width: u32,
+        height: u32,
+        generation: u32,
+        request: u32,
+    },
     VirtualLayout(Vec<airhand_proto::session::VirtualMonitor>),
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
+    Tunnel(airhand_proto::tunnel::TunnelRequest),
 }
 
 impl Request {
@@ -539,6 +548,9 @@ async fn drive<P: Platform>(
         out.send(&HostMsg::Bye(*kick.borrow_and_update()))?;
         return Ok(());
     }
+    // The same authenticated terminal admission is required for port forwarding.
+    let mut tunnels = super::tunnel::SessionTunnels::new(session_id, out.clone(),
+        admitted.mode == SessionMode::Terminal && terms.is_some());
     let desktop = matches!(admitted.mode, SessionMode::Desktop | SessionMode::ViewOnly);
     let mut view_only = admitted.mode == SessionMode::ViewOnly;
     incoming.set_acks(platform.acks());
@@ -626,6 +638,7 @@ async fn drive<P: Platform>(
                         Some(t) => t.handle(r).await,
                         None => super::terminal::unavailable(out, &r),
                     },
+                    Some(Request::Tunnel(r)) => tunnels.handle(r).await,
                     Some(req) => platform.request(req).await?,
                 }
             }
@@ -1008,6 +1021,13 @@ mod tests {
             ControllerMsg::OrientExtension { landscape: false },
             ControllerMsg::PositionExtension(airhand_proto::handshake::ExtensionPosition::Left),
             ControllerMsg::VirtualDisplay(Default::default()),
+            ControllerMsg::SetResolution {
+                display: 0,
+                width: 1920,
+                height: 1080,
+                generation: 1,
+                request: 1,
+            },
             ControllerMsg::VirtualLayout(vec![]),
             ControllerMsg::Mic { enabled: true },
             ControllerMsg::Camera { generation: 1 },

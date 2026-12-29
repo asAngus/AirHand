@@ -20,6 +20,13 @@ pub(crate) fn select_machine() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) fn is_machine(path: &Path) -> bool {
+    MACHINE
+        .get()
+        .is_some_and(|dir| Some(dir.as_path()) == path.parent())
+}
+
 pub fn select_directory(dir: &Path) -> Result<()> {
     ensure!(dir.is_absolute(), "host storage must be absolute");
     ensure!(

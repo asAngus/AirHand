@@ -290,7 +290,7 @@ struct Popout {
     focus: FocusHandle,
     input: LocalInput,
     sync_caps: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     shortcut_target: bool,
     cursor: cursor::Cursor,
     cursor_output: cursor::Output,
@@ -312,14 +312,14 @@ impl Popout {
         .detach();
         // GPUI dispatches focus listeners inside draw, before recording the
         // window for every accessed entity. Defer any read of Remote.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         cx.on_focus(&focus, w, |this, _, cx| {
             this.input.keyboard.resume_shortcuts();
             cx.notify();
         })
         .detach();
         cx.on_blur(&focus, w, |this, w, cx| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             this.input.keyboard.stop_lock();
             #[cfg(not(windows))]
             let _ = this;
@@ -363,7 +363,7 @@ impl Popout {
         let mut cursor_output = cursor::Output::System;
         let mut sync_caps = false;
         let mut stats = None;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut shortcut_target = false;
         if let Some(owner) = &owner {
             let remote = owner.read(cx);
@@ -371,7 +371,7 @@ impl Popout {
             cursor.follow(&remote.cursor);
             cursor_output = remote.cursor_output();
             sync_caps = controls::sync_caps(remote.launch.mode, remote.platform);
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 shortcut_target = remote.shortcut_target();
             }
@@ -391,7 +391,7 @@ impl Popout {
                     this.cursor_output = remote.cursor_output();
                     this.sync_caps = controls::sync_caps(remote.launch.mode, remote.platform);
                     let stats = remote.dock.stats;
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if this.shortcut_target != remote.shortcut_target() {
                         this.shortcut_target = remote.shortcut_target();
                         if !this.shortcut_target && this.input.keyboard.locked() {
@@ -448,7 +448,7 @@ impl Popout {
             focus,
             input: LocalInput::default(),
             sync_caps,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             shortcut_target,
             cursor,
             cursor_output,
@@ -517,11 +517,15 @@ impl Popout {
         let remote = owner.read(cx);
         // The toolbar label is cached, never the authorization to send.
         let allowed = self.mode == Mode::Control && self.source.mode(remote) == Some(Mode::Control);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.input.keyboard.locked()
             && (!allowed
                 || self.rect.is_none()
                 || !remote.shortcut_target()
+                || !crate::input::forward_system_keys(
+                    remote.launch.device.system_keys.as_deref(),
+                    w.is_fullscreen(),
+                )
                 || !self.input.keyboard.lock_active())
         {
             self.release(cx);
@@ -712,14 +716,24 @@ impl Render for Popout {
             self.input
                 .keyboard
                 .prime_caps(self.sync_caps.then(|| w.capslock().on));
-            #[cfg(windows)]
-            if self.shortcut_target {
+            #[cfg(any(windows, target_os = "macos"))]
+            if self.shortcut_target
+                && self.source.remote.upgrade().is_some_and(|r| {
+                    crate::input::forward_system_keys(
+                        r.read(cx).launch.device.system_keys.as_deref(),
+                        w.is_fullscreen(),
+                    )
+                })
+            {
                 self.input.keyboard.ensure_shortcuts(w, cx, |this, w, cx| {
                     this.send(Event::Shortcuts, w, cx);
                 });
+            } else if self.input.keyboard.locked() {
+                self.input.keyboard.stop_lock();
+                cx.defer_in(w, |this, _, cx| this.release(cx));
             }
         } else if self.input.keyboard.locked() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             self.input.keyboard.stop_lock();
             cx.defer_in(w, |this, _, cx| this.release(cx));
         }
@@ -747,7 +761,7 @@ impl Render for Popout {
             }))
             .on_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, w, cx| {
                 w.focus(&this.focus, cx);
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if e.button == MouseButton::Left
                     && this.rect.is_some_and(|r| r.contains(e.position))
                 {
@@ -803,7 +817,7 @@ impl Render for Popout {
                     && this.input.keyboard.locked()
                 {
                     this.release(cx);
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     this.input.keyboard.pause_shortcuts();
                     this.input.keyboard.consume(&e.keystroke);
                     cx.notify();
@@ -823,7 +837,7 @@ impl Render for Popout {
                 {
                     this.send(Event::KeyUp(&e.keystroke), w, cx);
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if this.shortcut_target && this.input.keyboard.ready_for_shortcuts() {
                     cx.notify();
                 }
@@ -831,7 +845,7 @@ impl Render for Popout {
             }))
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, w, cx| {
                 this.send(Event::Modifiers(e.modifiers), w, cx);
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if !e.modifiers.modified()
                     && this.shortcut_target
                     && this.input.keyboard.ready_for_shortcuts()

@@ -45,6 +45,7 @@ pub fn platform_command() -> Option<i32> {
         active: winsvc::is_agent,
         copied_files: winsvc::clip::copied_files,
         place: winsvc::clip::place,
+        download: winsvc::clip::download,
         withdraw: winsvc::clip::withdraw,
     });
     // Windows：安装包和服务管理器用的命令行（--install、--service、--agent……）

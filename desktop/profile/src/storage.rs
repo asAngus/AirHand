@@ -193,7 +193,7 @@ pub(super) fn read_backup(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     read_file(path, false)
 }
 
-fn read_file(path: &Path, _private: bool) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn read_file(path: &Path, _private: bool) -> Result<Zeroizing<Vec<u8>>> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file() && !is_link(&meta), "expected a regular file");
     ensure!(meta.len() <= MAX_BYTES as u64, "file too large");
@@ -259,14 +259,21 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub(super) fn open(dir: PathBuf) -> Result<(Self, State)> {
+    pub(super) fn open(dir: PathBuf, legacy: Option<&Path>) -> Result<(Self, State)> {
         let _guard = lock_directory(&dir)?;
         let path = dir.join(FILE_NAME);
         let state = if entry_exists(&path)? {
             State::read(&path)?
         } else {
             // First use must not clobber an external restore racing this write.
-            let state = State::new()?;
+            let mut state = State::new()?;
+            if let Some(old) = legacy
+                && entry_exists(old)?
+            {
+                crate::legacy::import(&mut state, old).map_err(|_| {
+                    anyhow!("cannot safely import AirHand 0.5 config.toml; original left intact")
+                })?;
+            }
             write_new(&path, &state.encode()?)?;
             state
         };

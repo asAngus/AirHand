@@ -5,10 +5,8 @@
 //!   装完再以登录的用户的身份打开托盘（见 `packaging/windows/installer.nsi`）。所以托盘只管启动安装包，之后被它关掉；
 //! * **macOS**：挂载下载的 dmg，把里面的 Airhand.app 复制到现在这个 App 的旁边，原子交换、保留原应用以便回滚，
 //!   退出之后由一个小脚本打开新的。在普通用户写不了的地方（例如标准账户的"应用程序"文件夹）换不了：
-//!   提示用管理员账户更新，或者手动下载。下载的文件没有"隔离"标记（不是浏览器下载的），新的 App 不会被
-//!   门禁（Gatekeeper）拦下；不过它是 ad-hoc 签名的，换了版本系统就不认之前给的"屏幕与系统录音""辅助功能"权限了，
-//!   要重新允许一次（和手动更新一样）。旧的权限记录在系统设置里还显示为打开、其实不管用，不删掉的话新版本加不进去，
-//!   所以退出之后、打开新的之前清除它们（`tccutil reset All <bundle ID>`，和卸载一样），新版本像第一次安装那样请求权限；
+//!   提示用管理员账户更新，或者手动下载。更新保留系统权限记录；临时签名的身份变化时可能需要用户重新授权。
+//!   只有明确卸载才会清理本应用的权限。
 //! * **Linux**：`pkexec apt-get install <deb>`（系统弹出输入管理员密码的对话框），装好后由小脚本等本进程退出再打开新的。
 //!   只在用 deb 装的（`/usr/bin/airhand`）上这样做。
 
@@ -565,7 +563,6 @@ mod windows {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::ffi::OsStr;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -719,16 +716,11 @@ mod macos {
         let stale = permissions_go_stale(app, &staged);
         exchange(app, &staged)?;
         info!(stale, rollback = %staged.display(), "replaced {}", app.display());
-        // 权限记录在本进程退出之后清：还在运行时清的话，正在录屏的被控端会被系统拦下、可能弹出请求权限的对话框。
-        // 这时新的 App 已经在原来的位置，系统按 bundle ID 找得到它（找不到就清不了，见 uninstall.rs）
-        let reset = if stale {
-            OsStr::new(crate::BUNDLE_ID)
-        } else {
-            OsStr::new("")
-        };
+        // A signature change can require user approval. It must never trigger
+        // an automatic permissions reset, including on manual updates.
         after_exit(
-            r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; [ -z "$3" ] || /usr/bin/tccutil reset All "$3"; exec /usr/bin/open "$2""#,
-            &[app.as_os_str(), reset],
+            r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2""#,
+            &[app.as_os_str()],
         )?;
         Ok(Done::Restart)
     }

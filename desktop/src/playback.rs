@@ -151,11 +151,14 @@ pub struct Picture {
 /// A notification owns the slot, not a full frame. Replacing a decoder also
 /// replaces its slot, even when a new monitor reuses the same stream number.
 #[derive(Default)]
-pub struct PictureSlot(Mutex<Option<Picture>>);
+pub struct PictureSlot {
+    picture: Mutex<Option<Picture>>,
+    preview: Mutex<Option<tokio::sync::oneshot::Sender<Frame>>>,
+}
 
 impl PictureSlot {
     fn post(self: &Arc<Self>, tx: &Updates, stream: u8, picture: Picture) -> bool {
-        let mut slot = self.0.lock().unwrap();
+        let mut slot = self.picture.lock().unwrap();
         if slot.replace(picture).is_none()
             && tx
                 .post(SessionUpdate::PictureReady(stream, self.clone()))
@@ -171,7 +174,7 @@ impl PictureSlot {
         if !Arc::ptr_eq(self, notification) {
             return None;
         }
-        self.0.lock().unwrap().take()
+        self.picture.lock().unwrap().take()
     }
 }
 
@@ -321,6 +324,13 @@ impl Surface {
         self.presenter.as_ref()?.sink().last_frame_gpu()
     }
 
+    /// Ask for a single frame. No continuous copies, GPU readbacks or file I/O on the decoder.
+    pub fn request_preview(&self) -> (Arc<PictureSlot>, tokio::sync::oneshot::Receiver<Frame>) {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *self.pending.preview.lock().unwrap() = Some(send);
+        (self.pending.clone(), receive)
+    }
+
     fn output(&self, stream: u8, tx: Updates) -> impl Fn(Frame) + Send + 'static + use<> {
         let sink = self.presenter.as_ref().map(|p| p.sink());
         #[cfg(not(windows))]
@@ -328,6 +338,13 @@ impl Surface {
         let pending = self.pending.clone();
         let last_native_size = std::cell::Cell::new(None);
         move |frame| {
+            if stream == 0
+                && let Ok(mut pending) = pending.preview.try_lock()
+                && let Some(send) = pending.take()
+                && !send.is_closed()
+            {
+                let _ = send.send(frame.preview());
+            }
             let (width, height) = (frame.width, frame.height);
             #[cfg(not(windows))]
             if sink.is_some() {
@@ -666,10 +683,8 @@ mod tests {
         assert!(rx.is_empty());
     }
 
-    #[test]
-    fn packets_and_recovery_are_routed_to_their_own_stream() {
-        let (media, Inbox { rx, .. }) = Media::channel(4);
-        let surface = || Surface {
+    fn test_surface() -> Surface {
+        Surface {
             presenter: None,
             #[cfg(windows)]
             layer: None,
@@ -677,8 +692,31 @@ mod tests {
             pending: Arc::default(),
             placed: None,
             glass: Glass::default(),
+        }
+    }
+
+    #[test]
+    fn snapshot_request_is_one_shot_and_never_consumes_the_presented_frame() {
+        let (tx, Inbox { rx, .. }) = Updates::channel(3);
+        let surface = test_surface();
+        let output = surface.output(0, tx);
+        let (slot, mut requested) = surface.request_preview();
+        output(Frame::from_rgba(2, 2, vec![19; 16]).unwrap());
+        output(Frame::from_rgba(2, 2, vec![77; 16]).unwrap());
+        let still = requested.try_recv().unwrap();
+        assert_eq!(still.snapshot_rgba().unwrap(), vec![19; 16]);
+        assert!(slot.preview.lock().unwrap().is_none());
+        assert!(!test_surface().owns(&slot));
+        let SessionUpdate::PictureReady(0, ready) = rx.try_recv().unwrap() else {
+            panic!()
         };
-        let (mut a, b) = (surface(), surface());
+        assert!(slot.take(&ready).unwrap().image.is_some());
+    }
+
+    #[test]
+    fn packets_and_recovery_are_routed_to_their_own_stream() {
+        let (media, Inbox { rx, .. }) = Media::channel(4);
+        let (mut a, b) = (test_surface(), test_surface());
         a.picture = Some(picture(1));
         assert!(a.place(Some([0, 0, 640, 480]), 0));
         assert!(a.picture.is_none());

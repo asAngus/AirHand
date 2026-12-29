@@ -10,6 +10,8 @@ airhand-link.workspace = true
 airhand-proto.workspace = true
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 png = "0.18"
+rand = "0.9"
+dirs = "7"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 tracing = "0.1"
 
@@ -43,7 +45,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std", "NSArray", "NSObject", "NSString", "NSURL",
 ] }
-rand = "0.9"
 
 [dev-dependencies]
 tempfile = "3"

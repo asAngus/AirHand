@@ -4,6 +4,8 @@
 // time and checked before use: if a macOS release changes them we report an error instead of crashing.
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -191,6 +193,69 @@ int ah_vd_set_mode(uint32_t display, uint32_t width, uint32_t height, uint32_t p
             }
             if (now) CGDisplayModeRelease(now);
         }
+        CFRelease(modes);
+        return error;
+    }
+}
+
+// Physical display resolution helpers. Sizes are the desktop's logical dimensions, matching the
+// resolution shown by macOS. Changes are temporary for this login session.
+int ah_resolution_current(uint32_t display, uint32_t *width, uint32_t *height) {
+    if (!CGDisplayIsActive(display) || CGDisplayIsInMirrorSet(display)) return 0;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (!mode) return 0;
+    *width = (uint32_t)CGDisplayModeGetWidth(mode);
+    *height = (uint32_t)CGDisplayModeGetHeight(mode);
+    CGDisplayModeRelease(mode);
+    return *width && *height;
+}
+
+size_t ah_resolution_modes(uint32_t display, uint32_t *sizes, size_t capacity) {
+    @autoreleasepool {
+        NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes : @YES};
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)options);
+        if (!modes) return 0;
+        size_t count = 0;
+        for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
+            CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            if (!CGDisplayModeIsUsableForDesktopGUI(mode)) continue;
+            uint32_t width = (uint32_t)CGDisplayModeGetWidth(mode);
+            uint32_t height = (uint32_t)CGDisplayModeGetHeight(mode);
+            if (!width || !height) continue;
+            int duplicate = 0;
+            for (size_t j = 0; j < count && j < capacity; j++) {
+                if (sizes[j * 2] == width && sizes[j * 2 + 1] == height) { duplicate = 1; break; }
+            }
+            if (duplicate) continue;
+            if (sizes && count < capacity) { sizes[count * 2] = width; sizes[count * 2 + 1] = height; }
+            count++;
+        }
+        CFRelease(modes);
+        return count;
+    }
+}
+
+int ah_resolution_set(uint32_t display, uint32_t width, uint32_t height) {
+    if (!CGDisplayIsActive(display) || CGDisplayIsInMirrorSet(display)) return kCGErrorInvalidOperation;
+    @autoreleasepool {
+        NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes : @YES};
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)options);
+        CGDisplayModeRef now = CGDisplayCopyDisplayMode(display);
+        if (!modes || !now) { if (modes) CFRelease(modes); if (now) CGDisplayModeRelease(now); return kCGErrorIllegalArgument; }
+        double currentScale = (double)CGDisplayModeGetPixelWidth(now) / MAX(1.0, (double)CGDisplayModeGetWidth(now));
+        double currentHz = CGDisplayModeGetRefreshRate(now);
+        CGDisplayModeRef best = NULL;
+        double bestScore = DBL_MAX;
+        for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
+            CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            if (!CGDisplayModeIsUsableForDesktopGUI(mode) || !has_points(mode, width, height)) continue;
+            double scale = (double)CGDisplayModeGetPixelWidth(mode) / MAX(1.0, (double)width);
+            double hz = CGDisplayModeGetRefreshRate(mode);
+            double score = fabs(scale - currentScale) * 1000.0 + fabs(hz - currentHz);
+            if (!best || score < bestScore) { best = mode; bestScore = score; }
+        }
+        CGError error = best ? configure_mode(display, best, kCGConfigureForSession) : kCGErrorIllegalArgument;
+        CGDisplayModeRelease(now);
         CFRelease(modes);
         return error;
     }

@@ -191,6 +191,7 @@ fn launch_overrides_use_their_own_address_and_never_replace_saved_pins() {
         Profile::open(
             dir.path().join("controller"),
             LoadOptions {
+                legacy: None,
                 server_override: Some(server),
                 fingerprint_override: fingerprint,
             },

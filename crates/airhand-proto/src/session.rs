@@ -284,6 +284,8 @@ pub enum HostMsg {
     /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(17)]
     Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermEvent>),
+    #[n(101)]
+    Tunnel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<crate::tunnel::TunnelEvent>),
     /// 独立扩展屏会话的状态。普通桌面不发。
     #[n(18)]
     Extension {
@@ -359,6 +361,23 @@ pub enum HostMsg {
     /// 普通桌面可主动创建一组虚拟屏。
     #[n(28)]
     VirtualLayout(#[n(0)] Option<VirtualLayoutStatus>),
+    /// 被控端当前可切换的物理显示模式。`generation` 随显示器布局变化，防止晚到的请求切错屏幕。
+    /// `request = 0` 是主动发布能力或撤回（空列表），非零是对应设置请求的结果。
+    #[n(102)]
+    DisplayModes {
+        #[n(0)]
+        display: u8,
+        #[n(1)]
+        current: (u32, u32),
+        #[n(2)]
+        modes: Vec<(u32, u32)>,
+        #[n(3)]
+        generation: u32,
+        #[n(4)]
+        request: u32,
+        #[n(5)]
+        failed: bool,
+    },
 }
 
 open_enum! {
@@ -686,6 +705,7 @@ impl HostMsg {
             | HostMsg::Mic { .. }
             | HostMsg::Camera { .. }
             | HostMsg::Annotation { .. }
+            | HostMsg::DisplayModes { .. }
             | HostMsg::Privacy { .. }
             | HostMsg::HostMute { .. }
             | HostMsg::ViewOnly { .. }
@@ -694,7 +714,7 @@ impl HostMsg {
             | HostMsg::Extension { .. }
             | HostMsg::Gamepad { .. }
             | HostMsg::Rumble { .. }
-            | HostMsg::Terminal(_) => SessionLane::Control,
+            | HostMsg::Terminal(_) | HostMsg::Tunnel(_) => SessionLane::Control,
         }
     }
 }
@@ -771,6 +791,15 @@ pub enum Notice {
     /// 会话开始时是这样就发一次（重启之前不会变）
     #[n(8)]
     WindowsToGo,
+    /// 仅普通桌面允许设备快照。无法确认的桌面、UAC、锁屏均为 false。
+    /// sign_in 只在服务确认用户尚未登录时为 true。旧端会跳过未知 Notice。
+    #[n(103)]
+    WindowsDesktop {
+        #[n(0)]
+        user_desktop: bool,
+        #[n(1)]
+        sign_in: bool,
+    },
 }
 
 open_enum! {
@@ -877,6 +906,9 @@ pub struct HostHello {
     /// 最多能同时发几路。终端会话为 0。
     #[n(9)]
     pub streams: u8,
+    /// Supports explicit file drops and confirms clipboard placement. Absent on older peers.
+    #[cbor(n(10), default, skip_if = "is_false")]
+    pub file_drop: bool,
 }
 
 impl HostHello {
@@ -1137,6 +1169,8 @@ pub enum ControllerMsg {
     /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(14)]
     Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermRequest>),
+    #[n(101)]
+    Tunnel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<crate::tunnel::TunnelRequest>),
     // 15：原普通桌面内的扩展屏开关，编号不再用。
     /// 只适用于应用会话。None 停止采集并重新列举；再次选择当前窗口将其还原、激活。
     #[n(16)]
@@ -1191,6 +1225,20 @@ pub enum ControllerMsg {
     /// 有序的输入屏障。只确认已经应用的分配，不发起选屏，不改变权限。
     #[n(25)]
     ViewReady(#[n(0)] Vec<DisplayStream>),
+    /// 切换被控端的物理显示模式。`generation` 必须与最近一次 [`HostMsg::DisplayModes`] 一致。
+    #[n(102)]
+    SetResolution {
+        #[n(0)]
+        display: u8,
+        #[n(1)]
+        width: u32,
+        #[n(2)]
+        height: u32,
+        #[n(3)]
+        generation: u32,
+        #[n(4)]
+        request: u32,
+    },
 }
 
 impl ControllerMsg {
@@ -1212,12 +1260,13 @@ impl ControllerMsg {
             | Self::Mic { .. }
             | Self::Camera { .. }
             | Self::Annotate { .. }
+            | Self::SetResolution { .. }
             | Self::Privacy { .. }
             | Self::OrientExtension { .. }
             | Self::PositionExtension(_)
             | Self::VirtualDisplay(_)
             | Self::VirtualLayout(_)
-            | Self::Terminal(_) => SessionLane::Control,
+            | Self::Terminal(_) | Self::Tunnel(_) => SessionLane::Control,
         }
     }
 }
@@ -1867,6 +1916,7 @@ mod tests {
 
         // 新的平台、编码格式、系统操作：留在列表里，其它字段照常
         let hello = HostHello {
+            file_drop: false,
             hostname: "PC".into(),
             os: "OS".into(),
             version: "1".into(),
@@ -1922,6 +1972,48 @@ mod tests {
         assert_eq!(stricter_short(0, 720), 720);
         assert_eq!(stricter_short(1080, 0), 1080);
         assert_eq!(stricter_short(1080, 720), 720);
+
+        let modes = HostMsg::DisplayModes {
+            display: 1,
+            current: (1920, 1080),
+            modes: vec![(3840, 2160), (1920, 1080), (1280, 720)],
+            generation: 7,
+            request: 9,
+            failed: false,
+        };
+        let back: HostMsg = minicbor::decode(&minicbor::to_vec(&modes).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            HostMsg::DisplayModes {
+                display: 1,
+                current: (1920, 1080),
+                ref modes,
+                generation: 7,
+                request: 9,
+                failed: false,
+            } if modes == &[(3840, 2160), (1920, 1080), (1280, 720)]
+        ));
+        assert_eq!(modes.lane(), SessionLane::Control);
+        let set_resolution = ControllerMsg::SetResolution {
+            display: 1,
+            width: 1920,
+            height: 1080,
+            generation: 7,
+            request: 9,
+        };
+        let back: ControllerMsg =
+            minicbor::decode(&minicbor::to_vec(&set_resolution).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            ControllerMsg::SetResolution {
+                display: 1,
+                width: 1920,
+                height: 1080,
+                generation: 7,
+                request: 9,
+            }
+        ));
+        assert_eq!(set_resolution.lane(), SessionLane::Control);
 
         // 麦克风的状态：新版本加的状态留着原值（控制端当作接不了），没有说明的不带 detail
         let mic = HostMsg::Mic {

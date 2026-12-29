@@ -148,6 +148,7 @@ fn preset_name(keys: &'static str) -> &'static str {
         "Ctrl+Alt+Del" => tr("安全选项", "Security"),
         "Win" => tr("开始菜单", "Start"),
         "Super" => tr("活动概览", "Overview"),
+        "⌘ `" => tr("切换窗口", "Switch window"),
         "Alt+Tab" | "⌘ Tab" => tr("切换应用", "Switch apps"),
         "Win+D" | "Super+D" => tr("显示桌面", "Show desktop"),
         "Win+E" => tr("文件资源管理器", "File Explorer"),
@@ -400,7 +401,47 @@ impl Remote {
                     })),
             );
         }
-        panel = panel.child(grid).child(tools::divider()).child(
+        panel = panel.child(grid).child(tools::divider());
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let mut modes = tools::grid(3);
+            for (i, (value, title)) in crate::input::system_key_modes().into_iter().enumerate() {
+                modes = modes.child(
+                    tools::toggle(
+                        cx,
+                        ("system-keys", i),
+                        title,
+                        self.launch.device.system_keys.as_deref() == value,
+                    )
+                    .w_full()
+                    .min_w_0()
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if !w.is_window_active()
+                            || !this.keys_live(sid)
+                            || this.dock.panel != Some(Panel::Keyboard)
+                        {
+                            return;
+                        }
+                        this.release();
+                        this.launch.device.system_keys = value.map(str::to_owned);
+                        this.save_device_option(
+                            move |d| d.system_keys = value.map(str::to_owned),
+                            cx,
+                        );
+                        w.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+                );
+            }
+            panel = panel
+                .child(tools::caption(tr(
+                    "传递系统快捷键到远端",
+                    "Forward system shortcuts",
+                )))
+                .child(modes)
+                .child(tools::divider());
+        }
+        panel = panel.child(
             tools::link(
                 cx,
                 "key-mappings",

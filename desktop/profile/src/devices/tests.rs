@@ -22,6 +22,7 @@ fn device(code: &str, last_used: i64) -> Device {
             riv_video_mask: 0,
         }),
         mouse: Some("game".into()),
+        system_keys: None,
         swap_ctrl_command: true,
         auto_privacy: true,
         auto_host_mute: true,
@@ -141,11 +142,18 @@ fn profile_roundtrip_and_unknown_mouse_modes() {
 }
 
 #[test]
-fn new_connections_follow_the_window_but_existing_fixed_caps_roundtrip() {
-    let d = device("123456", 0);
-    assert!(d.connection.auto_resolution);
+fn new_connections_keep_stream_resolution_and_explicit_auto_sizing_roundtrips() {
+    let mut d = device("123456", 0);
+    assert!(!d.connection.auto_resolution);
+    d.connection.auto_resolution = true;
     let mut json = serde_json::to_value(&d).unwrap();
     assert_eq!(json["connection"]["autoResolution"], true);
+    assert!(
+        serde_json::from_value::<Device>(json.clone())
+            .unwrap()
+            .connection
+            .auto_resolution
+    );
     json["connection"]
         .as_object_mut()
         .unwrap()
@@ -212,8 +220,8 @@ fn display_preferences_roundtrip_and_ignore_bad_or_default_settings() {
 }
 
 #[test]
-fn display_style_has_only_two_choices() {
-    for style in [ViewStyle::LocalFit, ViewStyle::Native] {
+fn display_styles_roundtrip() {
+    for style in [ViewStyle::LocalFit, ViewStyle::Native, ViewStyle::Stretch] {
         let value = serde_json::to_value(style).unwrap();
         assert!(value.is_string());
         assert_eq!(serde_json::from_value::<ViewStyle>(value).unwrap(), style);

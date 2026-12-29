@@ -6,12 +6,14 @@ use airhand_proto::session::{DisplayInfo, stricter_short};
 use tools::toggle;
 
 mod panel;
+mod resolution;
 pub(super) use panel::Editor;
 
 /// Temporary window limit, never part of a preset or a reconnect request.
 #[derive(Default)]
 pub(super) struct FitStream {
     short: u16,
+    modes: resolution::Modes,
     pending: Option<Task<()>>,
 }
 
@@ -134,7 +136,7 @@ impl Remote {
 
     fn local_display(&self, sid: u32, cx: &Context<Self>) -> Div {
         let current = self.launch.device.view_style.unwrap_or_default();
-        let mut modes = tools::grid(2).flex_1();
+        let mut modes = tools::grid(3).flex_1();
         for (style, title) in video_quality::display_modes() {
             let button = toggle(cx, ("scale", style as usize), title, current == style)
                 .min_w_0()
@@ -147,6 +149,7 @@ impl Remote {
                         this.release();
                         let before = this.stream_settings();
                         this.launch.device.view_style = Some(style);
+                        this.save_device_option(move |d| d.view_style = Some(style), cx);
                         this.pan = Default::default();
                         this.sync_stream_settings(before, w);
                     }
@@ -159,6 +162,10 @@ impl Remote {
                     ViewStyle::LocalFit => tr(
                         "等比缩放，始终显示完整画面。",
                         "Scale to fit the whole picture.",
+                    ),
+                    ViewStyle::Stretch => tr(
+                        "单屏铺满窗口，保留串流分辨率，画面比例可能变化。",
+                        "Fill the window without changing stream resolution. May change proportions.",
                     ),
                     ViewStyle::Native => tr(
                         "按 1:1 显示。移到窗口边缘可平移画面。",

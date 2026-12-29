@@ -175,6 +175,10 @@ mod tests {
             HostMsg::Notice(Some(Notice::Awdl { active: true })),
             HostMsg::Notice(Some(Notice::Awdl { active: false })),
             HostMsg::Notice(Some(Notice::WindowsToGo)),
+            HostMsg::Notice(Some(Notice::WindowsDesktop {
+                user_desktop: false,
+                sign_in: true,
+            })),
             HostMsg::Bye(ByeReason::CodeChanged),
             HostMsg::Cursor {
                 visibility: CursorVisibility::Hidden,
@@ -435,6 +439,7 @@ mod tests {
         let mut wire = Vec::new();
         wire.extend(encode(&HostMsg::Bye(ByeReason::Kicked)));
         wire.extend(encode(&HostMsg::Hello(HostHello {
+            file_drop: false,
             hostname: "Pixel".into(),
             os: "Android 15".into(),
             version: "0.1.0".into(),

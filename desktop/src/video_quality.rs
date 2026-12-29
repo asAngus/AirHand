@@ -9,10 +9,11 @@ use airhand_proto::session::{Codec, QualitySettings};
 
 pub const FRAME_RATES: [u8; 6] = [15, 24, 30, 60, 90, 120];
 
-pub fn display_modes() -> [(ViewStyle, &'static str); 2] {
+pub fn display_modes() -> [(ViewStyle, &'static str); 3] {
     [
         (ViewStyle::LocalFit, tr("适应窗口", "Fit")),
         (ViewStyle::Native, tr("原始大小", "Actual size")),
+        (ViewStyle::Stretch, tr("铺满", "Stretch")),
     ]
 }
 

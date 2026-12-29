@@ -23,7 +23,7 @@
 //! 升级前托盘开着没有、装好后要不要重新打开。
 //!
 //! * 被控端以 SYSTEM 身份运行在用户的会话里，才能采集和操作 UAC 确认框、锁屏和登录界面（它们在安全桌面上，
-//!   见 `runtime::desktop`）。服务跟着"控制台会话"走：切换用户、注销时把被控端挪到新的控制台会话里；
+//!   见 `runtime::desktop`）。服务跟着交互会话走：支持开机登录桌面、切换用户和活跃的 RDP 会话；
 //! * 托盘经命名管道（[`ipc`]）显示被控端的状态、发送命令（断开控制端、更换控制码、开机自动启动）；
 //! * 托盘和服务同进同退：打开 Airhand 时启动服务，托盘"退出"时停止服务；服务停止（或者被卸载）时托盘也退出；
 //! * 开机自动启动（`config.toml` 的 `autostart`，托盘里可以切换）= 服务的启动类型为"自动" + 登录时启动托盘
@@ -41,6 +41,8 @@ pub mod clip;
 pub mod firewall;
 pub mod ipc;
 mod service;
+mod target;
+pub(crate) use service::awaiting_sign_in;
 pub mod user;
 
 /// 本进程是服务里的被控端（`--agent`，SYSTEM）

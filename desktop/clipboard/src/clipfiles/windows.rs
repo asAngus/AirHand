@@ -121,7 +121,7 @@ fn send(cmd: Cmd) {
     let s = sta();
     let sent = s.tx.lock().unwrap().send(cmd);
     if let Err(mpsc::SendError(Cmd::Apply(_, source))) = sent {
-        source.ready();
+        source.placed(false);
         return;
     }
     unsafe {
@@ -189,7 +189,7 @@ fn handle(cmd: Cmd, current: &mut Option<Current>) {
             let mut placed = false;
             for _ in 0..10 {
                 if !source.is_current() {
-                    source.ready();
+                    source.placed(false);
                     return;
                 }
                 if unsafe { OleSetClipboard(&obj) }.is_ok() {
@@ -198,7 +198,7 @@ fn handle(cmd: Cmd, current: &mut Option<Current>) {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            source.ready();
+            source.placed(placed);
             if placed {
                 tracing::debug!(key, "put the peer's files on the clipboard");
                 *current = Some(Current {
@@ -696,8 +696,8 @@ mod tests {
                 name: path.last().cloned().unwrap_or_default(),
             })
         }
-        fn ready(&self) {
-            *self.ready.lock().unwrap() = true;
+        fn placed(&self, success: bool) {
+            *self.ready.lock().unwrap() = success;
         }
         fn key(&self) -> u64 {
             self.key

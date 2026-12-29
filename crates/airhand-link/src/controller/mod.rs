@@ -82,6 +82,8 @@ pub mod policy;
 mod queue;
 mod receiver;
 mod session;
+mod tunnel;
+pub use tunnel::TunnelRuleStatus;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -252,6 +254,15 @@ pub enum Command {
         sid: u32,
         settings: VirtualDisplaySettings,
     },
+    /// 切换被控端物理显示器的系统分辨率。`generation` 必须来自最近一次显示模式列表。
+    SetResolution {
+        sid: u32,
+        display: u8,
+        width: u32,
+        height: u32,
+        generation: u32,
+        request: u32,
+    },
     VirtualLayout {
         sid: u32,
         monitors: Vec<VirtualMonitor>,
@@ -349,6 +360,7 @@ impl Command {
             | Command::OrientExtension { sid, .. }
             | Command::PositionExtension { sid, .. }
             | Command::VirtualDisplay { sid, .. }
+            | Command::SetResolution { sid, .. }
             | Command::VirtualLayout { sid, .. }
             | Command::Clipboard { sid, .. }
             | Command::ClipboardSync { sid, .. }
@@ -464,6 +476,7 @@ struct Opened {
 }
 
 struct SessionHandle {
+    tunnels: Arc<tunnel::SessionTunnels>,
     tx: queue::Sender,
     view: Arc<Mutex<session::ViewGate>>,
     terminal: bool,
@@ -917,7 +930,9 @@ impl ControllerService {
         let local_clipboard = clipboard::LocalClipboard::from_mode(clipboard_mode);
         let view = Arc::new(Mutex::new(session::ViewGate::new(session_mode)));
         let clipboard_gate = local_clipboard.as_ref().map(|local| local.gate.clone());
+        let tunnels = tunnel::SessionTunnels::new(tx.clone());
         let io = session::SessionIo {
+            tunnels: tunnels.clone(),
             view: view.clone(),
             control: link.control,
             bulk: (link.bulk.0, bulk_rx, link.bulk.1),
@@ -949,6 +964,7 @@ impl ControllerService {
         sessions.insert(
             sid,
             SessionHandle {
+                tunnels,
                 tx,
                 view,
                 terminal,
@@ -1066,6 +1082,33 @@ impl ControllerService {
                     return Ok(());
                 }
                 (sid, ControllerMsg::VirtualLayout(monitors))
+            }
+            Command::SetResolution {
+                sid,
+                display,
+                width,
+                height,
+                generation,
+                request,
+            } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                if s.tx.view_only()
+                    || s.terminal
+                    || width == 0
+                    || height == 0
+                    || generation == 0
+                    || request == 0
+                {
+                    return Ok(());
+                }
+                return s.tx.send(ControllerMsg::SetResolution {
+                    display,
+                    width,
+                    height,
+                    generation,
+                    request,
+                });
             }
             Command::Mic { sid, enabled } => {
                 let sessions = self.inner.sessions.lock().unwrap();
@@ -1221,6 +1264,39 @@ impl ControllerService {
         Ok(())
     }
 
+    /// 设备卡片发送，等待对方确认这一批已写入其下载目录。
+    pub async fn save_to_downloads(
+        &self,
+        sid: u32,
+        provider: Arc<dyn Provider>,
+    ) -> Result<bool, Problem> {
+        let files = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            if !s.files.supports_file_drop() { return Ok(false); }
+            s.files.clone()
+        };
+        Ok(files.save_to_downloads(provider).await)
+    }
+
+    /// 公告文件并等待对方确认放好（拖放直接粘贴到目标目录用）
+    pub async fn offer_files_ready(
+        &self,
+        sid: u32,
+        provider: Arc<dyn Provider>,
+        wait: Duration,
+    ) -> Result<bool, Problem> {
+        let files = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            let Some(clip) = s.files.drop_files(provider) else {
+                return Ok(false);
+            };
+            (s.files.clone(), clip)
+        };
+        Ok(files.0.await_clip_ready(files.1, wait).await)
+    }
+
     /// 被控端剪贴板里最新的文件（网页版、Android：界面收到 [`SessionEvent::ClipboardFiles`] 之后从这里取）。
     /// 编号不是 `clip` 的（已经被新的取代了）不给
     pub fn remote_files(&self, sid: u32, clip: u32) -> Result<RemoteOffer, Problem> {
@@ -1286,9 +1362,44 @@ impl ControllerService {
         }
     }
 
+    /// 在本地绑定监听端口并转发到对端可访问的 `remote_host:remote_port`
+    pub async fn tunnel_add(
+        &self,
+        sid: u32,
+        local_host: Option<String>,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<TunnelRuleStatus, Problem> {
+        let tunnels = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            if !s.terminal { return Err(Problem::failed("open a terminal session first")); }
+            s.tunnels.clone()
+        };
+        tunnels
+            .add_rule(local_host, local_port, remote_host, remote_port)
+            .await
+    }
+
+    /// 移除本地端口映射规则并关闭该规则的所有代理连接
+    pub fn tunnel_remove(&self, sid: u32, id: u32) -> Result<bool, Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        Ok(s.tunnels.remove_rule(id))
+    }
+
+    /// 列出当前会话的端口映射规则及流量统计
+    pub fn tunnel_list(&self, sid: u32) -> Result<Vec<TunnelRuleStatus>, Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        Ok(s.tunnels.list_rules())
+    }
+
     /// 断开会话（[`Command::Disconnect`]）
     pub fn disconnect(&self, sid: u32) {
         if let Some(s) = self.inner.sessions.lock().unwrap().remove(&sid) {
+            s.tunnels.close();
             // 关掉终端标签后马上再开，不必等旧连接超时才能看到它。意外断线由被控端的 Drop 兜底。
             let _ = s.tx.send(if s.terminal {
                 terminal(TermRequest::DetachAll)

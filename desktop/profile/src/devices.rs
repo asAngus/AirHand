@@ -47,6 +47,9 @@ pub struct Device {
     pub quality: Option<QualitySettings>,
     /// 仅用于已有配置和 v1 备份的往返校验；不会授权会话锁定鼠标。
     pub mouse: Option<String>,
+    /// Only a local profile can opt into passing system keys outside fullscreen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_keys: Option<String>,
     pub swap_ctrl_command: bool,
     /// 新建远程桌面时请求防窥，不保存会话中临时切换的状态。
     pub auto_privacy: bool,
@@ -67,8 +70,7 @@ pub struct ConnectionPreferences {
     pub sound: bool,
     pub extension: ExtensionSize,
     pub position: ExtensionPosition,
-    /// Only new connections opt into window sizing. A saved cap without this
-    /// field was a fixed choice, including zero (native resolution).
+    /// Preserve the stream resolution unless the user opts into window sizing.
     #[serde(
         default,
         rename = "autoResolution",
@@ -84,7 +86,7 @@ impl Default for ConnectionPreferences {
             sound: true,
             extension: Default::default(),
             position: Default::default(),
-            auto_resolution: true,
+            auto_resolution: false,
         }
     }
 }
@@ -188,6 +190,7 @@ pub enum ViewStyle {
     #[default]
     LocalFit,
     Native,
+    Stretch,
 }
 
 fn custom_display(settings: &VirtualDisplaySettings) -> bool {
@@ -247,6 +250,10 @@ pub(super) fn checked(mut list: Vec<Device>) -> Result<Vec<Device>> {
             q.video_paused = false;
             q.riv_video_mask = 0;
         }
+        ensure!(
+            matches!(d.system_keys.as_deref(), None | Some("always" | "off")),
+            "invalid system key mode"
+        );
         d.name = clip(&d.name);
         d.os = clip(&d.os);
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());

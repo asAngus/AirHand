@@ -264,6 +264,15 @@ pub struct AvailableTerminal {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionEvent {
+    /// 被控端可切换的物理显示模式。元组序列化成 `[width, height]`。
+    DisplayModes {
+        display: u8,
+        current: (u32, u32),
+        modes: Vec<(u32, u32)>,
+        generation: u32,
+        request: u32,
+        failed: bool,
+    },
     /// 会话开始了。`codecs` / `actions` 里只有本机认识的；本机不认识的平台（对方的版本更新）报成 `linux`。
     /// `shown`：每一路的显示器和分配代号；`max_streams`：对方最多能同时发几路画面。
     Hello {
@@ -466,6 +475,10 @@ pub enum NoticeView {
     },
     /// 对方电脑（Windows）被标记成了 Windows To Go，系统不给用硬件编码器，画面只能软件编码
     WindowsToGo,
+    WindowsDesktop {
+        user_desktop: bool,
+        sign_in: bool,
+    },
 }
 
 impl From<Notice> for NoticeView {
@@ -482,6 +495,9 @@ impl From<Notice> for NoticeView {
             }
             Notice::Awdl { active } => NoticeView::Awdl { active },
             Notice::WindowsToGo => NoticeView::WindowsToGo,
+            Notice::WindowsDesktop { user_desktop, sign_in } => {
+                NoticeView::WindowsDesktop { user_desktop, sign_in }
+            }
         }
     }
 }
@@ -627,6 +643,7 @@ impl Arrivals {
 }
 
 pub(super) struct SessionIo {
+    pub tunnels: Arc<super::tunnel::SessionTunnels>,
     pub view: Arc<std::sync::Mutex<ViewGate>>,
     /// 控制通道：发送的一半、加密（已经发过确认，计数接着往下数）
     pub control: (SendStream, Sealer),
@@ -668,6 +685,7 @@ pub(super) async fn run(
     rx: super::queue::Receiver,
 ) {
     let SessionIo {
+        tunnels,
         view,
         control: (send, sealer),
         bulk: (bulk_send, bulk_rx, bulk_sealer),
@@ -749,6 +767,7 @@ pub(super) async fn run(
     let acker = feedback.clone();
     let video_stats = recv.video_stats();
     let reporter_feedback = feedback.clone();
+    let reader_tunnels = tunnels.clone();
     let host_reports = diagnostics.clone();
     let reader = async move {
         let mut cursor = super::cursor::CursorReceiver::default();
@@ -874,6 +893,7 @@ pub(super) async fn run(
             st.lock().unwrap().last_msg = Instant::now();
             match msg {
                 HostMsg::Hello(h) => {
+                    files_in.announce_file_drop(h.file_drop);
                     let max_streams = h.max_streams();
                     view.lock()
                         .unwrap()
@@ -912,6 +932,23 @@ pub(super) async fn run(
                     out.event(SessionEvent::Displays { displays, shown })
                         .map_err(|_| ui_closed())?;
                 }
+                HostMsg::DisplayModes {
+                    display,
+                    current,
+                    modes,
+                    generation,
+                    request,
+                    failed,
+                } => {
+                    let _ = out.event(SessionEvent::DisplayModes {
+                        display,
+                        current,
+                        modes,
+                        generation,
+                        request,
+                        failed,
+                    });
+                }
                 HostMsg::Notice(Some(n)) => {
                     let _ = out.event(SessionEvent::Notice { notice: n.into() });
                 }
@@ -942,6 +979,8 @@ pub(super) async fn run(
                         }
                     }
                 }
+                // Only a controller may request a write to the other machine's Downloads.
+                HostMsg::Files(Some(airhand_proto::files::FileMsg::Download { .. } | airhand_proto::files::FileMsg::Drop { .. })) => {}
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
                         *remote.lock().unwrap() = Some(offer.clone());
@@ -1155,6 +1194,8 @@ pub(super) async fn run(
                 }
                 // 对方版本新增的终端消息：跳过
                 HostMsg::Terminal(None) => {}
+                HostMsg::Tunnel(Some(e)) => reader_tunnels.handle_event(e),
+                HostMsg::Tunnel(None) => {}
             }
         }
         #[allow(unreachable_code)]
@@ -1284,6 +1325,7 @@ pub(super) async fn run(
     drop(local_clipboard);
     // 停下给到一半的、取到一半的（本机剪贴板里留着的公告之后再读也只是失败）
     files.close();
+    tunnels.close();
     let reason = match result {
         Ok(()) => Problem::SessionEnded,
         Err(e) => Problem::from_error(e, Problem::failed),
@@ -1829,6 +1871,26 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&d).unwrap(),
             json!({ "type": "displays", "displays": [], "shown": [{"display":1,"generation":0},{"display":0,"generation":0}] })
+        );
+        let modes = SessionEvent::DisplayModes {
+            display: 1,
+            current: (1920, 1080),
+            modes: vec![(3840, 2160), (1920, 1080)],
+            generation: 7,
+            request: 9,
+            failed: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&modes).unwrap(),
+            json!({
+                "type": "displayModes",
+                "display": 1,
+                "current": [1920, 1080],
+                "modes": [[3840, 2160], [1920, 1080]],
+                "generation": 7,
+                "request": 9,
+                "failed": false
+            })
         );
         let e = SessionEvent::Encoder {
             stream: 1,

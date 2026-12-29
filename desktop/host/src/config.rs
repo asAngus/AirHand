@@ -38,6 +38,7 @@ use tracing::{error, info, warn};
 
 mod credentials;
 mod lan;
+mod legacy;
 mod relays;
 mod secret;
 mod trust;
@@ -510,7 +511,11 @@ pub fn ensure_file() -> Result<()> {
             Ok(())
         }
         None => {
-            let text = regenerate(last.as_deref())?.to_string();
+            let doc = match last.as_deref() {
+                Some(text) => regenerate(Some(text))?,
+                None => legacy::first_document(&path)?,
+            };
+            let text = doc.to_string();
             airhand_paths::write_new(&path, text.as_bytes())?;
             *last = Some(text);
             info!("created {}", path.display());
@@ -1007,6 +1012,8 @@ pub(crate) fn starting_hosts() -> SavedHosts {
 
 /// Only the account actually hosting this desktop can validate the secrets.
 pub fn check_host_profile() -> Result<()> {
+    #[cfg(windows)]
+    legacy::finish_service_import(&path().context("missing host storage")?)?;
     let text = read_text().context("cannot read host configuration")?;
     let (settings, hosts) = validate_host(&text)?;
     SETTINGS

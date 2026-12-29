@@ -5,6 +5,37 @@ use gpui_kit::{Keystroke, Modifiers, MouseButton as GpuiButton, NavigationDirect
 pub mod mapping;
 #[cfg(windows)]
 mod shortcuts;
+#[cfg(target_os = "macos")]
+#[path = "input/mac_shortcuts.rs"]
+mod shortcuts;
+
+#[cfg(any(windows, target_os = "macos", test))]
+pub fn forward_system_keys(mode: Option<&str>, fullscreen: bool) -> bool {
+    match mode {
+        Some("always") => true,
+        Some("off") => false,
+        _ => fullscreen,
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn system_key_modes() -> [(Option<&'static str>, &'static str); 3] {
+    use crate::ui::tr;
+    [
+        (None, tr("仅全屏", "Fullscreen")),
+        (Some("always"), tr("始终传递", "Always")),
+        (Some("off"), tr("不传递", "Never")),
+    ]
+}
+
+#[test]
+fn system_shortcut_policy_respects_window_mode() {
+    for fullscreen in [true, false] {
+        assert_eq!(forward_system_keys(None, fullscreen), fullscreen);
+        assert!(forward_system_keys(Some("always"), fullscreen));
+        assert!(!forward_system_keys(Some("off"), fullscreen));
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct KeyOptions<'a> {
@@ -26,15 +57,15 @@ pub struct Keyboard {
     // A terminal has no protocol key-up. Only repeat a press that actually
     // wrote to the PTY, not a local action whose shortcut has since changed.
     terminal_press: Option<(String, Modifiers)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     forwarding: shortcuts::Forwarding,
 }
 
 impl Keyboard {
     pub fn locked(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return matches!(self.forwarding, shortcuts::Forwarding::Active(_));
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         false
     }
 
@@ -118,7 +149,7 @@ impl Keyboard {
             }
             // While locked, Win itself stays local. Don't reconstruct a
             // secure chord through GPUI or the Ctrl/Win swap.
-            if self.locked() && reserved(key.modifiers, mapped, options.swap) {
+            if cfg!(windows) && self.locked() && reserved(key.modifiers, mapped, options.swap) {
                 return self.translate(events, options);
             }
         }
@@ -137,7 +168,7 @@ impl Keyboard {
         options: KeyOptions,
     ) -> Vec<InputEvent> {
         let mut events = self.raw_shortcuts(options);
-        if self.locked() {
+        if cfg!(windows) && self.locked() {
             mods.platform = false;
         }
         events.extend(self.modifiers(mods, options.swap));
@@ -159,14 +190,14 @@ impl Keyboard {
             .translate(events, options, self.swap_for_chord)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn shortcuts(&mut self, options: KeyOptions) -> Vec<InputEvent> {
         let events = self.raw_shortcuts(options);
         self.translate(events, options)
     }
 
     fn raw_shortcuts(&mut self, options: KeyOptions) -> Vec<InputEvent> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let shortcuts::Forwarding::Active(lock) = &self.forwarding {
             let mut events = Vec::new();
             // Flush before ordinary GPUI events too: a quick Alt-up must
@@ -176,12 +207,12 @@ impl Keyboard {
             }
             return events;
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = options;
         Vec::new()
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     fn shortcut(&mut self, code: &str, mods: Modifiers, options: KeyOptions) -> Vec<InputEvent> {
         if self.held.iter().any(|(held, _)| *held == code) {
             return Vec::new();
@@ -196,7 +227,7 @@ impl Keyboard {
 
     fn key(&mut self, key: &Keystroke, down: bool, swap: bool) -> Vec<InputEvent> {
         let mut mods = key.modifiers;
-        if self.locked() {
+        if cfg!(windows) && self.locked() {
             mods.platform = false;
         }
         let modifier = match key.key.as_str() {

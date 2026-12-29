@@ -712,3 +712,24 @@ fn media_packets_decode() {
         );
     }
 }
+
+#[test]
+fn physical_resolution_request_preserves_offer_and_request_identifiers() {
+    let command: Command = serde_json::from_value(json!({
+        "cmd": "setResolution", "sid": 3, "display": 1,
+        "width": 1920, "height": 1080, "generation": 7, "request": 9
+    }))
+    .unwrap();
+    assert_eq!(command.sid(), 3);
+    assert!(matches!(
+        command,
+        Command::SetResolution {
+            sid: 3,
+            display: 1,
+            width: 1920,
+            height: 1080,
+            generation: 7,
+            request: 9
+        }
+    ));
+}

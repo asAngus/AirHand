@@ -12,6 +12,7 @@ enum Issue {
     Audio,
     Awdl,
     WindowsToGo,
+    WindowsSignIn,
 }
 
 #[derive(Default)]
@@ -30,6 +31,7 @@ impl HostNotices {
             AudioRecovered => (Issue::Audio, false),
             Awdl { active } => (Issue::Awdl, *active),
             WindowsToGo => (Issue::WindowsToGo, true),
+            WindowsDesktop { sign_in, .. } => (Issue::WindowsSignIn, *sign_in),
         };
         if active {
             if let CaptureFailed { detail } | AudioFailed { detail } = &mut notice {
@@ -128,6 +130,10 @@ fn message(notice: &NoticeView, platform: Option<Platform>, watch: bool) -> Stri
             "对方 Mac 的隔空投送可能导致卡顿，请改用网线或在对方暂停隔空投送。",
             "AirDrop may cause stuttering. Use Ethernet or pause AirDrop on the remote Mac.",
         ),
+        WindowsDesktop { .. } => tr(
+            "对方尚未登录，请在远程画面中完成 Windows 登录。",
+            "Sign in to Windows on the remote screen to continue.",
+        ),
         WindowsToGo => tr(
             "对方为 Windows To Go，系统限制硬件编码，画面可能卡顿。",
             "The host reports Windows To Go. Software encoding may reduce frame rate.",
@@ -197,6 +203,15 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::{HostNotices, Issue, NoticeView::*};
+
+    #[test]
+    fn sign_in_hint_is_cleared_after_login() {
+        let mut n = HostNotices::default();
+        n.update(WindowsDesktop { user_desktop: false, sign_in: true });
+        assert_eq!(n.visible(false).unwrap().0, Issue::WindowsSignIn);
+        n.update(WindowsDesktop { user_desktop: true, sign_in: false });
+        assert!(n.visible(false).is_none());
+    }
 
     #[test]
     fn recoveries_and_dismissals_only_clear_the_matching_warning() {

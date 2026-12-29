@@ -35,7 +35,7 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeClientSessionId};
-use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::core::HSTRING;
 
@@ -560,11 +560,11 @@ async fn run(
                 update = Some(msg);
             }
         }
-        let (state, console) = tokio::task::spawn_blocking(|| {
-            (super::state(), unsafe { WTSGetActiveConsoleSessionId() })
+        let (state, target) = tokio::task::spawn_blocking(|| {
+            (super::state(), super::service::target_session())
         })
         .await
-        .unwrap_or((super::State::Running, my_session()));
+        .unwrap_or((super::State::Running, None));
         if seen_running
             && matches!(state, super::State::Missing | super::State::Stopped)
             && !super::QUITTING.load(std::sync::atomic::Ordering::Acquire)
@@ -582,8 +582,8 @@ async fn run(
             if state != super::State::Unknown {
                 svc.running = running;
             }
-            // 被控端只在控制台会话（物理屏幕前的那个）里运行
-            svc.elsewhere = console != my_session();
+            // 这里只更新提示。管道仍严格验证托盘和被控端在同一个会话里。
+            svc.elsewhere = target.is_some_and(|id| id != my_session());
             *svc != before
         });
         tokio::time::sleep(Duration::from_millis(500)).await;

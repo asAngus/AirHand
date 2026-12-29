@@ -201,7 +201,7 @@ fn info(id: &'static str, hint: &'static str, cx: &Context<Remote>) -> Button {
 }
 
 impl Remote {
-    fn choose_quality(&mut self, choice: Choice, w: &Window, cx: &mut Context<Self>) {
+    fn choose_quality(&mut self, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
         if self.sid().is_none() || self.dock.panel != Some(Panel::Quality) {
             return;
         }
@@ -217,6 +217,9 @@ impl Remote {
                 edit.select(device.quality.get_or_insert_default(), auto);
             });
         self.sync_stream_settings(before, w);
+        if let Choice::Set(QualityEdit::Resolution(selection)) = choice {
+            self.fit_selected_stream(selection, w, cx);
+        }
         cx.notify();
     }
 
@@ -467,7 +470,11 @@ impl Remote {
             .gap(px(5.))
             .text_size(px(13.))
             .child(presets)
-            .child(setting_row().child(resolution_label).child(resolution))
+            .child(self.resolution_controls(
+                sid,
+                setting_row().child(resolution_label).child(resolution),
+                cx,
+            ))
             .child(
                 setting_row()
                     .child(setting_label(tr("帧率", "Frame rate")))

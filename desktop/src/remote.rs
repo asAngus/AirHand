@@ -31,6 +31,7 @@ mod controls;
 mod cursor;
 mod display;
 mod drag;
+mod forwarding;
 mod keymap;
 mod layout;
 mod mouse;
@@ -39,6 +40,7 @@ mod outputs;
 mod pan;
 mod performance;
 mod popout;
+mod preview;
 mod quality;
 mod toolbar;
 use toolbar::Panel;
@@ -98,6 +100,7 @@ pub struct Remote {
     tiles: Tiles,
     pan: pan::Pan,
     terminal: Option<Terminal>,
+    forwarding: Option<forwarding::Form>,
     keyboard: Keyboard,
     cursor: cursor::Cursor,
     mouse: mouse::Mouse,
@@ -111,6 +114,10 @@ pub struct Remote {
     access: controls::Access,
     view_only: bool,
     privacy: Option<PrivacyState>,
+    // Reset on reconnect. A cached platform or an old Windows peer cannot grant this.
+    windows_user_desktop: bool,
+    preview_job: Option<Task<()>>,
+    captured: bool,
     host_mute: Option<bool>,
     visible: bool,
     notice: Option<String>,
@@ -149,6 +156,7 @@ impl Remote {
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.preview_job = None;
                 this.key_editor.cancel_recording();
                 this.access.cancel_confirmation();
                 if let Some(terminal) = &mut this.terminal {
@@ -173,6 +181,7 @@ impl Remote {
             this.drag_client = drag::Client::new(w);
             this.visible = visibility.is_visible();
             if !this.visible {
+                this.preview_job = None;
                 this.release();
                 this.stop_capture();
             }
@@ -185,7 +194,7 @@ impl Remote {
             cx.notify();
         })
         .detach();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         cx.on_focus(&focus, window, |this, _, cx| {
             this.keyboard.resume_shortcuts();
             cx.notify();
@@ -221,6 +230,7 @@ impl Remote {
             clipboard_wanted: true,
             annotation: Default::default(),
             display: Default::default(),
+            forwarding: None,
             terminal: (launch.mode == ConnectionMode::Terminal).then(Terminal::new),
             access: Default::default(),
             view_only: launch.mode == ConnectionMode::Watch,
@@ -247,6 +257,9 @@ impl Remote {
             apps: Default::default(),
             extension: None,
             privacy: None,
+            windows_user_desktop: false,
+            preview_job: None,
+            captured: false,
             host_mute: None,
             visible: window.is_visible(),
             notice: None,
@@ -303,6 +316,7 @@ impl Remote {
     }
 
     fn close_media(&mut self, window: &mut Window) {
+        self.preview_job = None;
         self.stop_annotation();
         self.annotation = Default::default();
         self.display = Default::default();
@@ -346,6 +360,7 @@ impl Remote {
         self.encoder = None;
         self.host_codecs.clear();
         self.platform = None;
+        self.windows_user_desktop = false;
         self.actions.clear();
         self.extension = None;
         self.tools = Default::default();
@@ -471,6 +486,7 @@ impl Remote {
         // the desktop or give up subpixel text during a live session.
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         self.phase = Phase::Live;
+        self.capture_preview(sid, true, window, cx);
         self.view_only = self.launch.mode == ConnectionMode::Watch;
         self.refresh_visibility(None);
         window.focus(&self.focus, cx);
@@ -618,7 +634,11 @@ impl Remote {
             }
             SessionEvent::Displays { displays, shown } => {
                 let before = self.stream_settings();
-                self.set_screens(DisplayMap::new(displays, shown, self.screens.limit), window);
+                let next = DisplayMap::new(displays, shown, self.screens.limit);
+                if !matches!((self.screens.shown.as_slice(), next.shown.as_slice()), ([a], [b]) if a.index == b.index && a.name == b.name) {
+                    self.clear_resolution_modes();
+                }
+                self.set_screens(next, window);
                 self.sync_stream_settings(before, window);
             }
             SessionEvent::ViewOnly { on, locked } => self.access_report(on, locked, window),
@@ -647,6 +667,9 @@ impl Remote {
             SessionEvent::Annotation { generation } if !self.view_only => {
                 self.annotation_status(generation)
             }
+            modes @ SessionEvent::DisplayModes { .. } if !self.view_only => {
+                self.receive_modes(modes, window, cx);
+            }
             SessionEvent::VirtualDisplay { status } if !self.view_only => {
                 self.display_status(status, window, cx)
             }
@@ -668,6 +691,9 @@ impl Remote {
                     self.stop_annotation();
                 }
                 self.privacy = Some(state);
+                if !self.may_capture_preview() {
+                    self.preview_job = None;
+                }
                 if matches!(
                     state,
                     PrivacyState::Failed | PrivacyState::Unavailable | PrivacyState::NotAllowed
@@ -773,7 +799,20 @@ impl Remote {
                     );
                 }
             }
-            SessionEvent::Notice { notice } => self.host_notices.update(notice),
+            SessionEvent::Notice { notice } => {
+                if let NoticeView::WindowsDesktop { user_desktop, sign_in } = &notice {
+                    if self.platform != Some(Platform::Windows) {
+                        return;
+                    }
+                    self.windows_user_desktop = *user_desktop && !*sign_in;
+                    if !self.windows_user_desktop {
+                        self.preview_job = None;
+                    } else if let Some(sid) = self.sid() {
+                        self.capture_preview(sid, true, window, cx);
+                    }
+                }
+                self.host_notices.update(notice);
+            }
             SessionEvent::Closed { reason, recovery } => {
                 self.close_media(window);
                 if let policy::Retry::After { delay_ms, .. } = recovery {
@@ -828,6 +867,51 @@ impl Remote {
         {
             self.send(Command::Input { sid, events });
         }
+    }
+
+    /// Patch just this field on the queued profile snapshot. A delayed click must
+    /// never recreate a forgotten device or edit its newly paired replacement.
+    fn save_device_option(
+        &self,
+        edit: impl FnOnce(&mut airhand_profile::Device) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.launch.device.clone();
+        let Some(sid) = self.sid() else { return };
+        if target.host_key.is_none() {
+            return;
+        }
+        let save = self.workspace.update(cx, |state, cx| {
+            state.edit(cx, move |profile| {
+                profile.update_devices(|devices| {
+                    let mut list = devices.to_vec();
+                    if let Some(device) = list
+                        .iter_mut()
+                        .find(|d| d.same_target(&target) && d.host_key == target.host_key)
+                    {
+                        edit(device);
+                    }
+                    list
+                })
+            })
+        });
+        cx.spawn(async move |view, cx| {
+            if save.await.is_err() {
+                let _ = view.update(cx, |this, cx| {
+                    if this.sid() == Some(sid) {
+                        this.notice = Some(
+                            tr(
+                                "本次已生效，未能保存设备设置。",
+                                "Applied for this session only. Could not save preferences.",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn release(&mut self) {
@@ -1047,7 +1131,7 @@ impl Render for Remote {
         };
         let content = if let Some(term) = &self.terminal {
             let controller = self.controller.clone();
-            term.view(
+            let terminal = term.view(
                 sid,
                 move |command| {
                     let _ = controller.service.command(command);
@@ -1063,7 +1147,8 @@ impl Render for Remote {
                     w.focus(&this.focus, cx);
                     cx.notify();
                 }),
-            )
+            );
+            column().size_full().min_h_0().child(self.forwarding_panel(sid, cx)).child(terminal).into_any_element()
         } else if self.apps.choices.is_some() {
             self.applications(cx)
         } else {

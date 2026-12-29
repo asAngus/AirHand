@@ -100,6 +100,7 @@ impl From<Record> for Device {
                 ..Default::default()
             }),
             mouse: d.mouse,
+            system_keys: None,
             swap_ctrl_command: d.swap_ctrl_command,
             auto_privacy: d.auto_privacy,
             auto_host_mute: d.auto_host_mute,

@@ -12,6 +12,7 @@ mod backup;
 pub mod devices;
 #[cfg(windows)]
 pub mod dpapi;
+mod legacy;
 mod relays;
 mod storage;
 pub mod timestamp;
@@ -66,6 +67,7 @@ pub struct Profile {
 
 #[derive(Default)]
 struct LoadOptions<'a> {
+    legacy: Option<&'a std::path::Path>,
     server_override: Option<&'a str>,
     fingerprint_override: Option<&'a str>,
 }
@@ -145,6 +147,7 @@ impl Profile {
         Self::open(
             paths.controller.clone(),
             LoadOptions {
+                legacy: legacy::location(paths).as_deref(),
                 server_override: get("AIRHAND_SERVER")?.as_deref(),
                 fingerprint_override: get("AIRHAND_SERVER_FP")?.as_deref(),
             },
@@ -160,6 +163,7 @@ impl Profile {
         Self::open(
             dir,
             LoadOptions {
+                legacy: None,
                 server_override: Some(server),
                 fingerprint_override: Some(""),
             },
@@ -167,7 +171,7 @@ impl Profile {
     }
 
     fn open(dir: PathBuf, options: LoadOptions<'_>) -> Result<Self> {
-        let (store, mut state) = Store::open(dir)?;
+        let (store, mut state) = Store::open(dir, options.legacy)?;
         let runtime_override = options.resolve(&state.selected)?;
         let (server, fingerprint) = selection(&state, runtime_override.as_ref());
         Ok(Self {

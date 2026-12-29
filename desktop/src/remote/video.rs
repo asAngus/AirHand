@@ -153,6 +153,13 @@ impl Remote {
             scale,
             native.then_some(&mut self.pan),
         );
+        // The presenter, pointer and annotation hit tests must use the same rectangle.
+        if self.launch.device.view_style == Some(airhand_profile::ViewStyle::Stretch)
+            && self.screens.shown.len() <= 1
+            && self.tiles[0].is_some()
+        {
+            self.tiles[0] = viewport.aligned(scale);
+        }
         let top = viewport.pixels(scale)[1];
         let mut el = div()
             .relative()
@@ -259,7 +266,7 @@ impl Remote {
                     cx.stop_propagation();
                     return;
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if event.button == MouseButton::Left
                     && hit_test(&this.tiles, event.position).is_some()
                 {

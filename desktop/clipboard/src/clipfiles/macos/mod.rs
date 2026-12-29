@@ -14,6 +14,7 @@ macro_rules! tr {
     };
 }
 
+pub(super) mod dropped;
 mod staging;
 mod transfer;
 
@@ -92,6 +93,9 @@ fn refresh() {
 }
 
 pub(super) fn apply(offer: &Arc<RemoteOffer>) {
+    if offer.is_drop() {
+        return dropped::place(offer);
+    }
     let mut state = inbox().lock().unwrap();
     let stopped = state.stopped;
     if !stopped && offer.is_current() {

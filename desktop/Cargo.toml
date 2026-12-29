@@ -62,6 +62,7 @@ anyhow = "1"
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 qrcodegen = "1.8"
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-channel = "2"

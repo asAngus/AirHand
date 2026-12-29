@@ -907,6 +907,21 @@ impl Hub {
         options
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    fn system_key_options(&self, d: &Device, cx: &mut Context<Self>) -> Div {
+        let mut options = row()
+            .flex_wrap()
+            .child(label(tr("系统快捷键", "System shortcuts")));
+        for (value, text) in crate::input::system_key_modes() {
+            options = options.child(choice(text, d.system_keys.as_deref() == value).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.edit_device(move |d| d.system_keys = value.map(str::to_owned), cx);
+                }),
+            ));
+        }
+        options
+    }
+
     pub(super) fn save_alias(&mut self, cx: &mut Context<Self>) {
         let name = self.alias.read(cx).value().trim().to_owned();
         if name.chars().count() > 60 || name.chars().any(char::is_control) {
@@ -1012,6 +1027,23 @@ impl Hub {
                     })),
             );
         }
+        let history = &self.workspace.read(cx).previews;
+        let options = history.options;
+        let history_failed = history.failed;
+        if history.image(d).is_some()
+            && let Some(name) = crate::workspace::previews::key(d)
+        {
+            remove = remove.child(
+                Button::new("clear-snapshot")
+                    .ghost()
+                    .icon(icon("image", 16.))
+                    .label(tr("删除快照", "Delete snapshot"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace
+                            .update(cx, |state, cx| state.previews.clear(name.clone(), cx));
+                    })),
+            );
+        }
         let mut footer = column().flex_1().min_w_0().gap_1().child(
             note(if d.is_lan() {
                 d.code.clone()
@@ -1037,7 +1069,22 @@ impl Hub {
             ))))
             .child(self.preference_panel(Some(d),w,cx))
             .children(self.power_panel(d, cx))
-            .child(panel_surface().p_4().child(row().flex_wrap().gap_3().child(footer).child(remove)))
+            .child(panel_surface().p_4().gap_3()
+                .when_some(options, |panel, opts| panel.child(switch_row(
+                    tr("自动保存设备快照", "Save snapshots automatically"),
+                    tr("适用于所有设备。快照仅保存在本机，防窥时不保存。连接 Windows 时请在远控工具栏手动保存。",
+                        "Applies to all devices. Snapshots stay on this computer. Privacy mode blocks capture. On Windows hosts, use the session toolbar to save manually."),
+                    opts.auto_snapshot, cx.listener(|this, on: &bool, _, cx| {
+                        this.workspace.update(cx, |state,cx| {
+                            if let Some(mut opts) = state.previews.options {
+                                opts.auto_snapshot = *on;
+                                state.previews.set_options(opts, cx);
+                            }
+                        });
+                    })
+                )))
+                .when(history_failed, |panel| panel.child(note(tr("设备快照读写失败，请检查本机存储。", "Could not read or write snapshots. Check local storage."))))
+                .child(row().flex_wrap().gap_3().child(footer).child(remove)))
     }
 
     fn control_options(&self, d: &Device, cx: &mut Context<Self>) -> Div {
@@ -1070,6 +1117,13 @@ impl Hub {
                     this.edit_device(move |d| d.auto_host_mute = on, cx);
                 }),
             ))
+            .child({
+                #[cfg(any(windows, target_os = "macos"))]
+                let options = self.system_key_options(&d, cx);
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let options = div();
+                options
+            })
             .child(switch_row(
                 tr("互换 Ctrl 和 Command", "Swap Ctrl and Command"),
                 tr(

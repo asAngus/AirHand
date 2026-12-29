@@ -67,7 +67,11 @@ pub(super) const PLATFORM: airhand_proto::session::Platform = airhand_proto::ses
 pub(super) const PLATFORM: airhand_proto::session::Platform =
     airhand_proto::session::Platform::Linux;
 /// 检查系统权限是否有变化的间隔
+#[cfg(not(windows))]
 const PERMISSION_CHECK: Duration = Duration::from_secs(2);
+/// Windows 同时检查交互桌面切换，登录、锁屏或 UAC 时尽早撤回快照许可。
+#[cfg(windows)]
+const PERMISSION_CHECK: Duration = Duration::from_millis(250);
 /// 检查显示器有没有变化（插拔、旋转、改分辨率 / 缩放 / 排列）的间隔
 const DISPLAY_CHECK: Duration = Duration::from_secs(2);
 /// 没有虚拟麦克风（或者打不开）时隔多久再找一次，例如对方刚装好 usbip-win2
@@ -271,6 +275,8 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>, session_id: u64) -> Resu
     result
 }
 
+mod display_modes;
+
 /// 桌面版一个会话里的东西
 struct Desktop {
     session_id: u64,
@@ -305,6 +311,7 @@ struct Desktop {
     /// 注入输入的线程：注入可能很慢（X11 上输入文字），会话的任务不等它
     injector: Option<InjectorThread>,
     annotations: Annotations,
+    display_modes: display_modes::DisplayModes,
     /// Wayland：握手确认之后才向本机用户请求授权，等待时照常处理 Ping 和断开。
     #[cfg(target_os = "linux")]
     sharing: Option<wayland::Sharing>,
@@ -329,6 +336,8 @@ struct Desktop {
     display_changes: watch::Receiver<u64>,
     /// 告诉过控制端的防窥状态（一样的不再发）
     privacy_sent: Option<Privacy>,
+    #[cfg(windows)]
+    windows_desktop_sent: Option<(bool, bool)>,
     extension_sent: Option<(
         ExtensionState,
         Option<bool>,
@@ -550,6 +559,7 @@ impl Desktop {
             pipelines: (0..MAX_STREAMS).map(|_| None).collect(),
             injector: None,
             annotations: Annotations::default(),
+            display_modes: Default::default(),
             #[cfg(target_os = "linux")]
             sharing: None,
             sound: None,
@@ -575,6 +585,8 @@ impl Desktop {
             display_changes: screens.display_changes(),
             screens,
             privacy_sent: None,
+            #[cfg(windows)]
+            windows_desktop_sent: None,
             extension_sent: None,
             #[cfg(windows)]
             virtual_sent: None,
@@ -609,6 +621,21 @@ impl Desktop {
             detail: p.detail.clone(),
         })?;
         self.privacy_sent = Some(p);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn send_windows_desktop(&mut self) -> Result<()> {
+        if self.identity.is_some() || self.extension.is_some() {
+            return Ok(());
+        }
+        let user_desktop = super::desktop::user_desktop();
+        let sign_in = !user_desktop && !self.view_only && crate::winsvc::is_agent()
+            && super::desktop::input_is_secure() && crate::winsvc::awaiting_sign_in();
+        if self.windows_desktop_sent != Some((user_desktop, sign_in)) {
+            self.out.send(&notice(Notice::WindowsDesktop { user_desktop, sign_in }))?;
+            self.windows_desktop_sent = Some((user_desktop, sign_in));
+        }
         Ok(())
     }
 
@@ -890,8 +917,8 @@ impl Desktop {
         Ok(())
     }
 
-    /// 只有普通桌面允许标注。锁屏、防窥和仅观看期间不能把笔迹盖到本机屏幕上。
-    fn sync_annotations(&mut self, reset: bool) -> Result<()> {
+    /// 只有可操作的普通桌面才能标注或更改实体屏幕的分辨率。
+    fn ordinary_desktop(&self) -> bool {
         let allowed = self.identity.is_none()
             && !self.view_only
             && self.injector.is_some()
@@ -909,6 +936,11 @@ impl Desktop {
         let allowed = allowed && !self.missing.0 && super::macos::screen_locked() != Some(true);
         #[cfg(target_os = "linux")]
         let allowed = allowed && self.sharing.is_none();
+        allowed
+    }
+
+    fn sync_annotations(&mut self, reset: bool) -> Result<()> {
+        let allowed = self.ordinary_desktop();
         if let Some(msg) = self.annotations.update(allowed, reset) {
             self.out.send(&msg)?;
         }
@@ -946,6 +978,9 @@ impl Desktop {
             // 丢掉注入线程会取消未执行的操作，松开已按下的键。
             self.injector = None;
             self.sync_annotations(false)?;
+            if let Some(lease) = self.display_modes.lease.take() {
+                tokio::task::spawn_blocking(move || drop(lease)).await?;
+            }
             self.clip = None;
             self.copies.cancel();
             self.host_mute = None;
@@ -1103,6 +1138,7 @@ impl Platform for Desktop {
             "desktop session starting"
         );
         self.out.send(&HostMsg::Hello(HostHello {
+            file_drop: true,
             hostname,
             os,
             version: config::VERSION.to_string(),
@@ -1119,6 +1155,8 @@ impl Platform for Desktop {
             // 每个显示器一路：采集、编码各是各的（硬件编码器同时开不了那么多时自己退回软件编码）
             streams: MAX_STREAMS,
         }))?;
+        #[cfg(windows)]
+        self.send_windows_desktop()?;
         // 门户的屏幕列表要等本机用户选好才有，先发 Hello，不让授权对话框阻塞握手。
         #[cfg(target_os = "linux")]
         let waiting = wayland::active();
@@ -1219,13 +1257,26 @@ impl Platform for Desktop {
                 Request::Settings(s) => self.settings = s,
                 Request::View(view) => sharing.view = view,
                 Request::Audio(audio) => sharing.audio = audio,
-                Request::ClipboardFiles(offer) => offer.ready(),
+                Request::ClipboardFiles(offer) => offer.unavailable(),
                 _ => {}
             }
             return Ok(());
         }
         match req {
-            Request::ViewOnly(on) => self.change_mode(on).await?,
+            Request::ViewOnly(on) => {
+                self.change_mode(on).await?;
+                self.sync_display_modes().await?;
+            }
+            Request::SetResolution {
+                display,
+                width,
+                height,
+                generation,
+                request,
+            } => {
+                self.set_resolution(display, (width, height), generation, request)
+                    .await?;
+            }
             Request::Annotate { generation, action } => {
                 self.sync_annotations(false)?;
                 self.annotations
@@ -1294,6 +1345,7 @@ impl Platform for Desktop {
                 if view != self.view && self.apply_view(view).await {
                     self.out.send(&self.displays_msg())?;
                     self.sync_annotations(true)?;
+                    self.sync_display_modes().await?;
                 }
             }
             Request::Clipboard(text) => {
@@ -1302,13 +1354,19 @@ impl Platform for Desktop {
                     clip.apply(text);
                 }
             }
+            Request::ClipboardFiles(offer) if offer.is_download() => {
+                if self.clip.is_none() || self.view_only || self.injector.is_none()
+                    || !crate::clipfiles::download(offer.clone()) {
+                    offer.unavailable();
+                }
+            }
             // 控制端复制了文件：放进本机剪贴板，粘贴时才取（见 crate::clipfiles）
             Request::ClipboardFiles(offer) => match &self.clip {
                 Some(clip) => {
                     self.copies.cancel();
                     clip.apply_files(offer);
                 }
-                None => offer.ready(),
+                None => offer.unavailable(),
             },
             Request::Audio(enabled) => {
                 if !enabled {
@@ -1380,7 +1438,7 @@ impl Platform for Desktop {
                 }
             }
             // 终端会话的请求由会话自己处理（见 airhand_link::host::terminal），到不了这里
-            Request::Terminal(_) | Request::Application(_) | Request::ResizeApplication { .. } => {}
+            Request::Terminal(_) | Request::Tunnel(_) | Request::Application(_) | Request::ResizeApplication { .. } => {}
             Request::Mic(enabled) => {
                 self.mic.wanted = enabled;
                 if enabled && self.mic.lease.is_none() {
@@ -1508,6 +1566,8 @@ impl Platform for Desktop {
             }
             // 例如本机用户在会话中途打开了"辅助功能"：更新（两项都授予时撤下）控制端的提示
             Tick::Permissions => {
+                #[cfg(windows)]
+                self.send_windows_desktop()?;
                 let now = self.missing_permissions();
                 if now != self.missing {
                     info!(
@@ -1539,6 +1599,7 @@ impl Platform for Desktop {
                     return Ok(None);
                 }
                 self.refresh_displays().await?;
+                self.sync_display_modes().await?;
             }
             Tick::Mic(status) => self.send_mic(status)?,
             Tick::Camera(state) => {
@@ -1555,6 +1616,7 @@ impl Platform for Desktop {
             Tick::Privacy => {
                 self.send_privacy()?;
                 self.sync_annotations(false)?;
+                self.sync_display_modes().await?;
             }
             Tick::Gamepad => {
                 let status = self.gamepad_changes.borrow_and_update().clone();
@@ -1656,6 +1718,21 @@ mod tests {
             height: h,
             primary: index == 0,
         }
+    }
+
+    #[test]
+    fn resolution_requires_a_current_offer_for_the_selected_display() {
+        let display = d(1, "second", 1920, 1600, 900);
+        let mut offer = display_modes::DisplayModes::default();
+        offer.target = Some(display.clone());
+        offer.generation = 7;
+        offer.modes = vec![(1280, 720)];
+        assert!(offer.accepts(Some(&display), 1, (1280, 720), 7));
+        assert!(!offer.accepts(None, 1, (1280, 720), 7));
+        assert!(!offer.accepts(Some(&display), 0, (1280, 720), 7));
+        assert!(!offer.accepts(Some(&display), 1, (1280, 720), 6));
+        assert!(!offer.accepts(Some(&display), 1, (2560, 1440), 7));
+        assert!(!offer.accepts(Some(&d(1, "new", 1920, 1600, 900)), 1, (1280, 720), 7));
     }
 
     fn view(displays: &[u8]) -> Vec<StreamView> {

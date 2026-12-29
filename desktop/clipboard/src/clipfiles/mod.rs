@@ -15,6 +15,7 @@ pub mod linux;
 pub mod macos;
 #[cfg(windows)]
 pub mod windows;
+mod download;
 
 use airhand_link::files::RemoteOffer;
 use airhand_proto::files::{FileEntry, FileKind};
@@ -29,6 +30,7 @@ pub struct AgentHooks {
     pub active: fn() -> bool,
     pub copied_files: fn() -> Option<CopiedFiles>,
     pub place: fn(RemoteOffer),
+    pub download: fn(RemoteOffer) -> bool,
     pub withdraw: fn(u64),
 }
 
@@ -46,10 +48,9 @@ pub(crate) fn agent() -> Option<&'static AgentHooks> {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub use blocking::{Source, SourceFile, apply_source};
+pub use blocking::apply_source;
+pub use blocking::{Source, SourceFile};
 
-// Windows and FUSE supply files through blocking callbacks. The Mac menu owns an async RemoteOffer.
-#[cfg(any(windows, target_os = "linux"))]
 mod blocking {
     use super::*;
     use airhand_link::files::RemoteFile;
@@ -66,7 +67,7 @@ mod blocking {
         /// 打开文件（读的时候才去取）
         fn open(&self, path: Vec<String>, size: u64, mtime: Option<u64>) -> Box<dyn SourceFile>;
         /// 放进剪贴板了（放不了也要说）
-        fn ready(&self);
+        fn placed(&self, success: bool);
         /// 同一个公告（拿掉时认它）
         fn key(&self) -> u64;
         /// A queued placement may have been superseded or disabled. The tray's
@@ -105,8 +106,8 @@ mod blocking {
             Box::new(self.remote.open(path, size, mtime))
         }
 
-        fn ready(&self) {
-            self.remote.ready();
+        fn placed(&self, success: bool) {
+            if success { self.remote.ready(); } else { self.remote.unavailable(); }
         }
 
         fn key(&self) -> u64 {
@@ -141,12 +142,64 @@ mod blocking {
     }
 
     /// 从本机会话或托盘代理提供的 [`Source`] 取文件。
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn apply_source(source: Arc<dyn Source>) {
         #[cfg(windows)]
         windows::apply(source);
         #[cfg(target_os = "linux")]
         linux::apply(source);
     }
+}
+
+/// 把控制端从首页拖到本机的文件直接保存到登录用户的下载目录。
+/// 返回 `false` 表示当前没有可用的登录用户或接收任务已满，调用方应拒绝公告。
+pub fn download(offer: RemoteOffer) -> bool {
+    #[cfg(windows)]
+    if let Some(agent) = agent() {
+        return (agent.download)(offer);
+    }
+    let Some(dir) = download_dir() else {
+        return false;
+    };
+    let accepted = offer.clone();
+    download::start(
+        std::sync::Arc::new(blocking::Offer { remote: offer, owner: std::sync::Weak::new() }),
+        dir,
+        move || {
+            accepted.accepting_download();
+        },
+    )
+}
+
+fn download_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use ::windows::Win32::System::Com::CoTaskMemFree;
+        use ::windows::Win32::UI::Shell::{
+            FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        };
+        use std::os::windows::ffi::OsStringExt;
+        // 支持用户在资源管理器中迁移过的下载目录。
+        unsafe {
+            let raw = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+            let path = std::ffi::OsString::from_wide(raw.as_wide());
+            CoTaskMemFree(Some(raw.0.cast()));
+            Some(path.into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+    }
+}
+
+/// Windows 托盘已经位于登录用户会话中，由它选择下载目录并执行接收。
+#[cfg(windows)]
+pub fn download_from_source(source: std::sync::Arc<dyn Source>) -> bool {
+    let Some(dir) = download_dir() else {
+        return false;
+    };
+    download::start(source, dir, || {})
 }
 
 /// A scoped placement expires when the local session drops its copy of the
@@ -192,7 +245,9 @@ pub fn withdraw_key(key: u64) {
 pub(crate) fn is_our_path(p: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
     return linux::is_our_path(p);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return macos::dropped::is_our_path(p);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = p;
         false
@@ -205,7 +260,9 @@ pub(crate) fn is_ours() -> bool {
     return windows::is_ours();
     #[cfg(target_os = "linux")]
     return linux::is_ours();
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    return macos::dropped::is_ours();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     false
 }
 

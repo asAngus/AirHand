@@ -15,8 +15,10 @@ use crate::{
 };
 
 mod persistence;
+pub(crate) mod previews;
 
 pub struct Workspace {
+    pub(crate) previews: previews::History,
     pub profile: Profile,
     /// Quick connect and settings show the last selected relay. Saved devices
     /// look up their own link, independent of that selection.
@@ -128,6 +130,7 @@ impl Workspace {
         })
         .detach();
         let mut this = Self {
+            previews: previews::History::open(&profile.devices, cx),
             status: if profile.server.is_empty() {
                 not_configured()
             } else {
@@ -215,6 +218,8 @@ impl Workspace {
             self.relays.insert(server, slot);
         }
         drop(previous);
+        self.previews
+            .forget_removed(&self.profile.devices, &update.profile.devices, cx);
         self.profile = update.profile;
         self.status = self
             .status_for(&self.profile.server)
@@ -284,6 +289,7 @@ mod tests {
             reason: Problem::CertMismatch,
         };
         let mut workspace = Workspace {
+            previews: Default::default(),
             lan: Controller::lan(&profile),
             profile,
             status: ServerState::Connected,

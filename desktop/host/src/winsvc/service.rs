@@ -1,8 +1,8 @@
 //! `--service`：系统服务（SYSTEM，会话 0）。
 //!
-//! 只做一件事：在当前的控制台会话里以 SYSTEM 身份运行被控端（`airhand.exe --agent`，见 [`super::agent`]），并看护它：
+//! 只做一件事：在当前的交互会话里以 SYSTEM 身份运行被控端（`airhand.exe --agent`，见 [`super::agent`]），并看护它：
 //!
-//! * 控制台会话变了（切换用户、注销后回到登录界面）就把被控端挪过去；
+//! * 交互会话变了（切换用户、注销后回到登录界面）就把被控端挪过去；
 //! * 被控端意外退出就重新启动（退避 1 → 30 秒，运行超过一分钟后从头算）；
 //! * 关掉开机自动启动时，被控端因为没有托盘退出，服务也停止（包括 Windows 快速启动，见 #105）；
 //! * 服务停止时通知被控端退出（它会断开控制端、关闭到服务器的连接），5 秒内没有退出就强制结束。
@@ -22,7 +22,11 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
     TokenPrimary, TokenSessionId,
 };
-use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSION_INFOW, WTSActive, WTSConnected,
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+    WTSQuerySessionInformationW, WTSUserName,
+};
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
     SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
@@ -39,6 +43,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
+use super::target::{WtsSession, pick_target_session};
 use super::{Owned, SERVICE_NAME};
 
 struct Globals {
@@ -193,15 +198,87 @@ impl Agent {
     }
 }
 
-const NO_SESSION: u32 = 0xFFFF_FFFF;
+/// 只报告是否无人登录。查询失败时不能据此判定是登录界面。
+pub(crate) fn awaiting_sign_in() -> bool {
+    session_has_user(WTS_CURRENT_SESSION) == Some(false)
+}
+
+fn session_has_user(session_id: u32) -> Option<bool> {
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            WTSUserName,
+            &mut buf,
+            &mut bytes,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        if buf.is_null() {
+            return None;
+        }
+        let has_user = (bytes >= 2).then(|| *buf.0 != 0);
+        WTSFreeMemory(buf.0.cast());
+        has_user
+    }
+}
+
+/// 查询当前最活跃的目标会话（覆盖物理控制台与活跃的 RDP 会话）。
+pub(super) fn target_session() -> Option<u32> {
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    let mut ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+    let mut count = 0u32;
+    let sessions = unsafe {
+        if WTSEnumerateSessionsW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut ptr, &mut count)
+            .is_ok()
+            && !ptr.is_null()
+        {
+            let slice = std::slice::from_raw_parts(ptr, count as usize);
+            let list: Vec<WtsSession> = slice
+                .iter()
+                .map(|s| {
+                    let active = s.State == WTSActive;
+                    let has_user =
+                        active && s.SessionId != 0 && session_has_user(s.SessionId) == Some(true);
+                    let connected_console = s.State == WTSConnected
+                        && !s.pWinStationName.is_null()
+                        && s.pWinStationName
+                            .to_string()
+                            .is_ok_and(|n| n.eq_ignore_ascii_case("Console"));
+                    WtsSession {
+                        id: s.SessionId,
+                        active,
+                        has_user,
+                        connected_console,
+                    }
+                })
+                .collect();
+            WTSFreeMemory(ptr.cast());
+            list
+        } else {
+            Vec::new()
+        }
+    };
+    pick_target_session(console, &sessions)
+}
 
 fn supervise(stop: &Owned, session_changed: &Owned) {
     let mut agent: Option<Agent> = None;
     let mut backoff = Duration::from_secs(1);
     let mut next_try = Instant::now();
+    let mut last_target = None;
     loop {
-        // 0xFFFFFFFF：正在切换会话；会话 0 不能显示界面
-        let console = unsafe { WTSGetActiveConsoleSessionId() };
+        let target = target_session();
+        // 旧会话在注销时启动失败，不应让新出现的登录桌面也等最多 30 秒。
+        if target.is_some() && target != last_target {
+            last_target = target;
+            backoff = Duration::from_secs(1);
+            next_try = Instant::now();
+        }
         if let Some(a) = &agent {
             if a.exited() {
                 super::firewall::cleanup();
@@ -220,14 +297,17 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
                 if ran > Duration::from_secs(60) {
                     backoff = Duration::from_secs(1);
                 }
-                next_try = Instant::now() + backoff;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                if target == Some(a.session) {
+                    next_try = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
                 agent = None;
-            } else if console != NO_SESSION && console != 0 && a.session != console {
+            } else if let Some(to) = target
+                && a.session != to
+            {
                 info!(
                     from = a.session,
-                    to = console,
-                    "the console session changed, moving the host"
+                    to, "the active interactive session changed, moving the host"
                 );
                 if let Some(a) = agent.take() {
                     a.stop();
@@ -236,14 +316,17 @@ fn supervise(stop: &Owned, session_changed: &Owned) {
                 next_try = Instant::now();
             }
         }
-        if agent.is_none() && console != NO_SESSION && console != 0 && Instant::now() >= next_try {
-            match spawn_agent(console) {
+        if agent.is_none()
+            && let Some(session) = target
+            && Instant::now() >= next_try
+        {
+            match spawn_agent(session) {
                 Ok(a) => {
-                    info!(session = console, "host started");
+                    info!(session, "host started");
                     agent = Some(a);
                 }
                 Err(e) => {
-                    warn!(session = console, "can't start the host: {e:#}");
+                    warn!(session, "can't start the host: {e:#}");
                     next_try = Instant::now() + backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }

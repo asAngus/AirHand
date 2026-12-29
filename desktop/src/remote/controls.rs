@@ -161,6 +161,7 @@ pub(super) fn combos(platform: Option<Platform>) -> &'static [Combo] {
         ],
         Some(Platform::Mac) => &[
             ("⌘ Tab", &["MetaLeft", "Tab"]),
+            ("⌘ `", &["MetaLeft", "Backquote"]),
             ("⌘ Space", &["MetaLeft", "Space"]),
             ("Ctrl+↑", &["ControlLeft", "ArrowUp"]),
             ("⌘ ⌥ Esc", &["MetaLeft", "AltLeft", "Escape"]),
@@ -214,6 +215,7 @@ impl Remote {
         self.stop_sharing();
         self.stop_screen();
         self.annotation = Default::default();
+        self.clear_resolution_modes();
         self.display = Default::default();
         self.tools.clear_offers();
         self.switch_panel(w);
@@ -438,16 +440,20 @@ impl Remote {
         self.input(events);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn shortcut_target(&self) -> bool {
         self.access.desktop_control(self.launch.mode, self.platform)
             && self.keyboard_ready()
             && !self.settings.video_paused
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn can_forward_shortcuts(&self, w: &Window) -> bool {
         self.shortcut_target()
+            && input::forward_system_keys(
+                self.launch.device.system_keys.as_deref(),
+                w.is_fullscreen(),
+            )
             && self.tiles.iter().any(Option::is_some)
             && focused(&self.focus, w)
             && self.dock.panel.is_none()
@@ -455,7 +461,7 @@ impl Remote {
     }
 
     pub(super) fn check_keyboard(&mut self, w: &Window, _cx: &Context<Self>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.can_forward_shortcuts(w) {
             if self.keyboard.locked() && !self.keyboard.lock_active() {
                 self.release();
@@ -475,7 +481,7 @@ impl Remote {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn shortcut_wake(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.check_keyboard(w, cx);
         if self.keyboard.locked() {
@@ -498,7 +504,7 @@ impl Remote {
             return;
         }
         if self.keyboard.consumed(key, down) {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if !down && self.keyboard.ready_for_shortcuts() {
                 self.check_keyboard(w, cx);
             }
@@ -530,7 +536,7 @@ impl Remote {
         {
             if down && !repeat {
                 self.release();
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 self.keyboard.pause_shortcuts();
                 cx.notify();
             }
@@ -565,7 +571,7 @@ impl Remote {
             local = false;
             self.check_keyboard(w, cx);
             self.keyboard_input(w, |k, o| k.key_event(key, down, repeat, o));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if !down && self.keyboard.ready_for_shortcuts() {
                 self.check_keyboard(w, cx);
             }
@@ -586,7 +592,7 @@ impl Remote {
         if !self.key_editor.editing() && self.keyboard_ready() && focused(&self.focus, w) {
             self.check_keyboard(w, cx);
             self.keyboard_input(w, |k, o| k.modifiers_changed(event.modifiers, o));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if !event.modifiers.modified() && self.keyboard.ready_for_shortcuts() {
                 self.check_keyboard(w, cx);
             }

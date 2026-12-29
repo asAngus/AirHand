@@ -87,6 +87,7 @@ impl Place {
             | HostMsg::Mic { .. }
             | HostMsg::Camera { .. }
             | HostMsg::Annotation { .. }
+            | HostMsg::DisplayModes { .. }
             | HostMsg::HostMute { .. }
             | HostMsg::ViewOnly { .. }
             | HostMsg::VirtualDisplay(_)
@@ -97,7 +98,7 @@ impl Place {
             | HostMsg::Gamepad { .. }
             | HostMsg::Files(_)
             // 终端的输出按顺序排队（排满了稍后再试，见 super::terminal）
-            | HostMsg::Terminal(_) => queued(None),
+            | HostMsg::Terminal(_) | HostMsg::Tunnel(_) => queued(None),
         }
     }
 
@@ -354,6 +355,7 @@ mod tests {
 
     fn hello(name: &str) -> HostMsg {
         HostMsg::Hello(HostHello {
+            file_drop: false,
             hostname: "PC".into(),
             os: "test".into(),
             version: "0".into(),

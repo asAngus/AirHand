@@ -123,6 +123,14 @@ impl Worker {
     }
 }
 
+/// Snapshots and the preferences that control them share the ordered user I/O queue.
+pub(crate) fn history_io<T: Send + 'static>(
+    cx: &App,
+    work: impl FnOnce(&airhand_paths::DesktopPaths) -> T + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<T> {
+    cx.global::<State>().worker.submit(work)
+}
+
 pub fn generation(cx: &App) -> u64 {
     cx.global::<State>().generation
 }

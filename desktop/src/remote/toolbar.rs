@@ -856,6 +856,20 @@ impl Remote {
                 tr("显示器", "Displays"),
             ));
         }
+        if self.may_capture_preview() {
+            bar.push(
+                action(
+                    cx,
+                    "snapshot",
+                    "image",
+                    tr("保存设备快照", "Save device snapshot"),
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.capture_preview(sid, false, w, cx);
+                    w.focus(&this.focus, cx);
+                })),
+            );
+        }
         if self.launch.mode.has_audio() {
             let (icon, label) = if self.launch.audio_enabled() {
                 ("volume-2", tr("静音本机", "Mute here"))
@@ -894,6 +908,9 @@ impl Remote {
                     if !this.view_only && this.sid() == Some(sid) && this.privacy == Some(state) {
                         this.stop_annotation();
                         this.launch.device.auto_privacy = on;
+                        if on {
+                            this.preview_job = None;
+                        }
                         this.send(Command::Privacy { sid, on });
                     }
                     w.focus(&this.focus, cx);

@@ -695,6 +695,8 @@ impl Hub {
             .filter(|d| configured(profile, &d.server))
             .collect::<Vec<_>>();
         let total = devices.len();
+        let history = &self.workspace.read(cx).previews;
+        let options = history.options;
         let digits = query.replace(char::is_whitespace, "");
         let mut entries = column().gap_1();
         let mut count = 0;
@@ -712,14 +714,68 @@ impl Hub {
             let id = key.element_id("device");
             let page = Page::Device(key);
             let selected = self.page == page;
-            let (color, _) = self.presence(d, cx);
+            let (color, status) = self.presence(d, cx);
             count += 1;
             let code = code_label(&d.code);
-            let title = format!("{} · {code} · {relay}", d.title());
+            let title = format!("{} · {code} · {relay} · {status}", d.title());
+            let picture = if !self.collapsed && options.is_some_and(|o| o.cards) {
+                history.image(d)
+            } else {
+                None
+            };
+            let row_height = if self.collapsed {
+                54.
+            } else if picture.is_some() {
+                168.
+            } else {
+                68.
+            };
+            let badge = device_badge(
+                &d.os,
+                if selected { shade(BLUE) } else { shade(MUTED) },
+                32.,
+            )
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-2.))
+                    .bottom(px(-2.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(elevated())
+                    .child(dot(color)),
+            );
+            let label =
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(10.))
+                    .child(badge)
+                    .when(!self.collapsed, |r| {
+                        r.child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(px(18.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(d.title()),
+                                )
+                                .child(
+                                    note(format!("{code} · {status}"))
+                                        .text_size(px(12.))
+                                        .truncate(),
+                                )
+                                .child(note(relay).text_size(px(12.)).truncate()),
+                        )
+                    });
             entries =
                 entries.child(
                     nav_item(id, title.clone(), selected)
-                        .h(px(if self.collapsed { 54. } else { 68. }))
+                        .h(px(row_height))
                         .px(px(6.))
                         .tooltip(move |w, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(w, cx)
@@ -727,40 +783,18 @@ impl Hub {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select(page.clone(), window, cx)
                         }))
-                        .child(
-                            device_badge(
-                                &d.os,
-                                if selected { shade(BLUE) } else { shade(MUTED) },
-                                32.,
-                            )
-                            .relative()
-                            .child(
+                        .when_some(picture, |entry, image| {
+                            entry.flex_col().justify_center().gap_1().child(
                                 div()
-                                    .absolute()
-                                    .right(px(-2.))
-                                    .bottom(px(-2.))
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(elevated())
-                                    .child(dot(color)),
-                            ),
-                        )
-                        .when(!self.collapsed, |row| {
-                            row.child(
-                                column()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .line_height(px(18.))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(d.title()),
-                                    )
-                                    .child(note(code).text_size(px(12.)).truncate())
-                                    .child(note(relay).text_size(px(12.)).truncate()),
+                                    .w_full()
+                                    .h(px(96.))
+                                    .rounded(px(7.))
+                                    .overflow_hidden()
+                                    .bg(wash())
+                                    .child(img(image).object_fit(ObjectFit::Contain).size_full()),
                             )
-                        }),
+                        })
+                        .child(label),
                 );
         }
         if count == 0 && !self.collapsed {
@@ -838,6 +872,28 @@ impl Hub {
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
+                        .when_some(options, |r, opts| {
+                            let (glyph, tip) = if opts.cards {
+                                ("list", tr("切换到列表", "Show list"))
+                            } else {
+                                ("layout-grid", tr("显示设备快照", "Show snapshots"))
+                            };
+                            r.child(
+                                Button::new("device-view")
+                                    .compact()
+                                    .ghost()
+                                    .icon(icon(glyph, 15.))
+                                    .accessibility_label(tip)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.workspace.update(cx, |state, cx| {
+                                            if let Some(mut opts) = state.previews.options {
+                                                opts.cards = !opts.cards;
+                                                state.previews.set_options(opts, cx);
+                                            }
+                                        });
+                                    })),
+                            )
+                        })
                         .child(
                             note(total.to_string())
                                 .rounded_full()

@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use airhand_proto::files::{FileEntry, FileError, FileKind, MAX_DEPTH, valid_name};
+use bytes::Bytes;
 
 use super::{Provider, matches_offered_root};
 
@@ -21,6 +22,54 @@ fn valid_local_name(name: &str) -> bool {
         && Path::new(name)
             .components()
             .eq([Component::Normal(name.as_ref())])
+}
+
+/// 内存里的单个文件（例如剪贴板图片）：通过 [`Provider`] 走文件通道按需流式读取。
+pub struct MemoryFile {
+    name: String,
+    data: Bytes,
+}
+
+impl MemoryFile {
+    pub fn new(name: impl Into<String>, data: Bytes) -> Self {
+        Self {
+            name: name.into(),
+            data,
+        }
+    }
+
+    fn entry(&self) -> FileEntry {
+        FileEntry {
+            path: vec![self.name.clone()],
+            kind: FileKind::File,
+            size: self.data.len() as u64,
+            mtime: None,
+            target: None,
+        }
+    }
+}
+
+impl Provider for MemoryFile {
+    fn items(&self) -> Vec<FileEntry> {
+        vec![self.entry()]
+    }
+
+    fn read_dir(&self, _path: &[String]) -> Result<Vec<FileEntry>, FileError> {
+        Err(FileError::NotFound)
+    }
+
+    fn open(
+        &self,
+        path: &[String],
+        offset: u64,
+    ) -> Result<(Box<dyn Read + Send>, FileEntry), FileError> {
+        if path.len() != 1 || path[0] != self.name {
+            return Err(FileError::NotFound);
+        }
+        let mut cursor = std::io::Cursor::new(self.data.clone());
+        cursor.set_position(offset.min(self.data.len() as u64));
+        Ok((Box::new(cursor), self.entry()))
+    }
 }
 
 /// 本机磁盘上的一组文件（见模块说明）

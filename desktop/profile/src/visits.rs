@@ -156,6 +156,28 @@ mod tests {
         assert!(!data.contains("do-not-copy") && !data.contains("also-private"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "set AIRHAND_TEST_LEGACY_COPY to a private 0.5 config.toml copy"]
+    fn verify_local_visit_copy() {
+        let path = std::path::PathBuf::from(std::env::var_os("AIRHAND_TEST_LEGACY_COPY").unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let paths = DesktopPaths::isolated(root.path()).unwrap();
+        let original = storage::read_file(&path, true).unwrap();
+        let doc = legacy::document(&path).unwrap();
+        let count = doc
+            .get("visit")
+            .and_then(Item::as_array_of_tables)
+            .map_or(0, |v| v.len().min(LIMIT));
+        let rows = open_at(&paths.controller, Some(&path)).unwrap();
+        assert_eq!(rows.len(), count);
+        assert!(rows == open_at(&paths.controller, None).unwrap());
+        save(&paths, &[]).unwrap();
+        assert!(open_at(&paths.controller, Some(&path)).unwrap().is_empty());
+        assert!(storage::read_file(&path, true).unwrap().as_slice() == original.as_slice());
+        eprintln!("Verified {count} incoming visits in the offline copy.");
+    }
+
     #[test]
     fn clear_does_not_reimport_the_original_file() {
         let root = tempfile::tempdir().unwrap();

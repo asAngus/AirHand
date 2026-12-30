@@ -1,6 +1,18 @@
 //! Translate GPUI input to the physical key codes and wheel units used by Airhand.
 use airhand_proto::session::{InputEvent, MouseButton};
-use gpui_kit::{Keystroke, Modifiers, MouseButton as GpuiButton, NavigationDirection, ScrollDelta};
+use gpui_kit::{
+    KeyBinding, Keystroke, Modifiers, MouseButton as GpuiButton, NavigationDirection, NoAction,
+    ScrollDelta,
+};
+
+// GPUI's Root binds Tab before key_down listeners run. Mask only its focus
+// traversal while the remote keyboard owns focus, preserving the original
+// key, repeat flags, mappings and key-up path for both kinds of window.
+pub const REMOTE_CONTEXT: &str = "AirhandRemoteKeyboard";
+
+pub fn remote_key_bindings() -> [KeyBinding; 2] {
+    ["tab", "shift-tab"].map(|key| KeyBinding::new(key, NoAction {}, Some(REMOTE_CONTEXT)))
+}
 
 pub mod mapping;
 #[cfg(windows)]
@@ -501,6 +513,53 @@ impl MouseButtons {
 mod tests {
     use super::*;
     use gpui_kit::{point, px};
+
+    #[test]
+    fn remote_focus_bypasses_tab_traversal_and_forwards_physical_edges() {
+        use gpui_kit::{KeyContext, Keymap, base::input::IndentInline};
+
+        // The Root actions are private. Model their bindings with a public
+        // action to test GPUI's actual context resolution before key_down.
+        let mut map = Keymap::new(vec![
+            KeyBinding::new("tab", IndentInline, Some("Root")),
+            KeyBinding::new("shift-tab", IndentInline, Some("Root")),
+        ]);
+        map.add_bindings(remote_key_bindings());
+        let root = KeyContext::parse("Root").unwrap();
+        let remote = KeyContext::parse(REMOTE_CONTEXT).unwrap();
+        for name in ["tab", "shift-tab"] {
+            let key = Keystroke::parse(name).unwrap();
+            let input = std::slice::from_ref(&key);
+            assert_eq!(
+                map.bindings_for_input(input, std::slice::from_ref(&root))
+                    .0
+                    .len(),
+                1
+            );
+            let (bindings, pending) =
+                map.bindings_for_input(input, &[root.clone(), remote.clone()]);
+            assert!(bindings.is_empty() && !pending);
+
+            let mut keyboard = Keyboard::default();
+            let options = KeyOptions::default();
+            let mut expected = Vec::new();
+            if key.modifiers.shift {
+                expected.push(edge("ShiftLeft", true));
+            }
+            expected.push(edge("Tab", true));
+            assert_eq!(keyboard.key_event(&key, true, false, options), expected);
+            assert_eq!(
+                keyboard.key_event(&key, true, true, options),
+                [edge("Tab", true)]
+            );
+            assert_eq!(
+                keyboard.key_event(&key, false, false, options),
+                [edge("Tab", false)]
+            );
+            keyboard.modifiers_changed(Modifiers::none(), options);
+            assert!(!keyboard.pressed());
+        }
+    }
 
     #[test]
     fn desktop_keys_use_physical_codes() {

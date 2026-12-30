@@ -1228,6 +1228,9 @@ impl Render for Remote {
         let (bar, popup) = self.toolbar(sid, window, cx);
         self.refresh_cursor(window, cx);
         let caption = session_caption(window, self.launch.title());
+        let remote_keyboard = self.focus.is_focused(window)
+            && !self.view_only
+            && (self.terminal.is_some() || self.keyboard_ready());
         // DirectComposition clips the pixels but GPUI hit-tests the full
         // native surface. A panned picture can extend behind the caption, so
         // keep its drag region and window controls on the overlay as well.
@@ -1241,6 +1244,7 @@ impl Render for Remote {
             .text_color(white())
             .text_size(px(14.))
             .track_focus(&self.focus)
+            .when(remote_keyboard, |el| el.key_context(input::REMOTE_CONTEXT))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 if this.key_editor.recording() && w.is_window_active() {
                     if !e.is_held && this.record_key(&e.keystroke, w, cx) {

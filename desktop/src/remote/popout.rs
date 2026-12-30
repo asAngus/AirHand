@@ -712,7 +712,9 @@ impl Render for Popout {
                 image.size(0),
             )
         });
-        if self.mode == Mode::Control && self.rect.is_some() && controls::focused(&self.focus, w) {
+        let remote_keyboard =
+            self.mode == Mode::Control && self.rect.is_some() && controls::focused(&self.focus, w);
+        if remote_keyboard {
             self.input
                 .keyboard
                 .prime_caps(self.sync_caps.then(|| w.capslock().on));
@@ -808,6 +810,7 @@ impl Render for Popout {
             .text_color(white())
             .text_size(px(14.))
             .track_focus(&self.focus)
+            .when(remote_keyboard, |el| el.key_context(input::REMOTE_CONTEXT))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 if this.input.keyboard.consumed(&e.keystroke, true) {
                     cx.stop_propagation();

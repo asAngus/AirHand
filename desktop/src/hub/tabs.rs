@@ -5,6 +5,8 @@ use crate::remote::TabEvent;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::tooltip::Tooltip;
 
+const HOME_ICON: &str = "house";
+
 #[derive(Default)]
 pub(super) struct Tabs {
     views: Vec<Entity<Remote>>,
@@ -249,7 +251,7 @@ impl Hub {
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!home, |t| t.hover(|s| s.bg(wash())))
-            .child(icon("home", 14.))
+            .child(icon(HOME_ICON, 14.))
             .child(label)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, w, cx| this.select_tab(None, w, cx)));
@@ -400,6 +402,23 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::{matches_draft, neighbor};
+
+    #[test]
+    fn tab_icons_are_in_the_desktop_asset_bundle() {
+        use gpui_kit::{AssetSource, assets::AllAssets};
+
+        for name in [
+            super::HOME_ICON,
+            "monitor",
+            "x",
+            "plus",
+            "panel-left-open",
+            "panel-left-close",
+        ] {
+            let path = format!("icons/{name}.svg");
+            assert!(AllAssets.load(&path).unwrap().is_some(), "{path}");
+        }
+    }
 
     #[test]
     fn clear_only_the_guest_draft_on_its_own_relay() {

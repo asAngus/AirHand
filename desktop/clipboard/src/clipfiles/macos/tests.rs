@@ -301,3 +301,28 @@ fn a_missing_volume_does_not_block_another_receive() {
     assert_eq!(first.read_dir().unwrap().count(), 0);
     assert_eq!(pending(&storage).count(), 0);
 }
+
+#[test]
+fn finder_budget_is_shared_across_all_files_and_directories() {
+    let mut limit = super::Budget {
+        bytes: 8,
+        entries: 4,
+    };
+    let mut first = entry(&["first"], FileKind::File);
+    first.size = 3;
+    limit
+        .charge(&[first, entry(&["folder"], FileKind::Dir)])
+        .unwrap();
+    let mut second = entry(&["second"], FileKind::File);
+    second.size = 5;
+    limit.charge(&[second.clone()]).unwrap();
+    assert_eq!(limit.bytes, 0);
+    second.size = u64::MAX;
+    assert!(limit.charge(&[second]).is_err());
+    let mut names = super::Budget {
+        bytes: 10,
+        entries: 1,
+    };
+    names.charge(&[entry(&["empty"], FileKind::Dir)]).unwrap();
+    assert!(names.charge(&[entry(&["empty2"], FileKind::Dir)]).is_err());
+}

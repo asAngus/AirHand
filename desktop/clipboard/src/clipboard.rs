@@ -1,4 +1,4 @@
-//! 剪贴板双向同步（被控端与控制端共用）：文本、图片，以及复制的文件（只发清单，粘贴时才传，见 `airhand_link::files`）。
+//! 剪贴板双向同步（被控端与控制端共用）：文本、图片，以及复制的文件（传输时机由接收平台决定，见 `airhand_link::files`）。
 //!
 //! * 检测到变化后才读取内容：Windows 用 `GetClipboardSequenceNumber`，Linux 用 XFIXES 的
 //!   选择所有者变化通知，macOS 用 `NSPasteboard.changeCount`（都不需要读取内容，几乎零开销）；
@@ -459,12 +459,63 @@ pub(crate) fn discard_reads() {
     reader().discard();
 }
 
+/// A file paste is tied to both the OS copy and this particular clipboard
+/// lease. An old task cannot resume after a disconnect or a change of window.
+#[derive(Clone)]
+pub struct FilePaste {
+    seq: u32,
+    local_files: Weak<AtomicU64>,
+}
+
+impl FilePaste {
+    pub fn current(&self) -> bool {
+        self.valid_at(sequence())
+    }
+
+    fn valid_at(&self, seq: u32) -> bool {
+        self.seq == seq
+            && self
+                .local_files
+                .upgrade()
+                .is_some_and(|active| active.load(Ordering::Acquire) == u64::from(seq) + 1)
+    }
+
+    /// Called off the UI thread. Never send a virtual file or a cached
+    /// selection from another peer back as a local file.
+    pub fn paths(&self) -> Option<Vec<std::path::PathBuf>> {
+        if !self.current() || crate::clipfiles::is_ours() {
+            return None;
+        }
+        let paths = local_files().ok()??;
+        (self.current() && paths.iter().all(|p| !crate::clipfiles::is_our_path(p))).then_some(paths)
+    }
+}
+
+fn new_file_selection() -> bool {
+    // A fast Cmd+V can beat both ticks of the async clipboard reader. Inspect
+    // only advertised types here; file URLs and metadata are read off-thread.
+    #[cfg(target_os = "macos")]
+    return objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSPasteboard::generalPasteboard()
+            .types()
+            .is_some_and(|types| {
+                types
+                    .iter()
+                    .any(|t| *t == *objc2_foundation::ns_string!("public.file-url"))
+            })
+    });
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// 单个会话的同步状态。
 pub struct ClipSync {
     last_seq: u32,
     /// An older write may already be in the OS, or the initial sequence unavailable.
     rebase: bool,
     synced: Arc<AtomicU64>,
+    /// Only a new local file copy during this lease may drive a paste shortcut.
+    local_files: Arc<AtomicU64>,
     /// 最近放进本机剪贴板的对方的文件。后台 OLE / FUSE 任务只拿弱引用，关闭同步就不再放置。
     applied: Mutex<Option<Arc<RemoteOffer>>>,
 }
@@ -487,6 +538,7 @@ impl ClipSync {
             last_seq,
             rebase: rebase || (cfg!(windows) && last_seq == 0),
             synced: Arc::new(AtomicU64::new(0)),
+            local_files: Arc::default(),
             applied: Mutex::new(None),
         }
     }
@@ -513,6 +565,29 @@ impl ClipSync {
             .map(RemoteOffer::key)
     }
 
+    pub(crate) fn file_paste(&mut self) -> Option<FilePaste> {
+        if self.rebase || writer().busy() {
+            return None;
+        }
+        let seq = sequence();
+        if self.last_seq != seq
+            && !crate::clipfiles::is_ours()
+            && new_file_selection()
+            && sequence() == seq
+        {
+            // Claim before the next poll so that a background Offer cannot
+            // race this user-initiated Drop for the very same selection.
+            self.last_seq = seq;
+            self.local_files
+                .store(u64::from(seq) + 1, Ordering::Release);
+        }
+        let paste = FilePaste {
+            seq,
+            local_files: Arc::downgrade(&self.local_files),
+        };
+        paste.valid_at(seq).then_some(paste)
+    }
+
     /// Only publish asynchronously prepared files for the exact copy we read.
     pub fn current_copy(&self) -> Option<u32> {
         (!self.rebase && !writer().busy() && self.last_seq == sequence()).then_some(self.last_seq)
@@ -533,16 +608,23 @@ impl ClipSync {
             return None;
         }
         self.last_seq = seq;
+        let files = matches!(clip.as_deref(), Some(Clip::Files(_)));
+        self.local_files.store(
+            if files { u64::from(seq) + 1 } else { 0 },
+            Ordering::Release,
+        );
         let clip = clip?;
         let h = hash_clip(&clip);
-        if self.synced.swap(h, Ordering::AcqRel) == h {
+        // Copying the same path again may select a new revision of the file.
+        if self.synced.swap(h, Ordering::AcqRel) == h && !files {
             return None;
         }
         Some((*clip).clone())
     }
 
-    /// 只有带位图标记的公告才取回像素；普通文件仍由 [`crate::clipfiles`] 放置、粘贴时才传。
+    /// 位图单独解码，普通文件交给各平台的剪贴板适配器。
     pub fn apply_files(&self, offer: RemoteOffer) {
+        self.local_files.store(0, Ordering::Release);
         // 之后本机再复制同样的东西也要同步过去
         self.synced.store(0, Ordering::Release);
         if let Some(file) = offer.image() {
@@ -562,6 +644,7 @@ impl ClipSync {
         if text.len() > MAX_CLIPBOARD_TEXT {
             return;
         }
+        self.local_files.store(0, Ordering::Release);
         #[cfg(target_os = "macos")]
         self.withdraw_files();
         if !writer().busy() && self.synced.load(Ordering::Acquire) == hash(&text) {
@@ -598,6 +681,24 @@ impl Drop for ClipSync {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn file_paste_requires_the_same_copy_and_live_lease() {
+        let sync = ClipSync::at_sequence(70, false);
+        let paste = FilePaste {
+            seq: 70,
+            local_files: Arc::downgrade(&sync.local_files),
+        };
+        assert!(!paste.valid_at(70)); // predates authorization
+        sync.local_files.store(71, Ordering::Release);
+        assert!(paste.valid_at(70));
+        assert!(!paste.valid_at(72));
+        sync.local_files.store(0, Ordering::Release);
+        assert!(!paste.valid_at(70)); // remote copy superseded the local files
+        sync.local_files.store(71, Ordering::Release);
+        drop(sync);
+        assert!(!paste.valid_at(70));
+    }
 
     #[test]
     fn an_in_flight_write_from_a_previous_session_is_not_a_new_copy() {

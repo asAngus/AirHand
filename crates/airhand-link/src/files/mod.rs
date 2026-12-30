@@ -180,11 +180,11 @@ impl Files {
         serve::offer(&self.0, serve::Source::Local(provider), false)
     }
 
-    /// On a desktop window switch revoke all published local files and
+    /// On a desktop window switch revoke all published clipboard files and
     /// platform readers. Never pass on a bitmap, a stale offer or a path on A.
     pub(crate) fn detach_copy(&self, offer: Option<RemoteOffer>) -> Option<RemoteOffer> {
         if let Some(copy) = offer.and_then(|o| o.detach(&self.0)) {
-            serve::close(&self.0);
+            serve::revoke(&self.0, true);
             self.0.ready.send_replace(ReadyState::Idle);
             Some(copy)
         } else {
@@ -384,7 +384,7 @@ impl Files {
         if !blocked {
             self.0.blocked.fetch_and(!reason, Ordering::AcqRel);
         } else if self.0.blocked.fetch_or(reason, Ordering::AcqRel) & reason == 0 {
-            self.reset();
+            self.reset(reason == CLIPBOARD_OFF);
         }
     }
 
@@ -392,8 +392,8 @@ impl Files {
         self.0.blocked.load(Ordering::Acquire) != 0
     }
 
-    pub(crate) fn reset(&self) {
-        serve::close(&self.0);
+    fn reset(&self, clipboard_only: bool) {
+        serve::revoke(&self.0, clipboard_only);
         fetch::close(&self.0);
         self.0.ready.send_replace(ReadyState::Idle);
     }
@@ -404,7 +404,7 @@ impl Files {
             return;
         }
         self.0.transport.lock().unwrap().take();
-        self.reset();
+        self.reset(false);
         self.0.peer.close();
     }
 }

@@ -1,14 +1,24 @@
 //! File drops are bound to the device, authenticated session, and display hit
 //! when the pointer was released. They never start a pairing or retry loop.
 use super::*;
+use airhand_clipboard::clipboard::FilePaste;
 use airhand_link::controller::{ClipboardMode, SessionUi, UiClosed};
 use airhand_link::files::LocalFs;
 use airhand_profile::Device;
 use std::path::PathBuf;
 use tokio::sync::watch;
 
-async fn provider(paths: Vec<PathBuf>) -> Option<Arc<LocalFs>> {
+enum Selection {
+    Paths(Vec<PathBuf>),
+    Clipboard(FilePaste),
+}
+
+async fn provider(selection: Selection) -> Option<Arc<LocalFs>> {
     tokio::task::spawn_blocking(move || {
+        let paths = match selection {
+            Selection::Paths(paths) => paths,
+            Selection::Clipboard(copy) => copy.paths()?,
+        };
         if paths.is_empty()
             || paths.len() > airhand_proto::files::MAX_OFFER
             || !paths.iter().all(|path| {
@@ -28,14 +38,10 @@ async fn provider(paths: Vec<PathBuf>) -> Option<Arc<LocalFs>> {
     .flatten()
 }
 
-fn paste_at(position: InputEvent, mac: bool) -> Vec<InputEvent> {
+const FOCUS_SETTLE: Duration = Duration::from_millis(80);
+
+fn click_at(position: InputEvent) -> Vec<InputEvent> {
     use airhand_proto::session::MouseButton;
-    let modifier = if mac { "MetaLeft" } else { "ControlLeft" };
-    let key = |code: &str, down| InputEvent::Key {
-        code: code.into(),
-        down,
-        caps_lock: None,
-    };
     vec![
         position,
         InputEvent::MouseButton {
@@ -46,14 +52,67 @@ fn paste_at(position: InputEvent, mac: bool) -> Vec<InputEvent> {
             button: MouseButton::Left,
             down: false,
         },
-        key(modifier, true),
-        key("KeyV", true),
-        key("KeyV", false),
-        key(modifier, false),
     ]
 }
 
+fn paste_keys(mac: bool) -> Vec<InputEvent> {
+    input::mapping::chord(&[if mac { "MetaLeft" } else { "ControlLeft" }, "KeyV"])
+}
+
+fn paste_shortcut(key: &Keystroke, mac: bool, options: input::KeyOptions<'_>) -> bool {
+    use input::mapping::Chord;
+    let Some(source) = Chord::capture(key) else {
+        return false;
+    };
+    if let Some(binding) = options
+        .bindings
+        .iter()
+        .find(|b| b.enabled && b.source == Some(source))
+    {
+        return Some(binding.target) == Chord::parse(if mac { "Cmd+V" } else { "Ctrl+V" });
+    }
+    Some(source)
+        == Chord::parse(if mac != options.swap {
+            "Cmd+V"
+        } else {
+            "Ctrl+V"
+        })
+}
+
 impl Remote {
+    // Older 0.6 Mac hosts acknowledge a plain Offer when the menu becomes
+    // available, before Finder can paste it. An explicit paste uses the same
+    // confirmed placement as a drop, but must never click or move the pointer.
+    pub(super) fn paste_local_files(
+        &mut self,
+        key: &Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.clipboard_wanted
+            || !self.access.control_ready(self.launch.mode)
+            || self.settings.video_paused
+            || self.locked()
+            || !paste_shortcut(
+                key,
+                self.platform == Some(Platform::Mac),
+                self.key_options(w, &self.keymaps),
+            )
+        {
+            return false;
+        }
+        let Some(copy) = self
+            .connection
+            .as_ref()
+            .and_then(|c| c.clipboard.file_paste())
+        else {
+            return false;
+        };
+        self.release();
+        self.paste_selection(Selection::Clipboard(copy), None, w, cx);
+        true
+    }
+
     pub(super) fn drop_on_video(
         &mut self,
         paths: &ExternalPaths,
@@ -80,50 +139,123 @@ impl Remote {
             cx.notify();
             return;
         }
-        let Some(sid) = self.sid() else { return };
         w.activate_window();
         w.focus(&self.focus, cx);
-        self.check_clipboard(w);
-        let Some(c) = &self.connection else { return };
-        if !c.clipboard.is_enabled() {
-            self.notice = Some(
-                tr(
-                    "请先激活此窗口并开启剪贴板同步。",
-                    "Activate this window and enable clipboard sync first.",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let files = paths.paths().to_vec();
+        self.paste_selection(
+            Selection::Paths(paths.paths().to_vec()),
+            Some(position),
+            w,
+            cx,
+        );
+    }
+
+    fn paste_selection(
+        &mut self,
+        selection: Selection,
+        position: Option<InputEvent>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sid) = self.sid() else { return };
         let controller = self.controller.clone();
         let bindings = self.screens.bindings.clone();
         let tiles = self.tiles;
-        let mut task = OwnedTask(tokio::spawn(async move {
-            let Some(provider) = provider(files).await else {
-                return false;
-            };
-            controller
-                .service
-                .offer_files_ready(sid, provider, Duration::from_secs(90))
-                .await
-                .unwrap_or(false)
-        }));
-        self.file_drop = Some(cx.spawn_in(w, async move |this, cx| {
-            let ready = (&mut task.0).await.unwrap_or(false);
-            let _ = this.update_in(cx, |view, w, cx| {
-                if view.sid() != Some(sid) { return; }
-                if ready && w.is_window_active() && controls::focused(&view.focus, w)
-                    && view.screens.bindings == bindings && view.tiles == tiles
-                    && view.interactive() && view.access.control_ready(view.launch.mode)
-                    && view.clipboard_wanted && view.connection.as_ref().is_some_and(|c| c.clipboard.is_enabled()) {
-                    view.release();
-                    view.input(paste_at(position, view.platform == Some(Platform::Mac)));
-                } else {
-                    view.notice = Some(tr("未自动粘贴。请确认对方版本支持拖放、剪贴板可用且窗口仍在前台。", "Paste cancelled. Check host drop support, clipboard access and window focus.").into());
-                }
+        let copy = match &selection {
+            Selection::Clipboard(copy) => Some(copy.clone()),
+            Selection::Paths(_) => None,
+        };
+        let valid = move |view: &Remote, w: &Window| {
+            view.sid() == Some(sid)
+                && controls::focused(&view.focus, w)
+                && view.screens.bindings == bindings
+                && view.tiles == tiles
+                && !view.locked()
+                && view.keyboard_ready()
+                && !view.settings.video_paused
+                && view.access.control_ready(view.launch.mode)
+                && view.clipboard_wanted
+                && view.syncing()
+                && copy.as_ref().is_none_or(FilePaste::current)
+        };
+        let cancel = move |view: &mut Remote, cx: &mut Context<Self>| {
+            if view.sid() == Some(sid) {
+                view.notice = Some(
+                    tr(
+                        "文件未粘贴。请检查剪贴板同步、目标窗口和文件大小。",
+                        "Files were not pasted. Check clipboard sync, focus and file size.",
+                    )
+                    .into(),
+                );
                 cx.notify();
+            }
+        };
+        self.file_drop = Some(cx.spawn_in(w, async move |this, cx| {
+            // macOS makes the drop destination key asynchronously, after GPUI
+            // delivers on_drop. Wait for activation *before* taking the lease.
+            for attempt in 0..=30 {
+                let proceed = this.update_in(cx, |view, w, cx| {
+                    if position.is_some()
+                        && !w.is_window_active()
+                        && attempt < 30
+                        && view.sid() == Some(sid)
+                    {
+                        return None;
+                    }
+                    view.check_clipboard(w);
+                    let ok = valid(view, w);
+                    if !ok {
+                        cancel(view, cx);
+                    }
+                    Some(ok)
+                });
+                match proceed {
+                    Ok(Some(true)) => break,
+                    Ok(None) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await
+                    }
+                    _ => return,
+                }
+            }
+            let mut prepare = OwnedTask(tokio::spawn(provider(selection)));
+            let files = (&mut prepare.0).await.ok().flatten();
+            let Some(files) = files.filter(|_| {
+                this.update_in(cx, |view, w, _| valid(view, w))
+                    .unwrap_or(false)
+            }) else {
+                let _ = this.update_in(cx, |view, _, cx| cancel(view, cx));
+                return;
+            };
+            let mut task = OwnedTask(tokio::spawn(async move {
+                controller
+                    .service
+                    .offer_files_ready(sid, files, Duration::from_secs(90))
+                    .await
+                    .unwrap_or(false)
+            }));
+            let ready = (&mut task.0).await.unwrap_or(false);
+            if let Some(position) = position {
+                let clicked = this.update_in(cx, |view, w, cx| {
+                    if !ready || !valid(view, w) {
+                        cancel(view, cx);
+                        return false;
+                    }
+                    view.release();
+                    view.input(click_at(position));
+                    true
+                });
+                if !matches!(clicked, Ok(true)) {
+                    return;
+                }
+                cx.background_executor().timer(FOCUS_SETTLE).await;
+            }
+            let _ = this.update_in(cx, |view, w, cx| {
+                if ready && valid(view, w) {
+                    view.input(paste_keys(view.platform == Some(Platform::Mac)));
+                } else {
+                    cancel(view, cx);
+                }
             });
         }));
     }
@@ -135,7 +267,6 @@ impl Remote {
     ) -> Option<u32> {
         if self.reusable(device, ConnectionMode::Control)
             && Arc::ptr_eq(&self.controller, controller)
-            && self.clipboard_wanted
             && self.access.control_ready(self.launch.mode)
             && self.interactive()
         {
@@ -181,7 +312,7 @@ pub(crate) async fn send_to_device(
     live: Option<u32>,
     paths: Vec<PathBuf>,
 ) -> bool {
-    let Some(files) = provider(paths).await else {
+    let Some(files) = provider(Selection::Paths(paths)).await else {
         return false;
     };
     if let Some(sid) = live {
@@ -238,7 +369,46 @@ pub(crate) async fn send_to_device(
 
 #[cfg(test)]
 mod tests {
-    use super::{InputEvent, paste_at, provider};
+    use super::{
+        Arc, Duration, FOCUS_SETTLE, InputEvent, Keystroke, LocalFs, PathBuf, Selection, click_at,
+        input, paste_keys, paste_shortcut,
+    };
+    async fn provider(paths: Vec<PathBuf>) -> Option<Arc<LocalFs>> {
+        super::provider(Selection::Paths(paths)).await
+    }
+
+    #[test]
+    fn file_paste_respects_host_modifier_swap_and_custom_bindings() {
+        let key = |key| Keystroke::parse(key).unwrap();
+        let normal = input::KeyOptions::default();
+        let swap = input::KeyOptions {
+            swap: true,
+            ..normal
+        };
+        assert!(paste_shortcut(&key("cmd-v"), true, normal));
+        assert!(paste_shortcut(&key("ctrl-v"), false, normal));
+        assert!(paste_shortcut(&key("cmd-v"), false, swap));
+        assert!(paste_shortcut(&key("ctrl-v"), true, swap));
+        for other in ["v", "cmd-c", "cmd-shift-v", "ctrl-v", "tab"] {
+            assert!(!paste_shortcut(&key(other), true, normal));
+        }
+        let rule = input::mapping::Binding {
+            name: "test".into(),
+            source: input::mapping::Chord::parse("Cmd+V"),
+            target: input::mapping::Chord::parse("Tab").unwrap(),
+            enabled: true,
+            pinned: false,
+        };
+        assert!(!paste_shortcut(
+            &key("cmd-v"),
+            true,
+            input::KeyOptions {
+                bindings: &[rule],
+                ..normal
+            }
+        ));
+    }
+
     #[test]
     fn paste_targets_the_dropped_stream_then_releases_every_key() {
         for (mac, expected) in [(true, "MetaLeft"), (false, "ControlLeft")] {
@@ -247,13 +417,27 @@ mod tests {
                 y: 0.5,
                 stream: 2,
             };
-            let actions = paste_at(pos.clone(), mac);
-            assert_eq!(actions[0], pos);
+            let click = click_at(pos.clone());
+            assert_eq!(click[0], pos);
+            assert_eq!(click.len(), 3);
+            assert!(matches!(
+                click[2],
+                InputEvent::MouseButton { down: false, .. }
+            ));
+            assert_eq!(FOCUS_SETTLE, Duration::from_millis(80));
+            let actions = paste_keys(mac);
+            assert_eq!(actions.len(), 4);
             assert!(
-                matches!(&actions[3], InputEvent::Key { code, down: true, .. } if code == expected)
+                matches!(&actions[1], InputEvent::Key { code, down: true, .. } if code == "KeyV")
             );
             assert!(
-                matches!(&actions[6], InputEvent::Key { code, down: false, .. } if code == expected)
+                matches!(&actions[2], InputEvent::Key { code, down: false, .. } if code == "KeyV")
+            );
+            assert!(
+                matches!(&actions[0], InputEvent::Key { code, down: true, .. } if code == expected)
+            );
+            assert!(
+                matches!(&actions[3], InputEvent::Key { code, down: false, .. } if code == expected)
             );
         }
     }

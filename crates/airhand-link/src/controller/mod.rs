@@ -1302,19 +1302,20 @@ impl ControllerService {
         let files = {
             let sessions = self.inner.sessions.lock().unwrap();
             let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-            if s.tx.view_only()
-                || s.terminal
-                || s.files.paused()
-                || !s
-                    .clipboard_gate
-                    .as_ref()
-                    .is_some_and(|gate| gate.lock().unwrap().enabled())
-            {
+            let Some(gate) = &s.clipboard_gate else {
+                return Ok(false);
+            };
+            let mut gate = gate.lock().unwrap();
+            if s.tx.view_only() || s.terminal || s.files.paused() || !gate.enabled() {
                 return Ok(false);
             }
             let Some(clip) = s.files.drop_files(provider) else {
                 return Ok(false);
             };
+            // A slower metadata lookup from before this explicit paste must
+            // not replace the exact offer whose Ready we are about to await.
+            gate.invalidate();
+            s.files.remote_cleared();
             (s.files.clone(), clip)
         };
         Ok(files.0.await_clip_ready(files.1, wait).await)

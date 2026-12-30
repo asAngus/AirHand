@@ -512,6 +512,10 @@ impl Remote {
             return;
         }
         let mut local = down && !repeat;
+        if local {
+            // Don't paste into a new target after the user has moved on.
+            self.file_drop = None;
+        }
         let escape = matches!(key.key.as_str(), "escape" | "esc");
         if escape && down && !repeat {
             self.mouse.pause_auto();
@@ -567,6 +571,8 @@ impl Remote {
                 }
                 cx.notify();
             }
+        } else if self.keyboard_ready() && local && self.paste_local_files(key, w, cx) {
+            // The paste task sends the complete shortcut after placement.
         } else if self.keyboard_ready() {
             local = false;
             self.check_keyboard(w, cx);

@@ -126,7 +126,7 @@ impl Tools {
 }
 
 impl Remote {
-    fn syncing(&self) -> bool {
+    pub(super) fn syncing(&self) -> bool {
         self.connection
             .as_ref()
             .is_some_and(|c| c.clipboard.is_enabled())
@@ -436,7 +436,7 @@ impl Remote {
 
     /// The inbox belongs to the exclusive clipboard lease. Keep a visible
     /// action in the main toolbar even when the tools panel is closed. An
-    /// offer is not consent to transfer; the user still chooses a folder.
+    /// explicit folder picker remains available even if Finder staging fails.
     #[cfg(target_os = "macos")]
     pub(super) fn files_button(&self, cx: &Context<Self>) -> Option<Button> {
         use airhand_clipboard::clipfiles::macos;

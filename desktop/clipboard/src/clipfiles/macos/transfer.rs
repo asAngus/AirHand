@@ -1,4 +1,4 @@
-//! After the user accepts, materialize one top-level item at a time. Listings are
+//! Materialize one complete top-level item at a time. Listings are
 //! relative to the offered folder.
 //! Only directories we created inside the private stage can become a child's parent.
 
@@ -52,12 +52,54 @@ fn new_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-pub(super) async fn download(offer: &RemoteOffer, stage: &Stage) -> Result<(usize, usize)> {
+// Charge exactly the listings that will be materialized, without requesting
+// a second, possibly different directory tree after a preliminary size check.
+struct Budget {
+    bytes: u64,
+    entries: usize,
+}
+
+impl Budget {
+    fn charge(&mut self, items: &[FileEntry]) -> Result<()> {
+        self.entries = self
+            .entries
+            .checked_sub(items.len())
+            .context("too many items for Finder paste")?;
+        for item in items {
+            if item.kind == FileKind::File {
+                self.bytes = self
+                    .bytes
+                    .checked_sub(item.size)
+                    .context("Finder paste exceeds the cache limit")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn download(
+    offer: &RemoteOffer,
+    stage: &Stage,
+    limit: Option<u64>,
+) -> Result<(usize, usize)> {
+    let mut budget = limit.map(|bytes| Budget {
+        bytes,
+        entries: MAX_TREE,
+    });
+    if let Some(budget) = &mut budget {
+        budget.charge(offer.items())?;
+    }
     let mut buf = vec![0; CHUNK];
     save(
         offer.items(),
         stage,
-        async |path| offer.list(path, true).await.map_err(remote_error),
+        async |path| {
+            let entries = offer.list(path, true).await.map_err(remote_error)?;
+            if let Some(budget) = &mut budget {
+                budget.charge(&entries)?;
+            }
+            Ok(entries)
+        },
         async |path, entry, mut file| {
             let mut source = offer.open(path, entry.size, entry.mtime);
             while source.position() < entry.size {
@@ -76,7 +118,7 @@ pub(super) async fn download(offer: &RemoteOffer, stage: &Stage) -> Result<(usiz
 async fn save(
     items: &[FileEntry],
     stage: &Stage,
-    list: impl AsyncFn(&[String]) -> Result<Vec<FileEntry>>,
+    mut list: impl AsyncFnMut(&[String]) -> Result<Vec<FileEntry>>,
     mut fill: impl AsyncFnMut(Vec<String>, &FileEntry, File) -> Result<()>,
 ) -> Result<(usize, usize)> {
     let mut saved = 0;

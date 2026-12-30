@@ -35,9 +35,9 @@ pub trait ClipboardSync: Send + 'static {
     fn poll(&mut self) -> Option<Clip>;
     fn apply(&self, text: String);
 
-    /// 本机有程序粘贴时才去取。放好或无法放置都要调用 [`RemoteOffer::ready`]。
+    /// 按本机平台放置。写入成功回报 ready，无法放置回报 unavailable。
     fn apply_files(&self, offer: RemoteOffer) {
-        offer.ready();
+        offer.unavailable();
     }
 }
 
@@ -69,7 +69,7 @@ impl ClipboardGate {
         self.invalidate();
     }
 
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -131,7 +131,7 @@ impl LocalClipboard {
             *remote.lock().unwrap() = Some(offer.clone());
             self.adapter.lock().unwrap().apply_files(offer);
         } else {
-            offer.ready();
+            offer.unavailable();
         }
     }
 

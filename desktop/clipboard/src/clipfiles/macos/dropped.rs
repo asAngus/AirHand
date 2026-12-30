@@ -1,9 +1,10 @@
-//! Stage only explicit, authorized drops. Never auto-fetch a normal clipboard offer.
+//! Materialize synchronized Finder copies and explicit drops in a private cache.
 use super::{UI, staging, transfer};
 use airhand_link::files::RemoteOffer;
-use airhand_proto::files::{FileKind, MAX_TREE};
 use anyhow::Result;
-use objc2_app_kit::NSPasteboard;
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+use objc2_foundation::{NSArray, NSURL};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -19,37 +20,152 @@ const NO_SEQ: isize = -1;
 static OUR_CHANGE_COUNT: AtomicIsize = AtomicIsize::new(NO_SEQ);
 static STAGE_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
-pub(super) fn place(owner: &Arc<RemoteOffer>) {
-    let Some(slot) = super::super::download::Active::acquire() else {
-        return owner.unavailable();
-    };
-    let lease = Arc::downgrade(owner);
-    let offer = owner.as_ref().clone();
-    let sequence = pasteboard_change_count();
-    let result = std::thread::Builder::new()
-        .name("airhand-drop".into())
-        .spawn(move || {
-            let _slot = slot;
-            let active = || {
-                lease.strong_count() != 0
-                    && offer.is_current()
-                    && pasteboard_change_count() == sequence
+/// Only the newest clipboard copy is useful. Explicit drops take priority over
+/// background copies and never compete with them for a download slot.
+#[derive(Default)]
+pub(super) struct Queue {
+    worker: Option<std::thread::JoinHandle<()>>,
+    pending: Option<Placement>,
+    running: Option<Running>,
+}
+
+struct Running {
+    key: u64,
+    explicit: bool,
+    _cancel: oneshot::Sender<()>,
+}
+
+struct Placement {
+    offer: RemoteOffer,
+    owner: std::sync::Weak<RemoteOffer>,
+    sequence: isize,
+}
+
+impl Queue {
+    pub(super) fn place(&mut self, owner: &Arc<RemoteOffer>) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|next| next.offer.is_drop() && next.offer.is_current() && !owner.is_drop())
+        {
+            return owner.unavailable();
+        }
+        if self.worker.is_none() {
+            let Ok(worker) = std::thread::Builder::new()
+                .name("airhand-clip-stage".into())
+                .spawn(Self::run)
+            else {
+                return owner.unavailable();
             };
-            if active()
-                && let Ok(paths) = offer.runtime().block_on(stage_to_cache(offer.clone()))
-                && paths.len() == offer.items().len()
-                && !paths.is_empty()
-                && active()
-                && set_pasteboard_files(&paths).is_ok()
-                && offer.is_current()
-            {
-                offer.ready();
+            self.worker = Some(worker);
+        }
+        self.preempt(owner.is_drop());
+        if let Some(old) = self.pending.replace(Placement {
+            offer: owner.as_ref().clone(),
+            owner: Arc::downgrade(owner),
+            sequence: pasteboard_change_count(),
+        }) {
+            old.offer.unavailable();
+        }
+    }
+
+    fn preempt(&mut self, explicit: bool) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|job| !job.explicit || explicit)
+        {
+            self.running.take();
+        }
+    }
+
+    pub(super) fn withdraw(&mut self, key: u64) {
+        if self.running.as_ref().is_some_and(|job| job.key == key) {
+            self.running.take();
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|next| next.offer.key() == key)
+            && let Some(next) = self.pending.take()
+        {
+            next.offer.unavailable();
+        }
+    }
+
+    pub(super) fn stop(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.running.take();
+        if let Some(next) = self.pending.take() {
+            next.offer.unavailable();
+        }
+        self.worker.take()
+    }
+
+    fn run() {
+        loop {
+            let (work, cancel) = {
+                let mut state = super::inbox().lock().unwrap();
+                let queue = &mut state.pasteboard;
+                let Some(work) = queue.pending.take() else {
+                    queue.worker.take();
+                    return;
+                };
+                let (tx, rx) = oneshot::channel();
+                queue.running = Some(Running {
+                    key: work.offer.key(),
+                    explicit: work.offer.is_drop(),
+                    _cancel: tx,
+                });
+                (work, rx)
+            };
+            let staged = work.prepare(cancel);
+            let urls = staged.as_ref().and_then(|batch| file_urls(&batch.paths));
+            // Serialize publication with withdrawal and new offers. Never hold
+            // this lock across directory enumeration or network operations.
+            let mut state = super::inbox().lock().unwrap();
+            let current = state.pasteboard.running.take().is_some() && !state.stopped;
+            let placed = urls.as_ref().is_some_and(|urls| {
+                current
+                    && work.current()
+                    && set_pasteboard_files(urls, work.sequence)
+                    && work.offer.is_current()
+                    && is_ours()
+            });
+            drop(state);
+            if placed {
+                work.offer.ready();
             } else {
-                offer.unavailable();
+                work.offer.unavailable();
+                if let Some(batch) = staged {
+                    let _ = fs::remove_dir_all(batch.dest);
+                }
             }
-        });
-    if result.is_err() {
-        owner.unavailable();
+        }
+    }
+}
+
+struct Batch {
+    dest: PathBuf,
+    paths: Vec<PathBuf>,
+}
+
+impl Placement {
+    fn current(&self) -> bool {
+        self.owner.strong_count() != 0
+            && self.offer.is_current()
+            && pasteboard_change_count() == self.sequence
+    }
+
+    fn prepare(&self, cancel: oneshot::Receiver<()>) -> Option<Batch> {
+        if !self.current() {
+            return None;
+        }
+        let _slot = super::super::download::Active::acquire()?;
+        self.offer
+            .runtime()
+            .block_on(stage_to_cache(&self.offer, cancel))
+            .ok()
+            .flatten()
     }
 }
 
@@ -96,43 +212,10 @@ pub fn is_our_path(p: &Path) -> bool {
     p.starts_with(root) || p.canonicalize().is_ok_and(|c| c.starts_with(root))
 }
 
-async fn within_auto_stage_limit(offer: &RemoteOffer) -> Option<bool> {
-    let mut total = 0u64;
-    let mut entries_count = 0usize;
-    for root in offer.items() {
-        match root.kind {
-            FileKind::File => {
-                total = total.saturating_add(root.size);
-                entries_count += 1;
-            }
-            FileKind::Dir => {
-                let list = offer.list(&root.path, true).await.ok()?;
-                if list.len() > MAX_TREE {
-                    return Some(false);
-                }
-                for e in &list {
-                    entries_count += 1;
-                    if e.kind == FileKind::File {
-                        total = total.saturating_add(e.size);
-                    }
-                    if total > AUTO_STAGE_MAX_BYTES || entries_count > MAX_TREE {
-                        return Some(false);
-                    }
-                }
-            }
-            _ => {}
-        }
-        if total > AUTO_STAGE_MAX_BYTES || entries_count > MAX_TREE {
-            return Some(false);
-        }
-    }
-    Some(entries_count > 0 && total <= AUTO_STAGE_MAX_BYTES)
-}
-
-async fn stage_to_cache(offer: RemoteOffer) -> Result<Vec<PathBuf>> {
-    if !within_auto_stage_limit(&offer).await.unwrap_or(false) {
-        return Ok(Vec::new());
-    }
+async fn stage_to_cache(
+    offer: &RemoteOffer,
+    cancel: oneshot::Receiver<()>,
+) -> Result<Option<Batch>> {
     let storage = &UI
         .get()
         .ok_or_else(|| io::Error::other("desktop not initialized"))?
@@ -142,36 +225,61 @@ async fn stage_to_cache(offer: RemoteOffer) -> Result<Vec<PathBuf>> {
     clean_stage_cache();
     let dest = root.join(format!("clip-{key}-{:032x}", rand::random::<u128>()));
     fs::DirBuilder::new().mode(0o700).create(&dest)?;
-    let (_tx, never_cancel) = oneshot::channel();
-    let saved = staging::receive(storage, &dest, never_cancel, async |stage| {
-        transfer::download(&offer, stage).await
+    let result = staging::receive(storage, &dest, cancel, async |stage| {
+        transfer::download(offer, stage, Some(AUTO_STAGE_MAX_BYTES)).await
     })
-    .await;
-    match saved {
-        Ok(Some((n, 0))) if n > 0 => {}
-        Ok(_) => {
-            let _ = fs::remove_dir_all(&dest);
-            return Ok(Vec::new());
+    .await
+    .and_then(|saved| {
+        if saved != Some((offer.items().len(), 0)) {
+            return Ok(None);
         }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&dest);
-            return Err(e);
-        }
+        let paths = fs::read_dir(&dest)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((!paths.is_empty() && paths.len() == offer.items().len()).then_some(paths))
+    });
+    if !matches!(result, Ok(Some(_))) {
+        let _ = fs::remove_dir_all(&dest);
     }
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(&dest)? {
-        let entry = entry?;
-        let path = entry.path();
-        paths.push(path);
-    }
-    Ok(paths)
+    Ok(result?.map(|paths| Batch { dest, paths }))
 }
 
-fn set_pasteboard_files(paths: &[PathBuf]) -> std::result::Result<(), arboard::Error> {
-    let mut cb = arboard::Clipboard::new()?;
-    cb.set().file_list(paths)?;
-    OUR_CHANGE_COUNT.store(pasteboard_change_count(), Ordering::Release);
-    Ok(())
+type FileUrls = NSArray<ProtocolObject<dyn NSPasteboardWriting>>;
+
+// Prepare every URL before touching the pasteboard. A partial list must never
+// clear a more recent local copy or acknowledge a partially delivered drop.
+fn file_urls(paths: &[PathBuf]) -> Option<Retained<FileUrls>> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut urls = Vec::with_capacity(paths.len());
+    for path in paths {
+        let kind = path.symlink_metadata().ok()?.file_type();
+        let url = if kind.is_dir() {
+            NSURL::from_directory_path(path)?
+        } else if kind.is_file() {
+            NSURL::from_file_path(path)?
+        } else {
+            return None;
+        };
+        urls.push(ProtocolObject::from_retained(url));
+    }
+    Some(NSArray::from_retained_slice(&urls))
+}
+
+fn set_pasteboard_files(urls: &FileUrls, expected: isize) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        if pb.changeCount() != expected {
+            return false;
+        }
+        pb.clearContents();
+        if !pb.writeObjects(urls) {
+            return false;
+        }
+        OUR_CHANGE_COUNT.store(pb.changeCount(), Ordering::Release);
+        true
+    })
 }
 
 fn cache_entry(name: &str) -> bool {
@@ -214,4 +322,85 @@ fn cache_cleanup_only_recognizes_owned_batch_names() {
     assert!(!cache_entry(
         "clip-1-01234567012345670123456701234567-backup"
     ));
+}
+
+#[test]
+fn finder_urls_require_a_complete_batch_without_links() {
+    let cache = tempfile::tempdir().unwrap();
+    let file = cache.path().join("备忘 #1.txt");
+    let folder = cache.path().join("empty");
+    let link = cache.path().join("link");
+    fs::write(&file, b"contents").unwrap();
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(file_urls(&[]).is_none());
+    assert_eq!(file_urls(&[file.clone(), folder.clone()]).unwrap().len(), 2);
+    assert!(file_urls(&[file.clone(), link]).is_none());
+    fs::remove_dir(&folder).unwrap();
+    assert!(file_urls(&[file, folder]).is_none());
+}
+
+#[test]
+fn staging_prioritizes_drops_and_cancels_only_the_affected_copy() {
+    use oneshot::error::TryRecvError::{Closed, Empty};
+    let mut queue = Queue::default();
+    for (running_drop, incoming_drop, preempt) in [
+        (false, false, true),
+        (false, true, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let (tx, mut cancelled) = oneshot::channel();
+        queue.running = Some(Running {
+            key: 100,
+            explicit: running_drop,
+            _cancel: tx,
+        });
+        queue.withdraw(101);
+        assert_eq!(cancelled.try_recv(), Err(Empty));
+        queue.preempt(incoming_drop);
+        assert_eq!(
+            cancelled.try_recv(),
+            Err(if preempt { Closed } else { Empty })
+        );
+        if !preempt {
+            queue.withdraw(100);
+            assert_eq!(cancelled.try_recv(), Err(Closed));
+        }
+    }
+}
+
+#[test]
+fn finder_paste_round_trips_a_file_and_folder_on_an_isolated_pasteboard() {
+    use objc2::ClassType;
+    let cache = tempfile::tempdir().unwrap();
+    let path = cache.path().canonicalize().unwrap();
+    let file = path.join("验收 #1 中文.txt");
+    let folder = path.join("空文件夹");
+    fs::write(&file, b"contents").unwrap();
+    fs::create_dir(&folder).unwrap();
+    let paths = vec![file, folder];
+    let urls = file_urls(&paths).unwrap();
+    objc2::rc::autoreleasepool(|_| {
+        // A named pasteboard never changes the user's general pasteboard.
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        pb.clearContents();
+        assert!(pb.writeObjects(&urls));
+        assert!(
+            pb.types()
+                .unwrap()
+                .iter()
+                .any(|t| *t == *objc2_foundation::ns_string!("public.file-url"))
+        );
+        let classes = NSArray::from_slice(&[NSURL::class()]);
+        // SAFETY: NSURL implements NSPasteboardReading. No options or other
+        // classes are supplied and every returned object is downcast below.
+        let result = unsafe { pb.readObjectsForClasses_options(&classes, None) }.unwrap();
+        let actual = result
+            .iter()
+            .map(|o| o.downcast::<NSURL>().unwrap().to_file_path().unwrap())
+            .collect::<Vec<_>>();
+        pb.clearContents();
+        assert_eq!(actual, paths);
+    });
 }

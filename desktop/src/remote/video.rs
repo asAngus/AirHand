@@ -258,6 +258,7 @@ impl Remote {
                 this.mouse.stop_motion();
             }))
             .on_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, w, cx| {
+                this.file_drop = None;
                 if this.dock.blocks(event.position) && !this.locked() {
                     return;
                 }

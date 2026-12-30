@@ -1,5 +1,5 @@
-//! macOS receives clipboard offers only through an explicit folder picker.
-//! The general pasteboard is independent.
+//! Stage clipboard offers for direct Finder paste. The picker remains available
+//! for large batches, unsupported items and explicit destination selection.
 
 macro_rules! tr {
     ($zh:literal, $en:literal) => {
@@ -43,6 +43,7 @@ static UI: OnceLock<Ui> = OnceLock::new();
 #[derive(Default)]
 struct Inbox {
     offer: Option<Arc<RemoteOffer>>,
+    pasteboard: dropped::Queue,
     choosing: bool,
     job: Option<Job>,
     stopped: bool,
@@ -93,24 +94,25 @@ fn refresh() {
 }
 
 pub(super) fn apply(offer: &Arc<RemoteOffer>) {
-    if offer.is_drop() {
-        return dropped::place(offer);
-    }
     let mut state = inbox().lock().unwrap();
-    let stopped = state.stopped;
-    if !stopped && offer.is_current() {
+    if state.stopped || !offer.is_current() || offer.items().is_empty() {
+        drop(state);
+        offer.unavailable();
+        refresh();
+        return;
+    }
+    if !offer.is_drop() {
+        // Failure to prepare a paste does not revoke the manual receive action.
         state.offer = Some(offer.clone());
     }
+    state.pasteboard.place(offer);
     drop(state);
-    offer.ready();
-    // Even an already superseded announcement can invalidate the visible one.
-    if !stopped {
-        refresh();
-    }
+    refresh();
 }
 
 pub(super) fn withdraw(key: u64) {
     let mut state = inbox().lock().unwrap();
+    state.pasteboard.withdraw(key);
     if state.offer.as_ref().is_some_and(|o| o.key() == key) {
         state.offer = None;
         drop(state);
@@ -252,7 +254,7 @@ impl Job {
             .spawn(move || {
                 let result = offer.runtime().block_on(async {
                     staging::receive(storage, &dest, rx, async |stage| {
-                        transfer::download(&offer, stage).await
+                        transfer::download(&offer, stage, None).await
                     })
                     .await
                 });
@@ -295,12 +297,15 @@ pub fn shutdown() -> io::Result<()> {
         // No profile was opened: don't resolve or touch a recovery directory.
         return Ok(());
     };
-    let job = {
+    let (job, pasteboard) = {
         let mut state = inbox().lock().unwrap();
         state.stopped = true;
         state.offer = None;
-        state.job.take()
+        (state.job.take(), state.pasteboard.stop())
     };
+    if let Some(worker) = pasteboard {
+        let _ = worker.join();
+    }
     if let Some(job) = job {
         drop(job.cancel);
         let _ = job.worker.join();

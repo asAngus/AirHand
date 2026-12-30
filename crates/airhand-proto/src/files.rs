@@ -278,8 +278,8 @@ pub enum FileMsg {
         #[n(1)]
         saved: Option<bool>,
     },
-    /// Explicit drop onto the video. On macOS only these offers may be staged
-    /// automatically, ordinary clipboard offers still require the folder picker.
+    /// Explicit paste or drop onto the video. The controller waits for a
+    /// successful placement of this exact selection before pressing paste.
     #[n(10)]
     Drop {
         #[n(0)]

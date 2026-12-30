@@ -78,6 +78,17 @@ impl ClipboardControl {
             .is_some_and(|s| s.lock().unwrap().is_some())
     }
 
+    /// Claim the local file selection only for the still-authorized session.
+    pub fn file_paste(&self) -> Option<crate::clipboard::FilePaste> {
+        self.0
+            .upgrade()?
+            .lock()
+            .unwrap()
+            .as_mut()?
+            .sync
+            .file_paste()
+    }
+
     #[cfg(target_os = "macos")]
     fn offer_key(&self) -> Option<u64> {
         self.0.upgrade()?.lock().unwrap().as_ref()?.sync.offer_key()
@@ -127,7 +138,7 @@ impl ClipboardSync for Session {
         if let Some(active) = self.0.lock().unwrap().as_ref() {
             active.sync.apply_files(offer);
         } else {
-            offer.ready();
+            offer.unavailable();
         }
     }
 }

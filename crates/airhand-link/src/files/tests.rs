@@ -765,6 +765,84 @@ async fn device_download_is_independent_of_clipboard_and_waits_for_disk() {
 }
 
 #[tokio::test]
+async fn device_download_survives_clipboard_handoff_but_clipboard_reads_stop() {
+    for keep_selection in [false, true] {
+        let mut link = pair(None).await;
+        let data = Bytes::from(content(WINDOW as usize + 100_000, 19));
+        let size = data.len() as u64;
+        let provider = Arc::new(MemoryFile::new("file", data.clone()));
+        link.giver.offer(provider.clone()).unwrap();
+        let copy = next_offer(&mut link).await;
+        let giver = link.giver.clone();
+        let task = tokio::spawn(async move { giver.save_to_downloads(provider).await });
+        let batch = next_offer(&mut link).await;
+        batch.accepting_download();
+        let mut copied = copy.open(p(&["file"]), size, None);
+        let mut dropped = batch.open(p(&["file"]), size, None);
+        let mut first = [0; 1];
+        assert_eq!(copied.read(&mut first).await.unwrap(), 1);
+        assert_eq!(dropped.read(&mut first).await.unwrap(), 1);
+        assert_eq!(serve::serving(&link.giver.0), 2);
+
+        // Hub activation can release the previous window's clipboard lease
+        // before or after the explicit transfer has started.
+        let selection = keep_selection.then(|| {
+            link.giver
+                .handle(FileMsg::Offer {
+                    clip: 3,
+                    items: one_file("remote").items(),
+                    png: false,
+                })
+                .unwrap()
+        });
+        assert_eq!(link.giver.detach_copy(selection).is_some(), keep_selection);
+        assert_eq!(serve::serving(&link.giver.0), 1);
+        assert!(!link.giver.awaiting_ready());
+        assert_eq!(read_all(&mut dropped).await.unwrap(), &data[1..]);
+        batch.ready();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn device_download_stops_on_control_loss_or_disconnect_after_handoff() {
+    for disconnect in [false, true] {
+        let mut link = pair(None).await;
+        let giver = link.giver.clone();
+        let size = WINDOW + 1;
+        let file = Arc::new(MemoryFile::new(
+            "large",
+            Bytes::from(vec![0; size as usize]),
+        ));
+        let task = tokio::spawn(async move { giver.save_to_downloads(file).await });
+        let batch = next_offer(&mut link).await;
+        batch.accepting_download();
+        link.giver.set_clipboard_enabled(false);
+        let mut reader = batch.open(p(&["large"]), size, None);
+        assert_eq!(reader.read(&mut [0; 1]).await.unwrap(), 1);
+        assert_eq!(serve::serving(&link.giver.0), 1);
+        if disconnect {
+            link.giver.close();
+        } else {
+            link.giver.set_paused(true);
+        }
+        assert_eq!(serve::serving(&link.giver.0), 0);
+        batch.ready();
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn device_download_failure_and_pause_wake_the_sender() {
     let mut pair = pair(None).await;
     for pause in [false, true] {

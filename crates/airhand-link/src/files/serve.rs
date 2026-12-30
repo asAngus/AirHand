@@ -110,6 +110,7 @@ type Tree = (Vec<String>, bool, Arc<Vec<FileEntry>>);
 
 /// 正在给的一次取用
 struct Serving {
+    clip: u32,
     credit: watch::Sender<u64>,
     cancel: watch::Sender<bool>,
     task: AbortHandle,
@@ -264,9 +265,10 @@ pub(super) fn download_message(inner: &Inner, msg: &FileMsg) -> bool {
         FileMsg::List { clip, .. }
         | FileMsg::Fetch { clip, .. }
         | FileMsg::DownloadStatus { clip, .. } => *clip == offer.clip,
-        FileMsg::Credit { fetch, .. } | FileMsg::Cancel { fetch } => {
-            local.serving.contains_key(fetch)
-        }
+        FileMsg::Credit { fetch, .. } | FileMsg::Cancel { fetch } => local
+            .serving
+            .get(fetch)
+            .is_some_and(|s| s.clip == offer.clip),
         _ => false,
     }
 }
@@ -551,6 +553,7 @@ fn walk(
 
 pub(super) fn fetch(inner: &Arc<Inner>, req: Request) {
     let fetch = req.fetch;
+    let clip = req.clip;
     let started = (|| {
         {
             let mut l = inner.local.lock().unwrap();
@@ -580,6 +583,7 @@ pub(super) fn fetch(inner: &Arc<Inner>, req: Request) {
         l.serving.insert(
             fetch,
             Serving {
+                clip,
                 credit,
                 cancel,
                 task: task.abort_handle(),
@@ -617,9 +621,18 @@ pub(super) fn cancel(inner: &Inner, fetch: u32) {
     }
 }
 
-pub(super) fn close(inner: &Inner) {
+pub(super) fn revoke(inner: &Inner, clipboard_only: bool) {
     let mut l = inner.local.lock().unwrap();
-    for (fetch, s) in l.serving.drain() {
+    // The hub can take the clipboard lease after the first download fetch.
+    // Preserve only the explicitly selected batch, never an old clipboard read.
+    if !clipboard_only && let Some((offer, _)) = l.download.take() {
+        offer.revoked.send_replace(true);
+    }
+    let download = l.download.as_ref().map(|(offer, _)| offer.clip);
+    l.serving.retain(|&fetch, s| {
+        if Some(s.clip) == download {
+            return true;
+        }
         s.cancel.send_replace(true);
         s.task.abort();
         if !*inner.closed.borrow() {
@@ -630,11 +643,9 @@ pub(super) fn close(inner: &Inner) {
                 error: FileError::Expired,
             });
         }
-    }
+        false
+    });
     for offer in l.offers.drain(..) {
-        offer.revoked.send_replace(true);
-    }
-    if let Some((offer, _)) = l.download.take() {
         offer.revoked.send_replace(true);
     }
 }

@@ -28,6 +28,16 @@ pub struct DesktopGate {
     hub: StatusHub,
 }
 
+/// A temporary code is consumed before platform confirmation. Hold protection
+/// independently of controller rows, which can be removed early on disconnect.
+struct GuestGuard(StatusHub);
+
+impl Drop for GuestGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|s| s.host.guest_sessions -= 1);
+    }
+}
+
 /// 配对状态写进 config.toml，托盘里显示配对码、暂停了没有、配对过几个
 struct ConfigStore {
     hub: StatusHub,
@@ -37,6 +47,10 @@ struct ConfigStore {
 }
 
 impl PairingStore for ConfigStore {
+    fn grant_epoch(&self) -> Option<u64> {
+        self.hub.grant_epoch()
+    }
+
     fn changed(&self, state: &PairingState) {
         let result = config::save_security(&self.server, self.identity.private(), state);
         if let Err(e) = &result {
@@ -155,6 +169,9 @@ impl DesktopGate {
     }
 
     pub(super) fn temporary_pairing(&self, enabled: bool) {
+        if self.hub.borrow().guest_active() {
+            return;
+        }
         self.pairing.set_temporary(enabled);
     }
 
@@ -182,11 +199,17 @@ impl DesktopGate {
 
     /// 本机用户换一个配对码（托盘菜单）：暂停的配对也随之恢复。配对过的控制端不受影响
     pub fn new_pairing_code(&self) {
+        if self.hub.borrow().guest_active() {
+            return;
+        }
         self.pairing.new_code();
     }
 
     /// 忘掉所有配对过的控制端（托盘菜单）：它们下次要重新输入配对码
     pub fn forget_paired(&self) {
+        if self.hub.borrow().guest_active() {
+            return;
+        }
         self.pairing.forget();
     }
 
@@ -233,7 +256,8 @@ impl DesktopGate {
                 relay: self.server.clone(),
                 session_id,
                 os: a.os.clone(),
-                used_pairing: matches!(a.admission, airhand_link::secure::Admission::Paired),
+                used_pairing: a.admission != airhand_link::secure::Admission::Known,
+                temporary: a.admission == airhand_link::secure::Admission::Temporary,
                 admitted_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |time| time.as_millis() as i64),
@@ -252,6 +276,11 @@ impl DesktopGate {
 }
 
 impl Gate for DesktopGate {
+    fn protect_guest(&self) -> Option<Box<dyn Send + Sync>> {
+        self.hub.send_modify(|s| s.host.guest_sessions += 1);
+        Some(Box::new(GuestGuard(self.hub.clone())))
+    }
+
     fn view_only(&self) -> watch::Receiver<bool> {
         VIEW_ONLY.subscribe()
     }
@@ -295,6 +324,60 @@ mod tests {
         };
         hub.send_modify(|s| s.host.relays.push(crate::status::RelayStatus::new(relay)));
         DesktopGate::load(hub.clone(), server.to_owned(), Default::default())
+    }
+
+    #[test]
+    fn guest_blocks_other_grants_and_stale_handshakes_but_keeps_existing_trust() {
+        let text = "autostart = false\n[[relays]]\nserver = 'a:4433'\nfingerprint = ''\nenabled = true\n[[relays]]\nserver = 'b:4433'\nfingerprint = ''\nenabled = true\n";
+        config::tests::with_file(text, |_| {
+            let hub = crate::status::new_hub();
+            let a = gate(&hub, "a:4433");
+            let b = gate(&hub, "b:4433");
+            let known = *Identity::generate().public();
+            assert!(b.begin_pairing().unwrap().complete(known, "known"));
+            let before = b.pairing.state();
+            let persisted = config::tests::saved()[1].security.pairing.clone();
+            let lan = DesktopGate::load(
+                hub.clone(),
+                airhand_link::lan::NAMESPACE.into(),
+                b.security(),
+            );
+            let pending = b.begin_pairing().unwrap();
+            let late = lan.begin_pairing().unwrap();
+            a.temporary_pairing(true);
+            let guest = *Identity::generate().public();
+            let attempt = a.begin_pairing().unwrap();
+            assert!(attempt.temporary());
+            let lease = a.protect_guest().unwrap();
+            assert!(attempt.complete(guest, "guest"));
+            assert!(hub.borrow().guest_active());
+            assert!(!a.is_known(&guest));
+            assert!(b.is_known(&known));
+            assert!(
+                [&a, &b, &lan]
+                    .into_iter()
+                    .all(|g| g.begin_pairing().is_none())
+            );
+            assert!(!pending.complete(guest, "denied"));
+            b.new_pairing_code();
+            b.forget_paired();
+            b.temporary_pairing(true);
+            assert_eq!(b.pairing.state(), before);
+            assert!(!hub.borrow().host.relays[1].pairing_temporary);
+            let second = b.protect_guest().unwrap();
+            drop(lease);
+            assert!(hub.borrow().guest_active());
+            drop(second);
+            assert!(!hub.borrow().guest_active());
+            assert!(!late.complete(guest, "also denied after the guest left"));
+            assert!(b.is_known(&known) && !lan.is_known(&guest));
+            assert_eq!(config::tests::saved()[1].security.pairing, persisted);
+            assert!(
+                b.begin_pairing()
+                    .unwrap()
+                    .complete(guest, "new authorized attempt")
+            );
+        });
     }
 
     #[test]

@@ -416,6 +416,9 @@ async fn run(
                     }
                 }
                 Some(Command::Relay { server, action }) => {
+                    if action != RelayAction::Disconnect && hub.borrow().guest_active() {
+                        continue;
+                    }
                     if server == NAMESPACE {
                         lan.action(action).await;
                     } else if let Some(slot) = slots.get(&server) {
@@ -469,6 +472,7 @@ async fn change_lan(
     change: LanChange,
     startup: Startup,
 ) -> Result<()> {
+    ensure!(!hub.borrow().guest_active(), "guest session active");
     change.validate()?;
     ensure!(
         matches!(slot.endpoint, Endpoint::Lan(settings) if settings == change.expected),
@@ -498,6 +502,7 @@ async fn change_relay(
     change: RelayChange,
     startup: Startup,
 ) -> Result<()> {
+    ensure!(!hub.borrow().guest_active(), "guest session active");
     change.validate()?;
     let server = change.server.clone();
     ensure!(

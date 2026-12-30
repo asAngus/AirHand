@@ -58,6 +58,12 @@ pub trait PairingStore: Send + Sync + 'static {
     /// Local UI only. The temporary code must never enter the persisted state.
     /// Like changed(), this runs under the pairing lock.
     fn display(&self, _state: &PairingState, _temporary: Option<&str>) {}
+
+    /// A shared desktop can suspend new grants on *all* of its endpoints.
+    /// Any change invalidates attempts that predate that suspension.
+    fn grant_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
 }
 
 pub struct Pairing {
@@ -290,6 +296,7 @@ impl Pairing {
     pub fn begin(&self) -> Option<Box<dyn PairingAttempt + '_>> {
         let mut st = self.lock();
         self.expire(&mut st);
+        let epoch = self.store.grant_epoch()?;
         if st.saved.locked || st.failures + st.pending >= MAX_FAILURES {
             return None;
         }
@@ -303,6 +310,8 @@ impl Pairing {
                 .clone(),
             generation: st.generation,
             revision: st.revision,
+            epoch,
+            temporary: st.temporary.is_some(),
             completed: false,
         }))
     }
@@ -324,6 +333,8 @@ struct Attempt<'a> {
     code: String,
     generation: u64,
     revision: u64,
+    epoch: u64,
+    temporary: bool,
     completed: bool,
 }
 
@@ -332,15 +343,24 @@ impl PairingAttempt for Attempt<'_> {
         &self.code
     }
 
+    fn temporary(&self) -> bool {
+        self.temporary
+    }
+
     fn complete(mut self: Box<Self>, key: PublicKey, name: &str) -> bool {
         let mut st = self.pairing.lock();
         self.pairing.expire(&mut st);
-        if st.generation != self.generation || st.revision != self.revision || st.saved.locked {
+        if st.generation != self.generation
+            || st.revision != self.revision
+            || st.temporary.is_some() != self.temporary
+            || (!self.temporary && self.pairing.store.grant_epoch() != Some(self.epoch))
+            || st.saved.locked
+        {
             return false;
         }
         st.pending -= 1;
         self.completed = true;
-        if st.temporary.is_some() {
+        if self.temporary {
             // Authorize only this successful handshake. No remembered key,
             // no change to existing pairings, no reset of previous failures.
             self.pairing.clear_temporary(&mut st);
@@ -603,6 +623,9 @@ mod tests {
             fn identity(&self) -> Identity {
                 self.0.clone()
             }
+            fn protect_guest(&self) -> Option<Box<dyn Send + Sync>> {
+                Some(Box::new(()))
+            }
             fn begin_pairing(&self) -> Option<Box<dyn PairingAttempt + '_>> {
                 self.1.begin()
             }
@@ -612,6 +635,7 @@ mod tests {
         }
 
         async fn connect(host: &Host, guest: &Identity, pairing: Option<&str>) -> bool {
+            let temporary = pairing.is_some() && host.1.lock().temporary.is_some();
             let intro = controller_intro("guest", "test", Default::default(), false, vec![], false);
             let (initiator, init) = initiate(InitiatorParams {
                 code: 123456,
@@ -623,23 +647,39 @@ mod tests {
             .unwrap();
             let (a, b) = tokio::io::duplex(65536);
             let (mut ar, mut aw) = tokio::io::split(a);
-            let (br, mut bw) = tokio::io::split(b);
+            let (mut br, mut bw) = tokio::io::split(b);
             let (controller, receiver) = tokio::join!(
                 async move { initiator.finish(&mut ar, &mut aw).await },
                 async move {
-                    respond(
+                    let (mut server, _) = respond(
                         &init,
                         &mut bw,
-                        async { Ok(br) },
+                        async { Ok(&mut br) },
                         ResponderParams {
                             code: 123456,
                             gate: host,
                         },
                     )
-                    .await
+                    .await?;
+                    // A known controller sends its first frame only after
+                    // respond returns. Keep the stream alive for confirmation.
+                    let mut frame = Vec::new();
+                    crate::wire::read_frame(&mut br, 1 << 16, &mut frame).await?;
+                    server.opener.open(&mut frame)?;
+                    let _: airhand_proto::handshake::Confirm =
+                        airhand_proto::framing::decode_known(&frame)?;
+                    Ok::<_, anyhow::Error>(server)
                 },
             );
             assert_eq!(controller.is_ok(), receiver.is_ok());
+            if let (Ok(client), Ok(server)) = (&controller, &receiver) {
+                assert_eq!(
+                    server.admission == crate::secure::Admission::Temporary,
+                    temporary
+                );
+                assert_eq!(client.temporary, temporary);
+                assert_eq!(server.guest_guard.is_some(), temporary);
+            }
             controller.is_ok()
         }
 
@@ -654,5 +694,14 @@ mod tests {
         assert!(!connect(&host, &guest, Some(&code)).await);
         assert!(connect(&host, &guest, Some(&regular)).await);
         assert!(host.is_known(guest.public()));
+
+        // The type of the successful attempt, not previous trust, determines
+        // how this particular session is handled. Existing grants survive.
+        let saved = host.1.state();
+        host.1.set_temporary(true);
+        let code = host.1.lock().temporary.as_ref().unwrap().code.clone();
+        assert!(connect(&host, &guest, Some(&code)).await);
+        assert_eq!(host.1.state(), saved);
+        assert!(connect(&host, &guest, None).await);
     }
 }

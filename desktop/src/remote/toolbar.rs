@@ -707,10 +707,7 @@ impl Remote {
             } else if let Some((_, hint)) = self.dock.hint {
                 Some(hint.into())
             } else {
-                self.dock
-                    .stats
-                    .is_none()
-                    .then(|| self.launch.device.title().into())
+                self.dock.stats.is_none().then(|| self.tab_title().into())
             };
             bar.status(resolution, mode, self.dock.stats, detail, performance);
         } else if let Some(button) = performance {
@@ -969,12 +966,8 @@ impl Remote {
             },
         );
         bar.push(
-            danger(action(cx, "disconnect", "x", disconnect), cx).on_click(cx.listener(
-                |this, _, w, _| {
-                    this.close_media(w);
-                    w.remove_window();
-                },
-            )),
+            danger(action(cx, "disconnect", "x", disconnect), cx)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Close))),
         );
         bar
     }

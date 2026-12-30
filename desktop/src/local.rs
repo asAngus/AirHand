@@ -122,6 +122,12 @@ impl Local {
         cx.notify();
     }
 
+    // The rendered page and its watch task can both lag behind admission.
+    // Wait for both snapshots to agree before exposing any connection details.
+    fn credentials_hidden(&self) -> bool {
+        self.state.guest_active || self.shell.hub.borrow().guest_active()
+    }
+
     fn sync(&mut self, mut next: HostView, cx: &mut Context<Self>) {
         for relay in &mut next.relays {
             if let Some(previous) = self.state.relay(relay.choice.namespace())
@@ -134,7 +140,13 @@ impl Local {
         if next == self.state {
             return;
         }
-        if next.lan != self.state.lan || next.runtime != self.state.runtime {
+        let guest_changed = next.guest_active != self.state.guest_active;
+        if guest_changed {
+            // Never restore a 30-second reveal or a pending LAN change after a visit.
+            self.reveal = None;
+            self.copied = None;
+        }
+        if guest_changed || next.lan != self.state.lan || next.runtime != self.state.runtime {
             self.lan.port = None;
             self.lan.confirmation = None;
         }
@@ -307,8 +319,14 @@ impl Render for Local {
         if !window.is_window_active() {
             self.conceal();
         }
+        let hidden = self.credentials_hidden();
+        if hidden {
+            self.reveal = None;
+            self.copied = None;
+        }
         let h = &self.state;
-        self.lan.update_images(&h.lan_addresses, window);
+        self.lan
+            .update_images(if hidden { &[] } else { &h.lan_addresses }, window);
         let mut page = column()
             .w_full()
             .min_w_0()
@@ -389,6 +407,10 @@ impl Render for Local {
                 let pane = pane.children(h.privacy_settings.map(|p| self.privacy(p, cx)));
                 pane
             }
+            Area::Sharing if hidden => column().child(warning(tr(
+                "临时访客已连接。断开后才能查看或复制控制码、配对码和局域网地址。",
+                "A temporary guest is connected. Disconnect them to view or copy codes and LAN addresses.",
+            ))),
             Area::Sharing => self.codes(cx),
             Area::Visits => self.visits(cx),
         };

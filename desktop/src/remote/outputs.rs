@@ -27,6 +27,12 @@ impl Remote {
     pub(super) fn sound(&mut self, sid: u32, enabled: bool) {
         // The session owns this snapshot; reconnects reuse it without editing the saved device.
         self.launch.device.connection.sound = enabled;
+        self.play_audio(sid, enabled && self.tab_active);
+    }
+
+    // Backgrounding a tab temporarily silences both transport and local
+    // output without changing the user's audio preference on reconnect.
+    pub(super) fn play_audio(&self, sid: u32, enabled: bool) {
         if let Some(media) = self.media.upgrade() {
             media.set_audio(enabled);
         }
@@ -121,7 +127,8 @@ impl Remote {
                 return;
             }
             let _ = this.update_in(cx, |this, _, cx| {
-                if this.sid() != Some(sid)
+                if !this.tab_active
+                    || this.sid() != Some(sid)
                     || this.launch.mode != mode
                     || this.screens.shown.first() != Some(&display)
                     || this.screen_state().is_some()

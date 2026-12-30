@@ -76,6 +76,8 @@ pub struct HostStreams {
     started: Arc<Notify>,
     /// 在中转连接上的登记：会话结束时注销
     _registration: crate::lanes::Registration,
+    /// Held through writer shutdown, including captures started before confirmation.
+    _guest_guard: Option<Box<dyn Send + Sync>>,
 }
 
 /// 控制端的请求，交给会话的主循环（Ping、确认已经在读任务里处理掉了，见模块说明）。
@@ -622,6 +624,7 @@ impl HostStreams {
                 _files_task: files_task,
                 started,
                 _registration: registration,
+                _guest_guard: r.guest_guard,
             },
             admitted,
         ))
@@ -647,6 +650,7 @@ impl HostStreams {
             _files_task,
             started: _,
             _registration,
+            _guest_guard,
         } = self;
         incoming.set_mic(None);
         // 剪贴板里的文件手里也有一个 Outbox：停下给到一半的、取到一半的，放开它

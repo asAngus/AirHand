@@ -528,6 +528,9 @@ pub struct ControllerService {
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub sid: u32,
+    /// One-time access is never a saved pairing or a reconnect credential.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
     /// Display control code for a relay, canonical socket address on LAN.
     pub code: String,
     pub host_name: String,
@@ -874,6 +877,7 @@ impl ControllerService {
             negotiation,
         } = opened;
         let (peer, safety) = (link.peer, link.safety.clone());
+        let temporary = link.temporary;
         let arrivals = Arc::new(Mutex::new(session::arrivals()));
 
         let sid = self.inner.next_sid.fetch_add(1, Ordering::Relaxed) + 1;
@@ -983,10 +987,11 @@ impl ControllerService {
         info!(sid, lan = resume.is_none(), "session established");
         Ok(SessionInfo {
             sid,
+            temporary,
             code,
             host_name,
             host_os,
-            resume,
+            resume: if temporary { None } else { resume },
             host_key: secure::hex(&peer),
             safety,
         })

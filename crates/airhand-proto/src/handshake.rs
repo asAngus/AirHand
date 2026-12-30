@@ -356,6 +356,10 @@ pub struct HostVerdict {
     /// inside the authenticated verdict, not in a discovery/hello packet.
     #[n(2)]
     pub host: Option<(String, String)>,
+    /// Only present for a one-time admission. Ordinary verdicts retain their
+    /// original encoding and clients must still authenticate every session.
+    #[n(3)]
+    pub temporary: Option<bool>,
 }
 
 open_enum! {

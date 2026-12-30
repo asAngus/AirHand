@@ -312,6 +312,7 @@ mod tests {
             admitted_ms: at,
             os: "test".into(),
             used_pairing: true,
+            temporary: false,
             peer: airhand_proto::signal::Peer {
                 name: "guest".into(),
                 ip: [127, 0, 0, 1].into(),

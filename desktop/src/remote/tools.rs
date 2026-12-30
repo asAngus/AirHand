@@ -23,7 +23,7 @@ pub(super) enum GameInput {
 // Only metadata lives here. Do not broadcast a list to every connected
 // computer, or republish OS virtual paths as if they were local files.
 struct Selection {
-    from: WindowId,
+    from: EntityId,
     device: String,
     copy: RemoteOffer,
     since: std::time::Instant,
@@ -46,12 +46,10 @@ impl Global for SessionCopy {}
 impl SessionCopy {
     const LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
 
-    fn pending(cx: &App) -> Option<&Selection> {
+    fn pending<'a>(cx: &'a Context<Remote>) -> Option<&'a Selection> {
         let s = cx.try_global::<Self>()?.0.as_ref()?;
-        (cx.try_global::<Foreground>()?.0 != s.from
-            && s.since.elapsed() < Self::LIFETIME
-            && s.copy.is_current())
-        .then_some(s)
+        (cx.entity_id() != s.from && s.since.elapsed() < Self::LIFETIME && s.copy.is_current())
+            .then_some(s)
     }
 }
 
@@ -387,7 +385,8 @@ impl Remote {
     // any order. Start once they coincide, never while pairing or viewing.
     // An existing lease stays live when switching to another app to copy.
     pub(super) fn check_clipboard(&mut self, w: &Window) {
-        if self.clipboard_wanted
+        if self.tab_active
+            && self.clipboard_wanted
             && w.is_window_active()
             && w.is_visible()
             && self.clipboard_ready()
@@ -493,7 +492,7 @@ impl Remote {
         )
     }
 
-    pub(super) fn leave_clipboard(&mut self, from: WindowId, cx: &mut Context<Self>) {
+    pub(super) fn leave_clipboard(&mut self, cx: &mut Context<Self>) {
         if !self.syncing() {
             return;
         }
@@ -525,9 +524,10 @@ impl Remote {
                         }
                     });
                 });
+                let from = cx.entity_id();
                 cx.set_global(SessionCopy(Some(Selection {
                     from,
-                    device: self.launch.device.title(),
+                    device: self.tab_title(),
                     copy,
                     since: std::time::Instant::now(),
                     sent: false,
@@ -755,7 +755,8 @@ impl Remote {
     }
 
     fn can_game(&self, window: &Window) -> bool {
-        self.interactive()
+        self.tab_active
+            && self.interactive()
             && self.launch.mode == ConnectionMode::Control
             && !self.settings.video_paused
             && self.tiles.iter().any(Option::is_some)

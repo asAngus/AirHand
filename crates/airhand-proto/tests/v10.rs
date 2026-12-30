@@ -69,6 +69,33 @@ fn golden<T: Encode<()> + for<'b> Decode<'b, ()>>(value: T, expected: &str) {
 }
 
 #[test]
+fn old_controllers_can_decode_the_guest_verdict() {
+    #[derive(Decode)]
+    struct PreviousVerdict {
+        #[n(0)]
+        version: u16,
+        #[n(1)]
+        refused: Option<Refusal>,
+        #[n(2)]
+        host: Option<(String, String)>,
+    }
+
+    let verdict = HostVerdict {
+        version: SESSION_VERSION,
+        refused: None,
+        host: Some(("Guest host".into(), "macos".into())),
+        temporary: Some(true),
+    };
+    let wire = framing::to_vec(&verdict);
+    let old: PreviousVerdict = framing::decode_known(&wire).unwrap();
+    assert_eq!(old.version, verdict.version);
+    assert!(old.refused.is_none());
+    assert_eq!(old.host, verdict.host);
+    let regular: HostVerdict = framing::decode_known(&[0x81, 1]).unwrap();
+    assert_eq!(regular.temporary, None);
+}
+
+#[test]
 fn signal_and_handshake_layout() {
     golden(
         ClientHello::new(Role::Host, "PC".into(), "W".into()),
@@ -231,6 +258,7 @@ fn signal_and_handshake_layout() {
             version: SESSION_VERSION,
             refused: None,
             host: None,
+            temporary: None,
         },
         "8101",
     );
@@ -239,6 +267,7 @@ fn signal_and_handshake_layout() {
             version: SESSION_VERSION,
             refused: Some(Refusal::PairingRequired),
             host: None,
+            temporary: None,
         },
         "820101",
     );
@@ -247,8 +276,18 @@ fn signal_and_handshake_layout() {
             version: SESSION_VERSION,
             refused: Some(Refusal::TerminalUnavailable),
             host: None,
+            temporary: None,
         },
         "820102",
+    );
+    golden(
+        HostVerdict {
+            version: SESSION_VERSION,
+            refused: None,
+            host: None,
+            temporary: Some(true),
+        },
+        "8401f6f6f5",
     );
     golden(Confirm::default(), "a0");
 }

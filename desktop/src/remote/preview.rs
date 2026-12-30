@@ -32,6 +32,9 @@ fn allowed(
 
 impl Remote {
     pub(super) fn may_capture_preview(&self) -> bool {
+        if self.connection.as_ref().is_some_and(|c| c.info.temporary) {
+            return false;
+        }
         allowed(
             self.launch.mode,
             self.privacy,
@@ -78,7 +81,8 @@ impl Remote {
         let Some(name) = key(&self.launch.device) else {
             return;
         };
-        if self.sid() != Some(sid)
+        if !self.tab_active
+            || self.sid() != Some(sid)
             || (automatic && self.captured)
             || !matches!(
                 self.launch.mode,
@@ -152,7 +156,7 @@ impl Remote {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed, ConnectionMode, Platform, PrivacyState};
+    use super::{ConnectionMode, Platform, PrivacyState, allowed};
     #[test]
     fn only_saved_desktops_can_request_a_still_without_privacy() {
         use ConnectionMode::*;

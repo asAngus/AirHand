@@ -257,7 +257,8 @@ impl Remote {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cursor.receive(&packet).is_none() {
+        // Keep the decoded cursor available for independent display windows.
+        if self.cursor.receive(&packet).is_none() || !self.tab_active {
             return;
         }
         self.sync_mouse(false, w, cx);
@@ -285,7 +286,8 @@ impl Remote {
 
     fn update_pointer(&mut self, w: &Window) {
         let output = self.cursor_output();
-        if !w.is_window_active()
+        if !self.tab_active
+            || !w.is_window_active()
             || !w.is_visible()
             || !self.focus.is_focused(w)
             || !self.interactive()

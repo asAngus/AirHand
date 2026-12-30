@@ -118,7 +118,8 @@ impl Target {
             | Action::TemporaryPairing { server, .. }
             | Action::ForgetPaired { server } => {
                 let relay = view.relay(server)?;
-                if !relay.ready()
+                if view.guest_active
+                    || !relay.ready()
                     || (matches!(action, Action::NewCode { .. }) && relay.code.is_none())
                     || (matches!(action, Action::ForgetPaired { .. }) && relay.paired == 0)
                     || (matches!(action, Action::NewPairing { .. }) && relay.pairing_temporary)
@@ -176,7 +177,8 @@ impl Target {
         let latest = local.shell.hub.borrow();
         match self {
             Self::Credentials(relay) => {
-                !local.rotating(relay.choice.namespace())
+                !latest.guest_active()
+                    && !local.rotating(relay.choice.namespace())
                     && latest.relay_view(relay.choice.namespace()).as_ref() == Some(relay)
             }
             Self::Terminal(target) => target.current(&latest),
@@ -568,6 +570,25 @@ mod tests {
             app.host.relays.push(relay);
         }
         app
+    }
+
+    #[test]
+    fn guest_blocks_changes_even_when_the_old_page_still_has_codes() {
+        let mut view = HostView::of(&state());
+        for action in [
+            Action::NewCode { server: A.into() },
+            Action::NewPairing { server: B.into() },
+            Action::TemporaryPairing {
+                server: B.into(),
+                enabled: true,
+            },
+            Action::ForgetPaired { server: A.into() },
+        ] {
+            assert!(Target::of(&action, &view).is_some());
+            view.guest_active = true;
+            assert!(Target::of(&action, &view).is_none());
+            view.guest_active = false;
+        }
     }
 
     #[test]

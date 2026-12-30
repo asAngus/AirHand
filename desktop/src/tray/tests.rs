@@ -26,6 +26,26 @@ fn relay(server: &str, code: u32) -> RelayStatus {
     r
 }
 
+fn controller(server: &str, temporary: bool) -> Controller {
+    Controller {
+        relay: server.into(),
+        session_id: 1,
+        os: String::new(),
+        used_pairing: temporary,
+        temporary,
+        admitted_ms: 0,
+        peer: Peer {
+            name: "guest".into(),
+            ip: [127, 0, 0, 1].into(),
+        },
+        safety: None,
+        terminal: false,
+        application: false,
+        extension: false,
+        view_only: true,
+    }
+}
+
 #[test]
 fn lan_is_online_without_a_relay_and_never_exposes_addresses_or_pairing_on_hover() {
     let mut st = state();
@@ -59,24 +79,9 @@ fn only_a_live_host_can_offer_its_code_and_controllers() {
     ));
 
     st.host.relays[0].server = ServerState::Connected;
-    st.host.controllers.push(Controller {
-        relay: server.into(),
-        session_id: 1,
-        os: String::new(),
-        used_pairing: false,
-        admitted_ms: 0,
-        peer: Peer {
-            name: "guest".into(),
-            ip: [127, 0, 0, 1].into(),
-        },
-        safety: None,
-        terminal: false,
-        application: false,
-        extension: false,
-        view_only: true,
-    });
+    st.host.controllers.push(controller(server, false));
     let online = Model::host(&st);
-    assert!(online.online && online.tooltip.contains("123 456"));
+    assert!(online.online && !online.tooltip.contains("123 456"));
     assert!(matches!(
         &events(&online)[..],
         [
@@ -114,6 +119,55 @@ fn only_a_live_host_can_offer_its_code_and_controllers() {
     ));
     #[cfg(windows)]
     assert!(matches!(stale.rows.last(), Some(Check(_, true, None))));
+}
+
+#[test]
+fn a_guest_blocks_stale_copy_actions_and_leaves_disconnect_available() {
+    let mut st = state();
+    let server = "a.example:443";
+    let mut a = relay(server, 123456);
+    a.server = ServerState::Connected;
+    st.host.relays.push(a);
+    let normal = Model::host(&st);
+    let stale = events(&normal)
+        .into_iter()
+        .find_map(|e| match e {
+            Event::CopyCode(code) => Some(code),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(stale.current(&st).as_deref(), Some("123456"));
+    // Native menus may stay open across admission; their labels must be safe too.
+    assert!(!normal.tooltip.contains("123 456"));
+    assert!(
+        !normal
+            .rows
+            .iter()
+            .any(|r| matches!(r, Button(label, _) if label.contains("123 456")))
+    );
+    st.host.lan.settings.enabled = true;
+    st.host.lan.server = ServerState::Connected;
+    st.host
+        .controllers
+        .push(controller(airhand_link::lan::NAMESPACE, true));
+    let private = Model::host(&st);
+    assert!(stale.current(&st).is_none());
+    assert!(
+        !events(&private)
+            .iter()
+            .any(|e| matches!(e, Event::CopyCode(_)))
+    );
+    assert!(
+        events(&private)
+            .iter()
+            .any(|e| matches!(e, Event::Action(Action::KickAll)))
+    );
+    st.host.controllers.clear();
+    assert!(
+        events(&Model::host(&st))
+            .iter()
+            .any(|e| matches!(e, Event::CopyCode(_)))
+    );
 }
 
 #[test]

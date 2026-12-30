@@ -537,6 +537,7 @@ fn noise_buf() -> Vec<u8> {
 pub struct Initiated {
     pub secured: Secured,
     pub(crate) host: Option<(String, String)>,
+    pub(crate) temporary: bool,
     /// 控制通道上被控端 → 控制端的接收端（已经解开了被控端的决定，计数接着往下数）
     pub opener: Opener,
     /// 控制通道上控制端 → 被控端的发送端（已经发出了确认，计数接着往下数）
@@ -774,6 +775,7 @@ impl Initiator {
         Ok(Initiated {
             secured,
             host: verdict.host,
+            temporary: verdict.temporary.unwrap_or(false),
             opener,
             sealer,
         })
@@ -793,6 +795,10 @@ fn handshake_problem(e: HandshakeError, pattern: Pattern) -> Problem {
 /// 丢弃（包括超时、取消、格式错误）算一次未成功尝试。换配对码后旧尝试不能提交。
 pub trait PairingAttempt: Send {
     fn code(&self) -> &str;
+    /// Captured with the code. A mode change must invalidate complete().
+    fn temporary(&self) -> bool {
+        false
+    }
     /// 在本机同一把锁下检查代际并记住控制端，成功才返回 true。
     fn complete(self: Box<Self>, key: PublicKey, name: &str) -> bool;
 }
@@ -803,6 +809,11 @@ pub trait PairingAttempt: Send {
 /// 也没有"请本机用户同意"
 pub trait Gate: Send + Sync + 'static {
     fn identity(&self) -> Identity;
+    /// Hide local credentials before consuming a temporary code. Dropping
+    /// this lease restores them even for a cancelled or failed handshake.
+    fn protect_guest(&self) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
     /// 原子地占一个配对名额；None 表示现在不接受配对（暂停了、预算已用完）。
     fn begin_pairing(&self) -> Option<Box<dyn PairingAttempt + '_>> {
         None
@@ -833,6 +844,8 @@ pub trait Gate: Send + Sync + 'static {
 pub enum Admission {
     /// 刚刚用配对码配对成功
     Paired,
+    /// One authenticated session only. The controller was not remembered.
+    Temporary,
     /// 配对过的
     Known,
 }
@@ -840,6 +853,7 @@ pub enum Admission {
 /// 被控端握手的结果。控制端还没确认（见 `airhand_proto::handshake` 的"确认"）：`opener` 解开的第一帧必须是
 /// [`Confirm`]，在那之前不能显示"谁在连"
 pub struct Responded {
+    pub(crate) guest_guard: Option<Box<dyn Send + Sync>>,
     pub secured: Secured,
     /// 控制通道上被控端 → 控制端的发送端（已经发出了决定，计数接着往下数）
     pub sealer: Sealer,
@@ -994,6 +1008,8 @@ where
     let admission = if !compatible || (matches!(scope, Scope::Lan(_)) && pattern == Pattern::First)
     {
         None
+    } else if pairing.as_ref().is_some_and(|attempt| attempt.temporary()) {
+        Some(Admission::Temporary)
     } else if pattern == Pattern::Pairing {
         Some(Admission::Paired)
     } else if gate.is_known(&secured.peer) {
@@ -1013,6 +1029,11 @@ where
     };
     // 配对：解开了第 3 条，配对码就是对的、这次握手也是新鲜的（第 3 条离不开本端这次的临时密钥）：现在就记住它。
     // 配对码可能在这期间换掉了：本机在自己的锁里检查，换掉了就不认（见 airhand_proto::handshake 的"配对"）
+    let guest_guard = if refused.is_none() && admission == Some(Admission::Temporary) {
+        gate.protect_guest()
+    } else {
+        None
+    };
     if let (None, Some(attempt)) = (refused, pairing) {
         if !attempt.complete(secured.peer, &intro.name) {
             fail(send, HandshakeError::PairingUnavailable).await;
@@ -1038,6 +1059,7 @@ where
     let verdict = HostVerdict {
         version: SESSION_VERSION,
         refused,
+        temporary: (refused.is_none() && admission == Some(Admission::Temporary)).then_some(true),
         host: local.filter(|_| refused.is_none()).map(|cfg| {
             (
                 cfg.name.chars().take(64).collect(),
@@ -1052,6 +1074,7 @@ where
     }
     Ok((
         Responded {
+            guest_guard,
             secured,
             sealer,
             opener,

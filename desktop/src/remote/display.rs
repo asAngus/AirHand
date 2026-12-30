@@ -555,7 +555,10 @@ impl Remote {
         self.sync_display_preferences(w, cx);
     }
 
-    fn display_screen_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn display_screen_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.tab_active {
+            return;
+        }
         let d = &mut self.display;
         d.active = w.is_window_active();
         if !d.active
@@ -615,6 +618,9 @@ impl Remote {
     }
 
     fn sync_display_preferences(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.tab_active {
+            return;
+        }
         let Some(sid) = self.display_target() else {
             return;
         };

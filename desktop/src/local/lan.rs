@@ -123,7 +123,9 @@ impl Local {
 
     fn current_lan(&self, settings: LanSettings) -> bool {
         let latest = self.shell.hub.borrow();
-        self.state.runtime == HostRuntime::Running
+        !self.state.guest_active
+            && !latest.guest_active()
+            && self.state.runtime == HostRuntime::Running
             && latest.runtime() == HostRuntime::Running
             && self.state.lan == settings
             && latest.host.lan.settings == settings
@@ -277,9 +279,11 @@ impl Local {
             .small()
             .label(tr("复制地址", "Copy address"))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.shell.hub.borrow().shared_lan().is_some_and(|lan| {
-                    lan.server == ServerState::Connected && lan.addresses.contains(&address)
-                }) {
+                if !this.credentials_hidden()
+                    && this.shell.hub.borrow().shared_lan().is_some_and(|lan| {
+                        lan.server == ServerState::Connected && lan.addresses.contains(&address)
+                    })
+                {
                     cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
                 }
             }));
@@ -373,7 +377,8 @@ impl Local {
         {
             // A DHCP update can invalidate the QR without rotating the gate.
             let latest = self.shell.hub.borrow();
-            if !relay.ready()
+            if latest.guest_active()
+                || !relay.ready()
                 || self.lan.saving
                 || self.state.lan_addresses != latest.host.lan.addresses
                 || !access::same_codes(access, latest.relay_view(NAMESPACE).as_ref())

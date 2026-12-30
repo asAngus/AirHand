@@ -2,7 +2,10 @@
 //!
 //! 被控端和控制端不互斥：被控端一直运行（本进程里，或者 Windows 安装版的系统服务里），打开主窗口时本机照样能被控制。
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 
 use airhand_link::ServerState;
 use airhand_link::host::terminal::LocalTerm;
@@ -46,6 +49,12 @@ pub enum HostRuntime {
 }
 
 impl AppStatus {
+    /// Includes the interval before capture starts and before a confirmed
+    /// controller may be listed. Applies to every relay and LAN together.
+    pub fn guest_active(&self) -> bool {
+        self.host.guest_active()
+    }
+
     pub fn runtime(&self) -> HostRuntime {
         match self.service {
             None => HostRuntime::Running,
@@ -84,7 +93,10 @@ impl AppStatus {
                 .shared_lan()
                 .is_some_and(|lan| lan.server == ServerState::Connected);
         }
-        self.control_code(server).is_some()
+        self.shared_relay(server).is_some_and(|r| {
+            r.control_code().is_some()
+                || (self.guest_active() && r.server == ServerState::Connected)
+        })
     }
 
     pub fn shared_relay(&self, server: &str) -> Option<&RelayStatus> {
@@ -93,10 +105,16 @@ impl AppStatus {
     }
 
     pub fn control_code(&self, server: &str) -> Option<u32> {
+        if self.guest_active() {
+            return None;
+        }
         self.shared_relay(server)?.control_code()
     }
 
     pub fn pairing_code(&self, server: &str) -> Option<&str> {
+        if self.guest_active() {
+            return None;
+        }
         if server == NAMESPACE {
             return self.shared_lan()?.pairing_code();
         }
@@ -104,10 +122,16 @@ impl AppStatus {
     }
 
     pub fn relay_view(&self, server: &str) -> Option<RelayView> {
-        if server == NAMESPACE {
-            return self.shared_lan().map(RelayView::lan);
+        let mut view = if server == NAMESPACE {
+            RelayView::lan(self.shared_lan()?)
+        } else {
+            RelayView::of(self.shared_relay(server)?)
+        };
+        if self.guest_active() {
+            view.code = None;
+            view.pairing = None;
         }
-        self.shared_relay(server).map(RelayView::of)
+        Some(view)
     }
 }
 
@@ -210,7 +234,12 @@ impl LanStatus {
 
 /// 被控端的状态。Windows 安装版由系统服务里的被控端经命名管道发给托盘（见 `winsvc::ipc`）
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct HostStatus {
+    /// Protection starts before a controller is confirmed. The count also
+    /// covers teardown, when its public controller row may already be gone.
+    #[serde(default)]
+    pub(crate) guest_sessions: usize,
     pub relays: Vec<RelayStatus>,
     pub lan: LanStatus,
     #[cfg(windows)]
@@ -274,6 +303,8 @@ pub struct Controller {
     #[serde(default)]
     pub used_pairing: bool,
     #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
     pub admitted_ms: i64,
     /// 端到端握手之后才有：安全码（控制端显示的是同一个，见 `airhand_proto::handshake`）
     pub safety: Option<String>,
@@ -284,10 +315,98 @@ pub struct Controller {
     pub view_only: bool,
 }
 
-pub type StatusHub = Arc<watch::Sender<AppStatus>>;
+impl HostStatus {
+    fn guest_active(&self) -> bool {
+        self.guest_sessions != 0 || self.controllers.iter().any(|c| c.temporary)
+    }
+
+    fn conceal_codes(&mut self) {
+        for relay in &mut self.relays {
+            relay.code = None;
+            relay.pairing = None;
+        }
+        self.lan.pairing = None;
+    }
+}
+
+// Also protect direct serialization of an intermediate or manually constructed
+// host status, not just the snapshots already sanitized by the publisher.
+impl Serialize for HostStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.guest_active() {
+            let mut safe = self.clone();
+            safe.conceal_codes();
+            Self::serialize(&safe, serializer)
+        } else {
+            Self::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HostStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut host = Self::deserialize(deserializer)?;
+        if host.guest_active() {
+            host.conceal_codes();
+        }
+        Ok(host)
+    }
+}
+
+/// Keep the registration state private. Only publish sanitized snapshots,
+/// including for service IPC and consumers of the raw relay/lan fields.
+pub struct StatusPublisher {
+    state: Mutex<(AppStatus, u64)>,
+    visible: watch::Sender<AppStatus>,
+}
+
+pub type StatusHub = Arc<StatusPublisher>;
+
+impl StatusPublisher {
+    pub(crate) fn grant_epoch(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (!state.0.guest_active()).then_some(state.1)
+    }
+
+    pub fn borrow(&self) -> watch::Ref<'_, AppStatus> {
+        self.visible.borrow()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<AppStatus> {
+        self.visible.subscribe()
+    }
+
+    pub fn send_modify(&self, edit: impl FnOnce(&mut AppStatus)) {
+        self.send_if_modified(|state| {
+            edit(state);
+            true
+        });
+    }
+
+    pub fn send_if_modified(&self, edit: impl FnOnce(&mut AppStatus) -> bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (snapshot, epoch) = &mut *state;
+        let protected = snapshot.guest_active();
+        if !edit(snapshot) {
+            return false;
+        }
+        let mut visible = snapshot.clone();
+        if visible.guest_active() {
+            if !protected {
+                *epoch = epoch.wrapping_add(1);
+            }
+            visible.host.conceal_codes();
+        }
+        self.visible.send_replace(visible);
+        true
+    }
+}
 
 pub fn new_hub() -> StatusHub {
-    Arc::new(watch::Sender::new(AppStatus::default()))
+    Arc::new(StatusPublisher {
+        state: Mutex::default(),
+        visible: watch::Sender::new(AppStatus::default()),
+    })
 }
 
 // ───────────────────────────── 主窗口的"本机" ─────────────────────────────
@@ -370,6 +489,7 @@ impl RelayView {
 /// 由 GPUI 订阅 [`StatusHub`] 后在本进程生成，不参与服务 IPC。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostView {
+    pub guest_active: bool,
     pub runtime: HostRuntime,
     pub relays: Vec<RelayView>,
     pub lan: LanSettings,
@@ -458,7 +578,11 @@ impl HostView {
         let runtime = st.runtime();
         Self {
             runtime,
-            relays: st.shared_relays().map(RelayView::of).collect(),
+            guest_active: st.guest_active(),
+            relays: st
+                .shared_relays()
+                .filter_map(|r| st.relay_view(&r.relay.choice.server))
+                .collect(),
             lan: if runtime == HostRuntime::Running {
                 h.lan.settings
             } else {
@@ -641,6 +765,80 @@ mod tests {
     }
 
     #[test]
+    fn guest_protection_masks_every_endpoint_through_confirmation_and_teardown() {
+        let hub = new_hub();
+        hub.send_modify(|st| {
+            st.host.relays = vec![relay(A), relay(B)];
+            for r in &mut st.host.relays {
+                r.server = ServerState::Connected;
+            }
+            st.host.lan.settings.enabled = true;
+            st.host.lan.server = ServerState::Connected;
+            st.host.lan.pairing = Some("889900".into());
+        });
+        let check_hidden = || {
+            let st = hub.borrow();
+            let view = HostView::of(&st);
+            assert!(st.guest_active() && view.guest_active && st.online());
+            for server in [A, B, NAMESPACE] {
+                assert!(st.ready(server));
+                assert!(st.control_code(server).is_none() && st.pairing_code(server).is_none());
+                let row = view.relay(server).unwrap();
+                assert!(row.code.is_none() && row.pairing.is_none());
+                assert_eq!(st.relay_view(server).as_ref(), Some(row));
+            }
+            assert!(
+                st.host
+                    .relays
+                    .iter()
+                    .all(|r| r.code.is_none() && r.pairing.is_none())
+            );
+            assert!(st.host.lan.pairing.is_none());
+            let mut raw = st.host.clone();
+            raw.relays[1].code = Some(123456);
+            raw.relays[1].pairing = Some("001122".into());
+            raw.lan.pairing = Some("889900".into());
+            let wire = serde_json::to_string(&raw).unwrap();
+            assert!(
+                !wire.contains("123456") && !wire.contains("001122") && !wire.contains("889900")
+            );
+            let received = serde_json::from_str::<HostStatus>(&wire).unwrap();
+            assert!(received.guest_active() && received.relays[1].code.is_none());
+        };
+        hub.send_modify(|s| s.host.guest_sessions = 1);
+        check_hidden();
+        hub.send_modify(|s| {
+            s.host.controllers.push(Controller {
+                relay: A.into(),
+                session_id: 9,
+                os: String::new(),
+                used_pairing: true,
+                temporary: true,
+                admitted_ms: 0,
+                peer: Peer {
+                    name: "guest".into(),
+                    ip: [127, 0, 0, 1].into(),
+                },
+                safety: None,
+                terminal: false,
+                application: false,
+                extension: false,
+                view_only: false,
+            });
+            s.host.relays[0].code = Some(654321);
+        });
+        check_hidden();
+        hub.send_modify(|s| s.host.guest_sessions = 0);
+        check_hidden();
+        hub.send_modify(|s| s.host.controllers.clear());
+        let st = hub.borrow();
+        assert!(!st.guest_active());
+        assert_eq!(st.control_code(A), Some(654321));
+        assert_eq!(st.pairing_code(B), Some("001122"));
+        assert_eq!(st.pairing_code(NAMESPACE), Some("889900"));
+    }
+
+    #[test]
     fn lan_only_view_needs_a_live_listener_not_a_control_code() {
         let mut st = AppStatus::default();
         st.host.lan = LanStatus {
@@ -661,6 +859,7 @@ mod tests {
             session_id: 42,
             os: String::new(),
             used_pairing: false,
+            temporary: false,
             admitted_ms: 0,
             peer: Peer {
                 name: "guest".into(),
@@ -807,6 +1006,7 @@ mod tests {
                 session_id: 7,
                 os: String::new(),
                 used_pairing: false,
+                temporary: false,
                 admitted_ms: 0,
                 peer: Peer {
                     name: "guest".into(),

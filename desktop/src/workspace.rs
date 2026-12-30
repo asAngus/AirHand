@@ -235,6 +235,9 @@ impl Workspace {
 /// precedence over the late result. Never copy an old key to a new target.
 pub fn remember(profile: &mut Profile, target: &Device, info: &SessionInfo) -> Result<()> {
     launch::check_session(target, info)?;
+    if info.temporary {
+        return Ok(());
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -341,6 +344,7 @@ mod tests {
         };
         let info = SessionInfo {
             sid: 1,
+            temporary: false,
             code: initial.code.clone(),
             host_name: "Studio".into(),
             host_os: "Windows".into(),
@@ -384,6 +388,48 @@ mod tests {
     }
 
     #[test]
+    fn temporary_visits_neither_create_nor_replace_saved_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || Profile::isolated(root.path().join("profile"), "127.0.0.1:4433").unwrap();
+        let mut profile = open();
+        let device = Device {
+            server: profile.server.clone(),
+            code: "123456".into(),
+            ..Default::default()
+        };
+        let guest = SessionInfo {
+            sid: 7,
+            temporary: true,
+            code: "123 456".into(),
+            host_name: "Guest target".into(),
+            host_os: "macOS".into(),
+            resume: None,
+            host_key: "ab".repeat(32),
+            safety: String::new(),
+        };
+        remember(&mut profile, &device, &guest).unwrap();
+        assert!(open().devices.is_empty());
+        let paired = SessionInfo {
+            temporary: false,
+            resume: Some([9; 16]),
+            host_name: "Paired".into(),
+            ..guest.clone()
+        };
+        remember(&mut profile, &device, &paired).unwrap();
+        let saved = open().devices[0].clone();
+        remember(&mut profile, &saved, &guest).unwrap();
+        let restored = open().devices[0].clone();
+        assert_eq!(restored.resume, paired.resume);
+        assert_eq!(restored.name, "Paired");
+        assert_eq!(restored.last_used, saved.last_used);
+        let invalid = SessionInfo {
+            resume: Some([42; 16]),
+            ..guest
+        };
+        assert!(remember(&mut profile, &saved, &invalid).is_err());
+    }
+
+    #[test]
     fn pairing_and_layout_are_persistent_without_any_windows() {
         let root = tempfile::tempdir().unwrap();
         let open = || Profile::isolated(root.path().join("profile"), "127.0.0.1:4433").unwrap();
@@ -395,6 +441,7 @@ mod tests {
         };
         let info = SessionInfo {
             sid: 1,
+            temporary: false,
             code: "123 456".into(),
             host_name: "Test".into(),
             host_os: "Linux".into(),

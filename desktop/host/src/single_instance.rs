@@ -261,6 +261,10 @@ pub fn acquire(_activate: bool) -> Option<Guard> {
 
     // 每个用户一个实例（不同用户的 bootstrap 命名空间本来就是分开的，带上 uid 更保险）
     let uid = unsafe { libc::getuid() };
+    // Test the same exclusivity rules without colliding with an installed
+    // Airhand that may be serving a live desktop in this login session.
+    #[cfg(test)]
+    let uid = format!("{uid}.test.{}", std::process::id());
     let name = CFString::from_str(&format!(
         "{}.single-instance.{uid}",
         airhand_paths::DESKTOP_ID

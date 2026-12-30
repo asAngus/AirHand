@@ -209,9 +209,12 @@ pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut 
                     #[cfg(target_os = "macos")]
                     if navigate.is_none()
                         && !pending.is_empty()
-                        && let Some((_, Some(view))) = &main.window
+                        && let Some((handle, Some(view))) = &main.window
                     {
-                        let _ = view.update(cx, |hub, cx| hub.restore_after_update(pending, cx));
+                        let _ = handle.update(cx, |_, w, cx| {
+                            let _ =
+                                view.update(cx, |hub, cx| hub.restore_after_update(pending, w, cx));
+                        });
                     }
                     if let Some((handle, _)) = main.window {
                         main_id.set(Some(handle.window_id()));

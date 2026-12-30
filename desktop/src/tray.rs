@@ -52,7 +52,7 @@ pub struct CopyCode {
 impl CopyCode {
     pub fn current(&self, st: &AppStatus) -> Option<String> {
         let server = &self.choice.server;
-        if st.shared_relay(server)?.relay.choice != self.choice {
+        if st.guest_active() || st.shared_relay(server)?.relay.choice != self.choice {
             return None;
         }
         let code = st.control_code(server)?;
@@ -201,7 +201,13 @@ impl Model {
             tr!("本机…", "This device…"),
             Event::Navigate(Destination::Local),
         ));
-        if let Some(lan) = st.shared_lan() {
+        let guest = st.guest_active();
+        if guest {
+            rows.push(Label(tr!(
+                "临时访客已连接，已隐藏连接码",
+                "Connection codes hidden during a guest session"
+            )));
+        } else if let Some(lan) = st.shared_lan() {
             let label = match lan.server {
                 ServerState::Connected if lan.pairing_locked => {
                     tr!("⚠ 局域网配对已暂停", "⚠ LAN pairing paused")
@@ -212,23 +218,15 @@ impl Model {
             };
             rows.push(Button(label, Event::Navigate(Destination::Local)));
         }
-        let single = st.shared_lan().is_none() && st.shared_relays().count() == 1;
-        for relay in st.shared_relays() {
+        for relay in st.shared_relays().filter(|_| !guest) {
             let choice = &relay.relay.choice;
             let server = &choice.server;
             let current = st.control_code(server);
             if let Some(expected) = current {
-                let code = airhand_proto::format_code(expected);
-                // Never surface private addresses or multiple domains' codes
-                // together on hover. The explicit menu identifies each relay.
-                if single {
-                    tooltip.push_str(&format!("\n{code}"));
-                }
+                // Native menus and tooltips can remain visible across admission.
+                // Only resolve the digits on a revalidated click.
                 rows.push(Button(
-                    tr!(
-                        "{server}  ·  复制控制码 {code}",
-                        "{server}  ·  Copy control code {code}"
-                    ),
+                    tr!("{server}  ·  复制控制码", "{server}  ·  Copy control code"),
                     Event::CopyCode(CopyCode {
                         choice: choice.clone(),
                         expected,

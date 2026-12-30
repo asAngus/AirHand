@@ -131,6 +131,17 @@ pub enum PermissionPane {
 /// 设置保存后由被控端更新 `hub`，不要在持有状态读锁时调用。
 /// `Quit` 和 `Uninstall` 由应用先拦截，只有它能按顺序停止服务、关闭窗口和移除托盘。
 pub fn dispatch(h: &Hosting, hub: &StatusHub, action: Action) {
+    if hub.borrow().guest_active()
+        && matches!(
+            action,
+            Action::NewCode { .. }
+                | Action::NewPairing { .. }
+                | Action::TemporaryPairing { .. }
+                | Action::ForgetPaired { .. }
+        )
+    {
+        return;
+    }
     match action {
         Action::KickAll => match h {
             Hosting::InProcess(host) => host.send(Command::KickAll),

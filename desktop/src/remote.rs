@@ -1,5 +1,5 @@
-//! One window per session. The hub may focus an existing window, but never
-//! shares its pairing, retry, input focus or decoder queues with another one.
+//! Each tab owns its pairing, retry, focus and decoder queues. Only the
+//! selected tab may change the shared window or acquire local input.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +54,19 @@ use layout::{DisplayMap, Tiles, VideoRect, hit_test};
 // Switching to Explorer/Finder must still allow the actual file copy/paste.
 pub struct Foreground(pub WindowId);
 impl Global for Foreground {}
+
+pub(crate) enum TabEvent {
+    GuestConnected { server: String, code: String },
+    Close,
+    Changed,
+    Activate,
+}
+
+impl EventEmitter<TabEvent> for Remote {}
+
+fn caption_space(w: &Window) -> Div {
+    div().flex_none().w_full().h(px(caption_height(w)))
+}
 
 enum Phase {
     Connecting,
@@ -121,6 +134,8 @@ pub struct Remote {
     file_drop: Option<Task<()>>,
     captured: bool,
     host_mute: Option<bool>,
+    tab_active: bool,
+    // Effective visibility of the primary view. Popouts own their own output.
     visible: bool,
     notice: Option<String>,
     host_notices: notices::HostNotices,
@@ -144,33 +159,26 @@ impl Remote {
                 .validate(|value, _| pairing_edit(value))
         });
         cx.subscribe_in(&pairing, window, |this, _, e: &FieldEvent, window, cx| {
-            if matches!(e, FieldEvent::PressEnter { .. }) {
+            if this.tab_active && matches!(e, FieldEvent::PressEnter { .. }) {
                 this.pair(window, cx);
             }
         })
         .detach();
         let id = window.window_handle().window_id();
         cx.observe_global::<Foreground>(move |this, cx| {
-            if cx.global::<Foreground>().0 != id {
-                this.leave_clipboard(id, cx);
+            if this.tab_active && cx.global::<Foreground>().0 != id {
+                this.leave_clipboard(cx);
                 this.stop_capture();
                 cx.notify();
             }
         })
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
+            if !this.tab_active {
+                return;
+            }
             if !window.is_window_active() {
-                this.file_drop = None;
-                this.preview_job = None;
-                this.key_editor.cancel_recording();
-                this.access.cancel_confirmation();
-                if let Some(terminal) = &mut this.terminal {
-                    terminal.cancel_confirmation();
-                }
-                this.stop_annotation();
-                this.release();
-                this.stop_capture();
-                this.dock.cancel_interaction();
+                this.deactivate_input();
             } else {
                 cx.set_global(Foreground(window.window_handle().window_id()));
             }
@@ -178,11 +186,16 @@ impl Remote {
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| {
-            this.drag_client = drag::Client::new(window);
-            this.schedule_stream_fit(window, cx);
+            if this.tab_active {
+                this.drag_client = drag::Client::new(window);
+                this.schedule_stream_fit(window, cx);
+            }
         })
         .detach();
         cx.observe_window_visibility(window, |this, visibility, w, _| {
+            if !this.tab_active {
+                return;
+            }
             this.drag_client = drag::Client::new(w);
             this.visible = visibility.is_visible();
             if !this.visible {
@@ -206,8 +219,12 @@ impl Remote {
             cx.notify();
         })
         .detach();
-        cx.on_blur(&focus, window, |this, _, _| this.release())
-            .detach();
+        cx.on_blur(&focus, window, |this, _, _| {
+            if this.tab_active {
+                this.release();
+            }
+        })
+        .detach();
         // Closing through the window manager bypasses the disconnect button.
         // Revoke captures and outputs before the network task finishes.
         cx.on_release(|this, _| {
@@ -268,6 +285,7 @@ impl Remote {
             file_drop: None,
             captured: false,
             host_mute: None,
+            tab_active: true,
             visible: window.is_visible(),
             notice: None,
             host_notices: Default::default(),
@@ -278,11 +296,90 @@ impl Remote {
         this
     }
 
+    pub(crate) fn tab_title(&self) -> String {
+        let title = self.launch.title();
+        if self.connection.as_ref().is_some_and(|c| c.info.temporary) {
+            format!("{title} · {}", tr("临时访问", "Guest"))
+        } else {
+            title
+        }
+    }
+
+    fn deactivate_input(&mut self) {
+        self.file_drop = None;
+        self.preview_job = None;
+        self.key_editor.cancel_recording();
+        self.access.cancel_confirmation();
+        if let Some(terminal) = &mut self.terminal {
+            terminal.cancel_confirmation();
+        }
+        self.stop_annotation();
+        self.release();
+        self.stop_capture();
+        self.dock.cancel_interaction();
+    }
+
+    pub(crate) fn set_tab_active(&mut self, active: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_active == active {
+            return;
+        }
+        self.tab_active = active;
+        self.visible = active && w.is_visible();
+        if active {
+            self.drag_client = drag::Client::new(w);
+            if matches!(self.phase, Phase::Pairing(_)) {
+                cx.focus_view(&self.pairing, w);
+            } else {
+                w.focus(&self.focus, cx);
+            }
+            let appearance = if self.connection.is_some() {
+                WindowBackgroundAppearance::Opaque
+            } else {
+                WindowBackgroundAppearance::Blurred
+            };
+            w.set_background_appearance(appearance);
+            if let Some(sid) = self.sid() {
+                self.display_screen_changed(w, cx);
+                self.sync_stream_settings(self.stream_settings(), w);
+                self.capture_preview(sid, true, w, cx);
+            }
+        } else {
+            self.deactivate_input();
+            self.leave_clipboard(cx);
+            self.drag_client = None;
+            self.switch_panel(w);
+            self.dock.clear_frost(w);
+            self.tiles = Default::default();
+            // Metal, HWND and DirectComposition live outside the GPUI tree:
+            // dropping this tab from the layout alone would leave its picture.
+            for surface in self.surfaces.iter_mut().flatten() {
+                surface.place(None, 0);
+            }
+            self.cancel_stream_fit();
+            w.blur(cx);
+        }
+        if let Some(sid) = self.sid()
+            && self.launch.audio_enabled()
+        {
+            self.play_audio(sid, active);
+        }
+        self.refresh_visibility(None);
+        cx.notify();
+    }
+
+    pub(crate) fn close_tab(&mut self, w: &mut Window) {
+        self.tab_active = false;
+        self.visible = false;
+        self.updates = None;
+        self.close_media(w);
+    }
+
     pub fn reusable(&self, device: &airhand_profile::Device, mode: ConnectionMode) -> bool {
         let target = &self.launch.device;
         let key = self
             .connection
             .as_ref()
+            .filter(|c| !c.info.temporary)
             .map(|c| c.info.host_key.as_str())
             .or(target.host_key.as_deref());
         !matches!(self.phase, Phase::Failed(_))
@@ -308,7 +405,9 @@ impl Remote {
         }
         let saved = launch::find_device(&ws.profile.devices, &d.server, &d.code)?;
         let info = &self.connection.as_ref()?.info;
-        if saved.resume != info.resume || saved.host_key.as_deref() != Some(info.host_key.as_str())
+        if info.temporary
+            || saved.resume != info.resume
+            || saved.host_key.as_deref() != Some(info.host_key.as_str())
         {
             return None;
         }
@@ -357,15 +456,14 @@ impl Remote {
         self.cursor = Default::default();
         self.stop_sharing();
         self.stop_screen();
-        if self.connection.take().is_some() {
+        if let Some(media) = self.media.upgrade() {
+            media.set_audio(false);
+        }
+        if self.connection.take().is_some() && self.tab_active {
             window.set_background_appearance(WindowBackgroundAppearance::Blurred);
         }
-        let previous = self.launch.mode;
         self.access.reset(&mut self.launch.mode);
         self.view_only = self.launch.mode == ConnectionMode::Watch;
-        if previous != self.launch.mode {
-            self.update_title(window);
-        }
         self.clear_video(window);
         self.media = Default::default();
         self.apps = Default::default();
@@ -411,7 +509,10 @@ impl Remote {
         self.screens = DisplayMap::default();
         self.privacy = None;
         self.host_mute = None;
-        window.focus(&self.focus, cx);
+        if self.tab_active {
+            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
         let (media, inbox) = Media::channel(1024);
         self.media = Arc::downgrade(&media);
@@ -439,19 +540,15 @@ impl Remote {
                 launch.route = route.await.unwrap_or(launch.route);
             }
             let mut connect = OwnedTask(tokio::spawn(async move {
-                let attempt = controller.connect(&launch, pairing, automatic, media.clone(), |offline| {
+                let attempt = controller.connect(&launch, pairing, automatic, media, |offline| {
                     waiting.send_replace(offline);
                 });
-                let result = if after_update {
+                if after_update {
                     tokio::time::timeout(Duration::from_secs(20), attempt)
                         .await.unwrap_or(Err(Problem::HostOffline))
                 } else {
                     attempt.await
-                };
-                if result.is_ok() && launch.audio_enabled() {
-                    media.set_audio(true);
                 }
-                result
             }));
             let result = loop {
                 tokio::select! {
@@ -469,7 +566,7 @@ impl Remote {
             let live = result.is_ok();
             if after_update && !live {
                 // Automatic attempts never open pairing UI or retry without a grant.
-                let _ = this.update_in(cx, |_, window, _| window.remove_window());
+                let _ = this.update(cx, |_, cx| cx.emit(TabEvent::Close));
                 return;
             }
             if this.update_in(cx, |view, window, cx| view.connected(result, window, cx)).is_err() || !live {
@@ -499,7 +596,9 @@ impl Remote {
                 self.close_media(window);
                 self.phase = match error {
                     Problem::PairingRequired | Problem::PairingFailed => {
-                        cx.focus_view(&self.pairing, window);
+                        if self.tab_active {
+                            cx.focus_view(&self.pairing, window);
+                        }
                         Phase::Pairing(error == Problem::PairingFailed)
                     }
                     e => Phase::Failed(e),
@@ -509,41 +608,65 @@ impl Remote {
         };
         let info = &connection.info;
         let sid = info.sid;
+        let old_title = self.tab_title();
         let target = &mut self.launch.device;
         launch::initial_modifiers(target, &info.host_os, cfg!(target_os = "macos"));
-        let save = self.workspace.update(cx, |state, cx| {
-            let (device, session) = (target.clone(), info.clone());
-            state.edit(cx, move |p| workspace::remember(p, &device, &session))
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(e) = save.await {
-                tracing::warn!("cannot save paired device: {e:#}");
-                let _ = this.update(cx, |this, cx| {
-                    if this.sid() == Some(sid) {
-                        this.notice = Some(tr(
+        if info.temporary {
+            cx.emit(TabEvent::GuestConnected {
+                server: target.server.clone(),
+                code: target.code.clone(),
+            });
+        } else {
+            let save = self.workspace.update(cx, |state, cx| {
+                let (device, session) = (target.clone(), info.clone());
+                state.edit(cx, move |p| workspace::remember(p, &device, &session))
+            });
+            cx.spawn(async move |this, cx| {
+                if let Err(e) = save.await {
+                    tracing::warn!("cannot save paired device: {e:#}");
+                    let _ = this.update(cx, |this, cx| {
+                        if this.sid() == Some(sid) {
+                            this.notice = Some(tr(
                             "已连接，但未能保存设备，请检查本机资料。",
                             "Connected, but the device could not be saved. Check local storage.",
                         ).into());
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
-        target.resume = info.resume;
-        target.host_key = Some(info.host_key.clone());
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+            target.resume = info.resume;
+            target.host_key = Some(info.host_key.clone());
+        }
         target.name = info.host_name.clone();
         target.os.clone_from(&info.host_os);
-        self.update_title(window);
         self.connection = Some(connection);
+        if self.tab_title() != old_title {
+            cx.emit(TabEvent::Changed);
+        }
         // The prompt uses glass, but video and terminals must not composite
         // the desktop or give up subpixel text during a live session.
-        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         self.phase = Phase::Live;
-        self.capture_preview(sid, true, window, cx);
+        if self.tab_active {
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            window.focus(&self.focus, cx);
+            self.capture_preview(sid, true, window, cx);
+        }
+        if self.launch.audio_enabled() {
+            if self.tab_active {
+                if let Some(media) = self.media.upgrade() {
+                    media.set_audio(true);
+                }
+            } else {
+                self.send(Command::Audio {
+                    sid,
+                    enabled: false,
+                });
+            }
+        }
         self.view_only = self.launch.mode == ConnectionMode::Watch;
         self.refresh_visibility(None);
-        window.focus(&self.focus, cx);
         if let Some(term) = &mut self.terminal {
             for command in term.start(sid) {
                 self.send(command)
@@ -565,7 +688,11 @@ impl Remote {
                         self.send(command);
                     }
                 }
+                let previous = self.launch.mode;
                 self.event(*event, window, cx);
+                if self.launch.mode != previous {
+                    cx.emit(TabEvent::Changed);
+                }
             }
             SessionUpdate::RequestKeyframe(stream, slot) => {
                 if self.surfaces[stream as usize]
@@ -873,7 +1000,11 @@ impl Remote {
                 self.host_notices.update(notice);
             }
             SessionEvent::Closed { reason, recovery } => {
+                let guest = self.connection.as_ref().is_some_and(|c| c.info.temporary);
                 self.close_media(window);
+                if guest {
+                    cx.emit(TabEvent::Changed);
+                }
                 if let policy::Retry::After { delay_ms, .. } = recovery {
                     // A scheduled reconnect still owns its window. Don't offer
                     // a competing manual retry or open another one in the gap.
@@ -892,10 +1023,6 @@ impl Remote {
             }
             _ => (),
         }
-    }
-
-    fn update_title(&self, window: &mut Window) {
-        window.set_window_title(&self.launch.window_title());
     }
 
     fn in_control_mode(&self) -> bool {
@@ -1083,7 +1210,7 @@ impl Remote {
                 } else {
                     tr("取消", "Cancel")
                 })
-                .on_click(|_, w, _| w.remove_window()),
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Close))),
         );
         match &self.phase {
             Phase::Connecting => {
@@ -1157,34 +1284,26 @@ impl Remote {
             }
             Phase::Live => (),
         }
-        backdrop(w)
-            .when(!w.is_fullscreen(), |r| {
-                r.child(caption(
-                    w,
-                    row()
-                        .justify_end()
-                        .when(self.launch.mode != ConnectionMode::Control, |bar| {
-                            bar.child(note(self.launch.mode.title()).mr_4())
-                        }),
-                ))
-            })
-            .child(
-                column()
-                    .flex_1()
-                    .min_h_0()
-                    .items_center()
-                    .justify_center()
-                    .pb_8()
-                    .child(appear(
-                        panel.children(self.notice.clone().map(note)).child(actions),
-                        ("session-phase", id),
-                    )),
-            )
+        backdrop(w).child(caption_space(w)).child(
+            column()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .pb_8()
+                .child(appear(
+                    panel.children(self.notice.clone().map(note)).child(actions),
+                    ("session-phase", id),
+                )),
+        )
     }
 }
 
 impl Render for Remote {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.tab_active {
+            return div();
+        }
         let Some(sid) = self.sid() else {
             return self.prompt(window, cx);
         };
@@ -1227,15 +1346,9 @@ impl Render for Remote {
             .child(self.session_content(content));
         let (bar, popup) = self.toolbar(sid, window, cx);
         self.refresh_cursor(window, cx);
-        let caption = session_caption(window, self.launch.title());
         let remote_keyboard = self.focus.is_focused(window)
             && !self.view_only
             && (self.terminal.is_some() || self.keyboard_ready());
-        // DirectComposition clips the pixels but GPUI hit-tests the full
-        // native surface. A panned picture can extend behind the caption, so
-        // keep its drag region and window controls on the overlay as well.
-        #[cfg(windows)]
-        let caption = caption.map(deferred);
         column()
             .relative()
             .size_full()
@@ -1274,7 +1387,7 @@ impl Render for Remote {
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, w, cx| {
                 this.modifiers(e, w, cx);
             }))
-            .children(caption)
+            .child(caption_space(window))
             .child(body)
             // Deferred draws live on the transparent GPUI layer above native
             // composition surfaces. Their layout stays in this same window.
@@ -1285,7 +1398,34 @@ impl Render for Remote {
 
 #[cfg(test)]
 mod tests {
-    use super::pairing_edit;
+    use super::{ConnectionMode, pairing_edit};
+    use crate::launch::session_label;
+    use airhand_profile::Device;
+
+    #[test]
+    fn tab_uses_the_alias_or_host_name_without_an_address_or_control_code_fallback() {
+        let mut device = Device {
+            code: "123456".into(),
+            server: "example.test:4433".into(),
+            ..Default::default()
+        };
+        let control = ConnectionMode::Control;
+        assert_eq!(session_label(&device, control), control.title());
+        device.name = "  Office  ".into();
+        assert_eq!(session_label(&device, control), "Office");
+        device.alias = Some("  My Mac  ".into());
+        assert_eq!(session_label(&device, control), "My Mac");
+        assert_eq!(
+            session_label(&device, ConnectionMode::Watch),
+            format!("My Mac · {}", ConnectionMode::Watch.title())
+        );
+        device.alias = Some("Mac 123 456".into());
+        assert_eq!(session_label(&device, control), "Office");
+        device.alias = None;
+        device.code = "192.0.2.2:4433".into();
+        device.name = device.code.clone();
+        assert_eq!(session_label(&device, control), control.title());
+    }
 
     #[test]
     fn pairing_accepts_grouped_pastes_but_not_addresses_or_extra_digits() {

@@ -18,6 +18,7 @@ use crate::secure::{FileKeys, Initiator, Sealer};
 pub struct Established {
     pub session_id: u64,
     pub(crate) host: Option<(String, String)>,
+    pub(crate) temporary: bool,
     /// 被控端的公钥、安全码（见 `airhand_proto::handshake`）
     pub peer: PublicKey,
     pub safety: String,
@@ -100,6 +101,7 @@ pub(crate) async fn establish_on(
     Ok(Established {
         session_id,
         host: done.host,
+        temporary: done.temporary,
         peer: secured.peer,
         safety: secured.safety,
         control: (control, done.sealer),

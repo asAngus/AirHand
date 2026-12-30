@@ -78,6 +78,7 @@ impl Local {
         // Both the rendered frame and Local's watch task can trail the hub.
         let server = shown.choice.namespace();
         if self.area != Area::Sharing
+            || self.credentials_hidden()
             || self.rotating(server)
             || !same_codes(Some(shown), self.state.relay(server))
             || !same_codes(
@@ -160,7 +161,7 @@ impl Local {
             ),
             Code::Pairing => (
                 if temporary {
-                    tr("一次性配对码", "One-time pairing code")
+                    tr("临时配对码", "One-time pairing code")
                 } else {
                     tr("配对码", "Pairing code")
                 },
@@ -256,7 +257,7 @@ impl Local {
             let label = if temporary {
                 tr("取消临时码", "Cancel one-time code")
             } else {
-                tr("生成一次性码", "Create one-time code")
+                tr("生成临时配对码", "Create one-time code")
             };
             actions = actions.child(
                 self.button(

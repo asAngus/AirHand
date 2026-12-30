@@ -102,13 +102,19 @@ impl Remote {
     /// This also clears a previous single-screen limit on a switch to stitching.
     pub(super) fn sync_stream_settings(&mut self, before: QualitySettings, w: &Window) {
         self.fit_stream.pending = None;
-        self.fit_stream.short = self.window_cap(w);
+        if self.tab_active {
+            self.fit_stream.short = self.window_cap(w);
+        }
         if !self.settings.video_paused
             && self.stream_settings() != before
             && let Some(sid) = self.sid()
         {
             self.send_settings(sid);
         }
+    }
+
+    pub(super) fn cancel_stream_fit(&mut self) {
+        self.fit_stream.pending = None;
     }
 
     pub(super) fn schedule_stream_fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {

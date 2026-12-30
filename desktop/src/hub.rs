@@ -29,6 +29,7 @@ mod device;
 mod power;
 mod settings;
 mod storage;
+mod tabs;
 
 use device::ExtensionDraft;
 use settings::{Settings, Tab};
@@ -134,6 +135,7 @@ impl Page {
 }
 
 pub struct Hub {
+    tabs: tabs::Tabs,
     power: power::Power,
     workspace: Entity<Workspace>,
     local: Option<Entity<Local>>,
@@ -179,7 +181,7 @@ impl Hub {
                 });
                 hub.code_error = false;
                 hub.quick_key = next;
-                if hub.page == Page::Quick {
+                if hub.page == Page::Quick && hub.tabs.home() {
                     cx.focus_view(&hub.code, w);
                 }
             }
@@ -190,13 +192,16 @@ impl Hub {
         })
         .detach();
         // Don't dismiss the confirmation UI while changing a machine relay.
-        window.on_window_should_close(cx, move |_, cx| {
-            hub.upgrade()
-                .is_none_or(|hub| !hub.read(cx).settings.applying)
+        window.on_window_should_close(cx, move |w, cx| {
+            hub.update(cx, |hub, cx| hub.allow_close(w, cx))
+                .unwrap_or(true)
         });
         cx.observe_window_activation(window, |this, w, cx| {
             if w.is_window_active() {
                 cx.set_global(crate::remote::Foreground(w.window_handle().window_id()));
+                if !this.tabs.home() {
+                    return;
+                }
                 this.refresh_profile(w, cx);
                 if let Page::Settings(tab) = this.page {
                     this.refresh_settings(tab, cx);
@@ -210,7 +215,10 @@ impl Hub {
         cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         cx.subscribe_in(&code, window, |this, _, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) && this.page == Page::Quick {
+            if matches!(event, InputEvent::PressEnter { .. })
+                && this.page == Page::Quick
+                && this.tabs.home()
+            {
                 this.launch(this.manual_mode, w, cx);
             } else if matches!(event, InputEvent::Change) {
                 this.code_error = false;
@@ -240,6 +248,7 @@ impl Hub {
             .detach();
         }
         let hub = Self {
+            tabs: tabs::Tabs::default(),
             power: power::Power::default(),
             preferences: Preferences::new(window, cx),
             settings: Settings::default(),
@@ -295,6 +304,7 @@ impl Hub {
         if self.settings.applying {
             return;
         }
+        self.select_tab(None, w, cx);
         match target {
             Destination::Quick => self.select(Page::Quick, w, cx),
             Destination::ManageRelays => {
@@ -418,7 +428,7 @@ impl Hub {
         }
         self.page = page;
         match self.page {
-            Page::Quick => cx.focus_view(&self.code, window),
+            Page::Quick if self.tabs.home() => cx.focus_view(&self.code, window),
             Page::Settings(tab) => {
                 self.refresh_settings(tab, cx);
                 #[cfg(windows)]
@@ -598,13 +608,15 @@ impl Hub {
             None
         };
         self.notice = None;
-        self.open_desktop(device, controller, mode, extension_override, false, cx);
+        let launch = self.session_launch(device, mode, extension_override, cx);
+        self.open_desktop(launch, controller, false, w, cx);
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn restore_after_update(
         &mut self,
         targets: Vec<crate::update_resume::Target>,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Queue after the initial profile/link load. A stale profile or a user
@@ -612,12 +624,12 @@ impl Hub {
         let fresh = self
             .workspace
             .update(cx, |state, cx| state.edit(cx, Profile::refresh));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(w, async move |this, cx| {
             if fresh.await.is_err() {
                 return;
             }
-            let _ = this.update(cx, |hub, cx| {
-                if !sessions::empty(cx)
+            let _ = this.update_in(cx, |hub, w, cx| {
+                if !hub.tabs.is_empty()
                     || !matches!(hub.page, Page::Quick)
                     || !hub.code.read(cx).value().is_empty()
                     || hub.workspace.read(cx).pending()
@@ -641,53 +653,28 @@ impl Hub {
                     } else {
                         ConnectionMode::Control
                     };
-                    hub.open_desktop(device, controller, mode, None, true, cx);
+                    let launch = hub.session_launch(device, mode, None, cx);
+                    hub.open_desktop(launch, controller, true, w, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn open_desktop(
-        &mut self,
+    fn session_launch(
+        &self,
         device: Device,
-        controller: Arc<Controller>,
         mode: ConnectionMode,
         extension_override: Option<airhand_proto::handshake::ExtensionResolution>,
-        after_update: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ticket) = sessions::open(&device, mode, cx) else {
-            cx.notify();
-            return;
-        };
-        let launch = SessionLaunch {
+        cx: &App,
+    ) -> SessionLaunch {
+        SessionLaunch {
             view: Vec::new(),
             route: device.connection.route.unwrap_or(self.profile(cx).route),
             extension_override,
             device,
             mode,
-        };
-        let title = launch.window_title();
-        let workspace = self.workspace.clone();
-        let task = open_glass(window(&title, 1120., 720., cx), cx, move |window, cx| {
-            cx.new(|cx| Remote::new(launch, controller, workspace, after_update, window, cx))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            cx.update(|cx| ticket.finish(result.as_ref().ok(), cx));
-            if let Err(err) = result {
-                let _ = this.update(cx, |hub, cx| {
-                    hub.notice = Some(format!(
-                        "{} {err:#}",
-                        tr("无法打开会话窗口：", "Could not open the session window:")
-                    ));
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-        cx.notify();
+        }
     }
 
     fn presence(&self, device: &Device, cx: &App) -> (u32, &'static str) {
@@ -1015,47 +1002,6 @@ impl Hub {
             _ => Some(&state.status),
         }
     }
-
-    fn title_bar(&self, w: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (glyph, tip) = if self.collapsed {
-            ("panel-left-open", tr("展开侧栏", "Expand sidebar"))
-        } else {
-            ("panel-left-close", tr("收起侧栏", "Collapse sidebar"))
-        };
-        let can_close = !self.settings.applying;
-        caption(
-            w,
-            row()
-                .justify_between()
-                .child(
-                    div().occlude().child(
-                        Button::new("toggle-sidebar")
-                            .ghost()
-                            .small()
-                            .accessibility_label(tip)
-                            .tooltip(tip)
-                            .icon(icon(glyph, 16.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.collapsed = !this.collapsed;
-                                cx.notify();
-                            })),
-                    ),
-                )
-                .child(
-                    row()
-                        .mr(px(10.))
-                        .pr_3()
-                        .border_r_1()
-                        .border_color(shade(LINE))
-                        .child(self.relay_indicator(cx)),
-                ),
-        )
-        .on_close_window(move |_, w, _| {
-            if can_close {
-                w.remove_window()
-            }
-        })
-    }
 }
 
 // Keep the icon on the same axis as the rail animates between widths.
@@ -1212,6 +1158,24 @@ impl Render for Hub {
             ] {
                 input.update(cx, |s, cx| s.set_placeholder(placeholder, w, cx));
             }
+        }
+        if let Some(view) = self.tabs.selected() {
+            // The remote keeps the original caption inset so video, native
+            // overlays and input continue to share window-relative coordinates.
+            return column()
+                .relative()
+                .size_full()
+                .child(view)
+                .when(!w.is_fullscreen(), |el| {
+                    el.child(deferred(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w_full()
+                            .child(self.title_bar(w, cx)),
+                    ))
+                });
         }
         let compact = w.viewport_size().width < px(960.);
         let gutter = px(if compact { 18. } else { 26. });

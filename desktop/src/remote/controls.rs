@@ -223,7 +223,6 @@ impl Remote {
         self.privacy = None;
         self.view_only = true;
         self.access.enter_watch(&mut self.launch.mode);
-        self.update_title(w);
     }
 
     pub(super) fn access_report(&mut self, on: bool, locked: bool, w: &mut Window) {
@@ -247,7 +246,6 @@ impl Remote {
             // Do not resume earlier host-side effects or peripheral captures.
             self.launch.device.auto_host_mute = false;
             self.launch.device.auto_privacy = false;
-            self.update_title(w);
         }
     }
 
@@ -268,6 +266,7 @@ impl Remote {
         };
         if on {
             self.watch(w);
+            cx.emit(TabEvent::Changed);
         }
         if self
             .controller
@@ -449,7 +448,8 @@ impl Remote {
 
     #[cfg(any(windows, target_os = "macos"))]
     fn can_forward_shortcuts(&self, w: &Window) -> bool {
-        self.shortcut_target()
+        self.tab_active
+            && self.shortcut_target()
             && input::forward_system_keys(
                 self.launch.device.system_keys.as_deref(),
                 w.is_fullscreen(),
@@ -500,7 +500,7 @@ impl Remote {
         cx: &mut Context<Self>,
     ) {
         let Some(sid) = self.sid() else { return };
-        if !focused(&self.focus, w) {
+        if !self.tab_active || !focused(&self.focus, w) {
             return;
         }
         if self.keyboard.consumed(key, down) {
@@ -595,7 +595,11 @@ impl Remote {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.key_editor.editing() && self.keyboard_ready() && focused(&self.focus, w) {
+        if self.tab_active
+            && !self.key_editor.editing()
+            && self.keyboard_ready()
+            && focused(&self.focus, w)
+        {
             self.check_keyboard(w, cx);
             self.keyboard_input(w, |k, o| k.modifiers_changed(event.modifiers, o));
             #[cfg(any(windows, target_os = "macos"))]

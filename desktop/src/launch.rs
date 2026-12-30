@@ -164,18 +164,30 @@ pub fn manual_target(
     Ok(target)
 }
 
-impl SessionLaunch {
-    /// Control is the default action, not part of the device's name.
-    pub fn title(&self) -> String {
-        let device = self.device.title();
-        match self.mode {
-            ConnectionMode::Control => device,
-            mode => format!("{device} · {}", mode.title()),
-        }
+pub(super) fn session_label(device: &airhand_profile::Device, mode: ConnectionMode) -> String {
+    // Device::title falls back to a control code or LAN address. A tab name
+    // is always visible and may also be used for the OS window title.
+    let name = [device.alias.as_deref().unwrap_or_default(), &device.name]
+        .into_iter()
+        .map(str::trim)
+        .find(|name| {
+            !name.is_empty()
+                && (device.code.is_empty()
+                    || !name
+                        .split_whitespace()
+                        .collect::<String>()
+                        .contains(&device.code))
+        });
+    match (name, mode) {
+        (None, _) => mode.title().into(),
+        (Some(name), ConnectionMode::Control) => name.into(),
+        (Some(name), _) => format!("{name} · {}", mode.title()),
     }
+}
 
-    pub fn window_title(&self) -> String {
-        format!("{} — Airhand", self.title())
+impl SessionLaunch {
+    pub fn title(&self) -> String {
+        session_label(&self.device, self.mode)
     }
 
     pub fn audio_enabled(&self) -> bool {
@@ -252,7 +264,9 @@ impl SessionLaunch {
 /// The service is scoped to the requested namespace. A response may only
 /// supply credentials for that exact target; LAN has no relay grant.
 pub fn check_session(device: &Device, info: &SessionInfo) -> Result<(), Problem> {
-    if !device.matches_session_code(&info.code) || device.is_lan() != info.resume.is_none() {
+    if !device.matches_session_code(&info.code)
+        || (device.is_lan() || info.temporary) != info.resume.is_none()
+    {
         return Err(Problem::InvalidCode);
     }
     if device
@@ -347,7 +361,6 @@ mod tests {
         let mut session = launch();
         session.device.name = "Office".into();
         assert_eq!(session.title(), "Office");
-        assert_eq!(session.window_title(), "Office — Airhand");
         session.mode = ConnectionMode::Watch;
         assert_eq!(
             session.title(),

@@ -214,11 +214,7 @@ impl Remote {
             cx.notify();
             return;
         };
-        let title = format!(
-            "{} · {} — Airhand",
-            self.launch.device.title(),
-            target.label()
-        );
+        let title = format!("{} · {} — Airhand", self.tab_title(), target.label());
         let source = Rc::new(Source {
             remote: cx.weak_entity(),
             session,
@@ -581,6 +577,10 @@ impl Popout {
             glass::style(toolbar::button("session", "layout-grid", back), cx).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.release(cx);
+                    let _ = this
+                        .source
+                        .remote
+                        .update(cx, |_, cx| cx.emit(TabEvent::Activate));
                     activate(this.source.session, cx);
                 }),
             ),

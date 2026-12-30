@@ -24,13 +24,13 @@ sudo apt install build-essential cmake pkg-config nasm perl libfontconfig-dev li
 
 点击右上角的服务器名称或地址，可以查看连接状态、切换快速连接使用的服务器，或选择「管理服务器…」进入「设置 → 连接与服务器」。在这里填写 `host:port` 和证书 SHA-256 指纹。未指定地址时默认 `127.0.0.1:4433`。`AIRHAND_SERVER` 和 `AIRHAND_SERVER_FP` 在编译时提供初始值，运行时设置则只覆盖本次启动的控制端。未设置指纹时首次连接会记住证书，请先独立核实指纹。
 
-- **快速连接**：输入 6 位控制码，选择连接方式，点「连接」或按回车。配对只在新会话窗口中完成。可同时打开多个窗口；关闭某个会话窗口即断开该会话。
+- **快速连接** 输入 6 位控制码，选择连接方式，点「连接」或按回车。每个会话在主窗口中单独打开一个标签。点「主页」回到原页面，点「＋」聚焦快速连接。点标签上的 × 只断开该会话。
 - **窗口与外观**：拖动标题栏空白处移动窗口，点 Airhand 旁的按钮收起或展开侧栏。主窗口和配对窗口使用系统毛玻璃效果，实际效果取决于系统的透明度设置。在「设置 → 通用」可切换界面语言和明暗主题，或开启「减少动态效果」。
 - **我的设备**：左侧选设备，右侧直接打开远程控制、仅观看、终端、远程应用或扩展屏。设备偏好按「服务器 + 控制码」保存，画面、输入、防窥、对方扬声器、选路、本机声音、扩展屏尺寸与位置分别设置。分辨率上限不会改变扩展屏物理尺寸。设备操作不覆盖临时连接的草稿。
 - **画面设置**：新连接默认 **RIV**，手动偏好优先。在「画面 → 高级参数」也可选择 AV1、HEVC、H.264 或 AV1 真彩（4:4:4）。`airhand-link` 根据被控端的编码能力和本机解码能力协商，不支持所选格式时回退到 H.264。RIV 的视频层单独协商，必要时可退到纯无损桌面。连接后点工具栏的「画质」调整本次会话的画质和本地缩放。
 - **多屏**：在「显示器」选择单屏或拼接显示。拼接时可在「在单独窗口查看」下打开其中一路，与会话窗口共用同一连接。
 - **会话**：F11 切换全屏。点击屏幕编号轮换单屏；「拼接」按远端显示器的真实位置和大小组合，最多四路，受对方上限约束。重叠显示器横向排列。工具栏中的帧率来自会话统计，Windows 上「GPU 直显 / 内存帧」表示第 0 路最后成功呈现的实际路径。远程终端使用 `Ctrl+Shift+V` / `Cmd+V` 粘贴。
-- **剪贴板**：「更多 → 单次粘贴」只把本机剪贴板里的文字输入到远端，不改变同步开关。新远控窗口取得控制权限和画面后默认同步新复制的文字、图片和文件。在「更多 → 同步剪贴板」直接开关，同一窗口重连保留选择。切到资源管理器等其他应用时仍会同步，文件在粘贴时按需传输；Linux 需 FUSE，macOS 在工具栏选择「接收文件到…」。切到另一 Airhand 窗口、改为仅观看或断线时停止同步。
+- **剪贴板** 在「更多 → 同步剪贴板」开关自动同步，同一标签重连时保留选择。默认由当前可控制的远程桌面同步文字、图片和文件。切回主页、切换会话、改为仅观看或断线时，原标签停止同步。macOS 支持 Finder 文件复制粘贴，Linux 文件传输需要 FUSE。「更多 → 单次粘贴」只把本机剪贴板里的文字输入到远端。
 - **鼠标**：默认「自动」，点击画面后才允许按需锁定。「桌面」始终使用本地指针，不锁定；「游戏」锁定鼠标，由对方显示光标。按 Esc 或切换窗口即释放，切回不会自行锁定。详见[鼠标](../docs/usage.zh-CN.md#鼠标)。
 - **键盘**：在工具栏的「键盘 → 自定义快捷键与映射」中添加全局或单设备规则。触发键留空即可创建纯按钮，最多固定两项到宽屏横向工具栏。映射保存在控制端 `preferences/keymaps.json`，不会随设备 JSON 导入。Windows 端在可操作桌面获得焦点时自动转发 Win+R、Alt+Tab 等系统快捷键。按 Esc 暂停系统快捷键转发，再点画面恢复。窗口失焦时自动松开按键、解除鼠标锁定并停止手柄转发。
 - **[终端](../docs/usage.zh-CN.md#远程终端)**：字号可调。断开保留程序；选择「结束终端」并确认才会终止程序。退出后可以在原窗口新建终端。
@@ -65,13 +65,15 @@ node packaging/windows/build.mjs
 
 「共享本机」按服务器管理控制码、配对和活动连接。本机权限、隐私与显示设置作用于整台电脑。Windows 全用户安装使用经会话和可执行文件路径校验的服务管道，共享变更须等待服务确认；用户安装和其他平台使用进程内被控端。
 
+临时协助时，在「共享本机 → 共享与配对」点「生成临时配对码」。访客仍需用控制码找到本机，再用临时配对码验证。临时码 5 分钟内限用一次。新版被控端在临时访问期间隐藏所有中转和局域网的连接凭据，禁止复制、换码及新增长期配对。新版桌面控制端不为这次访问保存设备、重连凭据或快照。已有授权不会被撤销。此保护仅限 Airhand 内的凭据入口，不能收回已分享的内容，也不限制对其他应用的操作。
+
 Windows 的[设置 → 组件](../docs/usage.zh-CN.md#本机组件)按需管理 VDD、usbip-win2 和 ConPTY 增强包。它们从各自的 GitHub Releases 获取，不随安装包分发。安装或升级 Airhand 时不会询问或更改组件；卸载时可逐项选择移除，默认保留。
 
 ## 配置
 
 `controller/profile.dat` 按用户保存控制端身份、服务器、证书信任、连接默认值、设备、公钥与重连凭证。**被控端密钥不和控制端共用**。重装时请保留控制端资料；要保留本机控制码和配对，请按[卸载说明](../docs/usage.zh-CN.md#卸载)操作。
 
-关闭主窗口不影响已打开的会话保存设备信息。切回主窗口会刷新设备列表；写入时检查快照，避免覆盖其他窗口的修改。所有服务器平级，快速连接记住上次的选择。添加服务器只用于控制其他设备；要同时在多台服务器上接受连接，在「中转服务器」列表中逐台确认「共享本机」。
+有会话时，关闭主窗口会先确认是否断开所有会话。所有服务器平级，快速连接记住上次的选择。添加服务器只用于控制其他设备；要同时在多台服务器上接受连接，在「中转服务器」列表中逐台确认「共享本机」。
 
 「设置 → 存储与数据」显示各目录，可清理已过期的未完成下载、重置外观、导出诊断摘要或导入导出设备。设备 JSON 只备份设备信息和偏好，含明文控制码和服务器地址，不含密钥、配对凭据、重连凭证或信任记录。Windows 用当前用户的 DPAPI 保护整个 `profile.dat`，Unix 上目录权限为 `0700`、文件为 `0600`。不要分享这些文件。各平台路径和应用标识见[存储与备份](../docs/storage.zh-CN.md#桌面版)。
 
@@ -135,7 +137,9 @@ cargo test --locked --manifest-path desktop/Cargo.toml -- native_tray_lifecycle 
 
 ## English
 
-Run `cargo run --locked --manifest-path desktop/Cargo.toml` at the repository root. The `airhand` binary contains both the native GPUI controller and the desktop host. Click the relay name or address at the top right to check its status, switch the Quick connect relay, or select **Manage relays…** to open **Settings → Connections & servers**. Set the relay and verified certificate fingerprint there. `AIRHAND_SERVER` and `AIRHAND_SERVER_FP` set build defaults or override the controller for a single launch. Selecting a saved device opens its settings and direct actions without editing the manual connection form. Sessions open in independent windows.
+Run `cargo run --locked --manifest-path desktop/Cargo.toml` at the repository root. The `airhand` binary contains both the native GPUI controller and the desktop host. Click the relay name or address at the top right to check its status, switch the Quick connect relay, or select **Manage relays…** to open **Settings → Connections & servers**. Set the relay and verified certificate fingerprint there. `AIRHAND_SERVER` and `AIRHAND_SERVER_FP` set build defaults or override the controller for a single launch. Selecting a saved device opens its settings and direct actions without editing the manual connection form. Each session opens in its own tab. Select **Home** to return to the previous page or **+** to focus Quick connect. Close a tab to disconnect just that session.
+
+For guest access, choose **Create one-time code** in **Sharing & pairing**. The guest uses the host’s control code and a pairing code valid once within five minutes. Updated hosts hide connection credentials and block new permanent pairings during guest access. Updated desktop controllers skip saving the device, reconnect credentials and preview for this visit. Existing trusted devices remain paired.
 
 The app and its five private crates share `desktop/Cargo.lock` and `[workspace.package].version` in `desktop/Cargo.toml`. `src/main.rs` dispatches roles, `src/app.rs` manages windows and the tray, and `src/shell.rs` connects the UI to the host or Windows service. The app enables the `runtime` feature of `airhand-updater` (`desktop/updater/src/runtime.rs`) independently of the host. See [source layout](../docs/architecture.md#source-layout) and [tests](../docs/development.md#tests).
 
@@ -149,7 +153,7 @@ Open sessions can still save device details when the main window is closed. Use 
 
 - **Mouse** defaults to **Auto**. Click the picture before automatic locking is allowed. **Desktop** keeps the local pointer and never locks. **Game** locks the mouse and lets the host draw its cursor. Esc or focus loss releases capture. See [Mouse](../docs/usage.md#mouse).
 - **Keys → Custom shortcuts & mappings** supports global and per-device shortcuts in `preferences/keymaps.json`. Leave the trigger blank for a button only. Windows forwards selected system shortcuts such as Win+R and Alt+Tab to the focused interactive desktop or display window. Esc pauses system shortcut forwarding; click the picture to resume. Losing focus releases held keys, unlocks the mouse and stops gamepad forwarding.
-- **Clipboard**: **More → Paste once** types local clipboard text into the remote app without changing the sync setting. **More → Sync clipboard** is on by default in new control windows and remembers your choice on reconnect.
+- **Clipboard**: **More → Paste once** types local clipboard text into the remote app without changing the sync setting. **More → Sync clipboard** is on by default in new control tabs and remembers your choice on reconnect. Only the active control tab synchronizes the clipboard.
 - Click the FPS / latency area for **Network & performance**, including a 30-second RTT history, media rate, probe results and expandable frame details.
 - **Gamepads**: explicitly forward up to four pads using XInput, GameController or SDL2 from the active desktop session.
 - **[Terminal](../docs/usage.md#remote-terminal)**: adjust the font size, disconnect to leave programs running, or confirm **End terminal** to stop them. Start another shell in the same window after exit.

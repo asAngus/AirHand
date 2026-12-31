@@ -1,7 +1,7 @@
 //! File drops are bound to the device, authenticated session, and display hit
 //! when the pointer was released. They never start a pairing or retry loop.
 use super::*;
-use airhand_clipboard::clipboard::FilePaste;
+use airhand_clipboard::clipboard::{LocalPaste, PasteKind};
 use airhand_link::controller::{ClipboardMode, SessionUi, UiClosed};
 use airhand_link::files::LocalFs;
 use airhand_profile::Device;
@@ -10,7 +10,7 @@ use tokio::sync::watch;
 
 enum Selection {
     Paths(Vec<PathBuf>),
-    Clipboard(FilePaste),
+    Clipboard(LocalPaste),
 }
 
 async fn provider(selection: Selection) -> Option<Arc<LocalFs>> {
@@ -59,31 +59,41 @@ fn paste_keys(mac: bool) -> Vec<InputEvent> {
     input::mapping::chord(&[if mac { "MetaLeft" } else { "ControlLeft" }, "KeyV"])
 }
 
-fn paste_shortcut(key: &Keystroke, mac: bool, options: input::KeyOptions<'_>) -> bool {
-    use input::mapping::Chord;
-    let Some(source) = Chord::capture(key) else {
-        return false;
-    };
-    if let Some(binding) = options
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardKey {
+    CopyOrCut,
+    Paste,
+}
+
+fn clipboard_key(
+    key: &Keystroke,
+    mac: bool,
+    options: input::KeyOptions<'_>,
+) -> Option<ClipboardKey> {
+    let source = input::mapping::Chord::capture(key)?;
+    let binding = options
         .bindings
         .iter()
-        .find(|b| b.enabled && b.source == Some(source))
-    {
-        return Some(binding.target) == Chord::parse(if mac { "Cmd+V" } else { "Ctrl+V" });
+        .find(|b| b.enabled && b.source == Some(source));
+    let (chord, cmd) = match binding {
+        Some(b) => (b.target, mac),
+        None => (source, mac != options.swap),
+    };
+    match chord.clipboard_key(cmd)? {
+        "KeyC" | "KeyX" => Some(ClipboardKey::CopyOrCut),
+        "KeyV" => Some(ClipboardKey::Paste),
+        _ => None,
     }
-    Some(source)
-        == Chord::parse(if mac != options.swap {
-            "Cmd+V"
-        } else {
-            "Ctrl+V"
-        })
+}
+
+// Text input is independent of the remote pasteboard. Never synthesize an
+// Enter or Tab for a multiline paste into a terminal, editor or form.
+fn direct_text(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 32 * 1024 && !text.chars().any(char::is_control)
 }
 
 impl Remote {
-    // Older 0.6 Mac hosts acknowledge a plain Offer when the menu becomes
-    // available, before Finder can paste it. An explicit paste uses the same
-    // confirmed placement as a drop, but must never click or move the pointer.
-    pub(super) fn paste_local_files(
+    pub(super) fn clipboard_shortcut(
         &mut self,
         key: &Keystroke,
         w: &mut Window,
@@ -93,24 +103,88 @@ impl Remote {
             || !self.access.control_ready(self.launch.mode)
             || self.settings.video_paused
             || self.locked()
-            || !paste_shortcut(
-                key,
-                self.platform == Some(Platform::Mac),
-                self.key_options(w, &self.keymaps),
-            )
         {
             return false;
         }
-        let Some(copy) = self
-            .connection
-            .as_ref()
-            .and_then(|c| c.clipboard.file_paste())
-        else {
+        let mac = self.platform == Some(Platform::Mac);
+        let Some(action) = clipboard_key(key, mac, self.key_options(w, &self.keymaps)) else {
+            return false;
+        };
+        let Some(connection) = self.connection.as_ref() else {
+            return false;
+        };
+        if action == ClipboardKey::CopyOrCut {
+            #[cfg(target_os = "macos")]
+            connection.clipboard.remote_copy();
+            return false;
+        }
+        let Some(copy) = connection.clipboard.local_paste() else {
             return false;
         };
         self.release();
-        self.paste_selection(Selection::Clipboard(copy), None, w, cx);
+        match copy.kind {
+            PasteKind::Files => self.paste_selection(Selection::Clipboard(copy), None, w, cx),
+            PasteKind::Text => self.paste_text(copy, mac, w, cx),
+        }
         true
+    }
+
+    fn paste_text(&mut self, copy: LocalPaste, mac: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(sid) = self.sid() else { return };
+        self.file_drop = Some(cx.spawn_in(w, async move |this, cx| {
+            let mut read = OwnedTask(tokio::spawn({
+                let copy = copy.clone();
+                async move { copy.text().await }
+            }));
+            let text = (&mut read.0).await.ok().flatten();
+            let valid = |view: &Remote, w: &Window| {
+                view.sid() == Some(sid)
+                    && view.tab_active
+                    && controls::focused(&view.focus, w)
+                    && !view.locked()
+                    && view.keyboard_ready()
+                    && !view.settings.video_paused
+                    && view.access.control_ready(view.launch.mode)
+                    && view.clipboard_wanted
+                    && view.syncing()
+                    && copy.current()
+            };
+            let native = this.update_in(cx, |view, w, cx| {
+                if !valid(view, w) {
+                    return false;
+                }
+                let Some(text) = text else {
+                    view.notice = Some(
+                        tr(
+                            "读取剪贴板失败，请重新复制后再粘贴。",
+                            "Could not read the clipboard. Copy again to retry.",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                    return false;
+                };
+                if direct_text(&text) {
+                    view.input(vec![InputEvent::Text { text }]);
+                    false
+                } else {
+                    view.send(Command::Clipboard { sid, text });
+                    true
+                }
+            });
+            if matches!(native, Ok(true)) {
+                // Legacy hosts do not acknowledge text clipboard writes. Give
+                // the bulk lane time to deliver before forwarding native Paste.
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let _ = this.update_in(cx, |view, w, _| {
+                    if valid(view, w) {
+                        view.input(paste_keys(mac));
+                    }
+                });
+            }
+        }));
     }
 
     pub(super) fn drop_on_video(
@@ -166,6 +240,7 @@ impl Remote {
         };
         let valid = move |view: &Remote, w: &Window| {
             view.sid() == Some(sid)
+                && view.tab_active
                 && controls::focused(&view.focus, w)
                 && view.screens.bindings == bindings
                 && view.tiles == tiles
@@ -175,7 +250,7 @@ impl Remote {
                 && view.access.control_ready(view.launch.mode)
                 && view.clipboard_wanted
                 && view.syncing()
-                && copy.as_ref().is_none_or(FilePaste::current)
+                && copy.as_ref().is_none_or(LocalPaste::current)
         };
         let cancel = move |view: &mut Remote, cx: &mut Context<Self>| {
             if view.sid() == Some(sid) {
@@ -370,11 +445,39 @@ pub(crate) async fn send_to_device(
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, Duration, FOCUS_SETTLE, InputEvent, Keystroke, LocalFs, PathBuf, Selection, click_at,
-        input, paste_keys, paste_shortcut,
+        Arc, ClipboardKey, Duration, FOCUS_SETTLE, InputEvent, Keystroke, LocalFs, PathBuf,
+        Selection, click_at, clipboard_key, direct_text, input, paste_keys,
     };
     async fn provider(paths: Vec<PathBuf>) -> Option<Arc<LocalFs>> {
         super::provider(Selection::Paths(paths)).await
+    }
+
+    fn paste_shortcut(key: &Keystroke, mac: bool, options: input::KeyOptions<'_>) -> bool {
+        clipboard_key(key, mac, options) == Some(ClipboardKey::Paste)
+    }
+
+    #[test]
+    fn explicit_paste_never_types_return_or_tab() {
+        assert!(direct_text("中文 test 😄"));
+        for text in ["", "a\nb", "a\rb", "a\tb", &"a".repeat(32769)] {
+            assert!(!direct_text(text));
+        }
+    }
+
+    #[test]
+    fn remote_copy_and_cut_supersede_a_local_paste_without_swallowing_other_chords() {
+        for name in ["cmd-c", "cmd-x"] {
+            assert_eq!(
+                clipboard_key(&Keystroke::parse(name).unwrap(), true, Default::default()),
+                Some(ClipboardKey::CopyOrCut)
+            );
+        }
+        for name in ["cmd-shift-c", "ctrl-c", "cmd-s", "cmd-alt-v"] {
+            assert_eq!(
+                clipboard_key(&Keystroke::parse(name).unwrap(), true, Default::default()),
+                None
+            );
+        }
     }
 
     #[test]

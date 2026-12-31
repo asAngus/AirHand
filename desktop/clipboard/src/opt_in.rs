@@ -78,15 +78,23 @@ impl ClipboardControl {
             .is_some_and(|s| s.lock().unwrap().is_some())
     }
 
-    /// Claim the local file selection only for the still-authorized session.
-    pub fn file_paste(&self) -> Option<crate::clipboard::FilePaste> {
+    /// Claim the local selection only for the still-authorized session.
+    pub fn local_paste(&self) -> Option<crate::clipboard::LocalPaste> {
         self.0
             .upgrade()?
             .lock()
             .unwrap()
             .as_mut()?
             .sync
-            .file_paste()
+            .local_paste()
+    }
+
+    pub fn remote_copy(&self) {
+        if let Some(state) = self.0.upgrade()
+            && let Some(active) = state.lock().unwrap().as_mut()
+        {
+            active.sync.remote_copy(crate::clipboard::sequence());
+        }
     }
 
     #[cfg(target_os = "macos")]

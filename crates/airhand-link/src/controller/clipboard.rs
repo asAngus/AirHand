@@ -10,8 +10,10 @@ use tokio::sync::mpsc;
 
 use crate::files::{Files, LocalFs, RemoteOffer};
 
-/// 桌面版检查本机剪贴板变化的间隔。
-pub const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
+/// The Mac reads the pasteboard on one tick and publishes on the next.
+/// Only changeCount is queried while idle.
+pub const CLIPBOARD_POLL: Duration =
+    Duration::from_millis(if cfg!(target_os = "macos") { 100 } else { 300 });
 
 /// 本机剪贴板里有了什么（[`ClipboardSync::poll`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]

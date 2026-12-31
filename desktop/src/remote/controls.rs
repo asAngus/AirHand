@@ -571,8 +571,8 @@ impl Remote {
                 }
                 cx.notify();
             }
-        } else if self.keyboard_ready() && local && self.paste_local_files(key, w, cx) {
-            // The paste task sends the complete shortcut after placement.
+        } else if self.keyboard_ready() && local && self.clipboard_shortcut(key, w, cx) {
+            // The paste task owns this shortcut until delivery or cancellation.
         } else if self.keyboard_ready() {
             local = false;
             self.check_keyboard(w, cx);

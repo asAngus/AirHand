@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 /// 轮询间隔（被控端与控制端相同）
 pub const POLL: Duration = airhand_link::controller::CLIPBOARD_POLL;
 
-fn sequence() -> u32 {
+pub(crate) fn sequence() -> u32 {
     #[cfg(windows)]
     unsafe {
         windows::Win32::System::DataExchange::GetClipboardSequenceNumber()
@@ -132,6 +132,15 @@ fn local_file_clip(mut files: Vec<std::path::PathBuf>) -> Option<Clip> {
 
 /// 文件列表优先（即使是 PNG 文件也还是文件），再取位图，最后才取文本：有的软件给图片附带了文本网址。
 fn read_content() -> Result<Option<Clip>, arboard::Error> {
+    // Do not ask a text-only owner to render files or a TIFF first.
+    #[cfg(target_os = "macos")]
+    if advertised_paste() == Some(PasteKind::Text) {
+        match get_text() {
+            Ok(text) => return Ok(Some(Clip::Text(text))),
+            Err(arboard::Error::ContentNotAvailable) => {}
+            Err(e) => return Err(e),
+        }
+    }
     if let Some(files) = get_files()? {
         return Ok(local_file_clip(files));
     }
@@ -284,14 +293,17 @@ fn writer() -> &'static Arc<ClipboardWriter> {
 /// 要经网络现取（远程桌面、虚拟机）时要好几秒，那个程序不响应时要等到系统放弃（Windows 最多 30 秒）。
 /// 读的还是剪贴板里现在的内容就一直等：晚到的照样同步；剪贴板已经换了内容的就不再等它，读新的
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// A replaced selection is no longer useful. Allow a brief overlap for the
+/// existing read, then let the new one use another slot under MAX_READS.
+const REPLACED_READ_GRACE: Duration = Duration::from_millis(80);
 /// 同时在跑的读取最多这么多个，包括不再等的、还卡着的：卡住的线程收不回来，不能每次都开新的
 const MAX_READS: usize = 3;
-/// 连续读失败这么多次（约 3 秒）才记警告：别的程序偶尔正开着剪贴板，下一次就好了
+/// 连续读失败这么多次才记警告：别的程序偶尔正开着剪贴板，下一次就好了
 const FAILURES_TO_WARN: u32 = 10;
 
 /// 只等一个读取的结果。所有会话共享按剪贴板序号缓存的结果；
 /// poll 只取已经完成的结果，慢的系统调用不能暂停会话或堆积阻塞任务。
-/// 读的是剪贴板里现在的内容时一直等它（慢也不丢）；剪贴板换了内容、在等的读取 [`READ_TIMEOUT`] 还没返回，
+/// 读的是剪贴板里现在的内容时一直等它（慢也不丢）；剪贴板换了内容、在等的读取 [`REPLACED_READ_GRACE`] 还没返回，
 /// 就不再等它，读新的（不然新内容要等旧的读完才同步得出去）。卡着没返回的读取最多留 [`MAX_READS`] 个。
 #[derive(Default)]
 struct ClipboardReader(Mutex<Reads>);
@@ -379,16 +391,17 @@ impl ClipboardReader {
                     state.pending = None;
                 }
                 Err(TryRecvError::Empty)
-                    if now.saturating_duration_since(p.started) < READ_TIMEOUT => {}
-                // 剪贴板已经换了内容：不再等旧的（线程收不回来，还算在 running 里），读新的
-                Err(TryRecvError::Empty) if p.seq != seq => {
-                    warn!(
+                    if p.seq != seq
+                        && now.saturating_duration_since(p.started) >= REPLACED_READ_GRACE =>
+                {
+                    debug!(
                         seq = p.seq,
-                        "reading the clipboard got no answer in {READ_TIMEOUT:?} and the content has \
-                         changed since, reading the new content instead"
+                        "discarding a slow read of an obsolete clipboard selection"
                     );
                     state.pending = None;
                 }
+                Err(TryRecvError::Empty)
+                    if now.saturating_duration_since(p.started) < READ_TIMEOUT => {}
                 // 读的还是现在的内容：接着等，晚到的照样同步
                 Err(TryRecvError::Empty) => {
                     if !std::mem::replace(&mut p.slow, true) {
@@ -459,15 +472,26 @@ pub(crate) fn discard_reads() {
     reader().discard();
 }
 
-/// A file paste is tied to both the OS copy and this particular clipboard
-/// lease. An old task cannot resume after a disconnect or a change of window.
-#[derive(Clone)]
-pub struct FilePaste {
-    seq: u32,
-    local_files: Weak<AtomicU64>,
+// A new lease may inspect the original selection only on an explicit paste.
+// Zero means a remote copy superseded it. A claimed local copy uses seq + 1.
+const EXPLICIT_ONLY: u64 = u64::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PasteKind {
+    Files,
+    Text,
 }
 
-impl FilePaste {
+/// Bound to both an OS selection and the active session. No paste may
+/// resume after disconnect, remote copy, focus change or a different copy.
+#[derive(Clone)]
+pub struct LocalPaste {
+    seq: u32,
+    local_copy: Weak<AtomicU64>,
+    pub kind: PasteKind,
+}
+
+impl LocalPaste {
     pub fn current(&self) -> bool {
         self.valid_at(sequence())
     }
@@ -475,37 +499,67 @@ impl FilePaste {
     fn valid_at(&self, seq: u32) -> bool {
         self.seq == seq
             && self
-                .local_files
+                .local_copy
                 .upgrade()
                 .is_some_and(|active| active.load(Ordering::Acquire) == u64::from(seq) + 1)
     }
 
-    /// Called off the UI thread. Never send a virtual file or a cached
-    /// selection from another peer back as a local file.
     pub fn paths(&self) -> Option<Vec<std::path::PathBuf>> {
-        if !self.current() || crate::clipfiles::is_ours() {
+        if self.kind != PasteKind::Files || !self.current() || crate::clipfiles::is_ours() {
             return None;
         }
         let paths = local_files().ok()??;
         (self.current() && paths.iter().all(|p| !crate::clipfiles::is_our_path(p))).then_some(paths)
     }
+
+    /// Reuse the bounded reader. A stalled pasteboard owner must not block
+    /// keyboard dispatch or create a new blocking task per key repeat.
+    pub async fn text(&self) -> Option<String> {
+        if self.kind != PasteKind::Text {
+            return None;
+        }
+        let start = Instant::now();
+        while self.current() && start.elapsed() < READ_TIMEOUT {
+            if let Some(clip) = reader().poll(self.seq, Instant::now(), read_clip) {
+                return match clip.as_deref() {
+                    Some(Clip::Text(text)) if self.current() => Some(text.clone()),
+                    _ => None,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
+    }
 }
 
-fn new_file_selection() -> bool {
-    // A fast Cmd+V can beat both ticks of the async clipboard reader. Inspect
-    // only advertised types here; file URLs and metadata are read off-thread.
-    #[cfg(target_os = "macos")]
-    return objc2::rc::autoreleasepool(|_| {
-        objc2_app_kit::NSPasteboard::generalPasteboard()
-            .types()
-            .is_some_and(|types| {
-                types
-                    .iter()
-                    .any(|t| *t == *objc2_foundation::ns_string!("public.file-url"))
-            })
-    });
-    #[cfg(not(target_os = "macos"))]
-    false
+#[cfg(target_os = "macos")]
+fn paste_kind(types: impl Iterator<Item = impl AsRef<str>>) -> Option<PasteKind> {
+    let mut text = false;
+    let mut image = false;
+    for ty in types {
+        match ty.as_ref() {
+            "public.file-url" => return Some(PasteKind::Files),
+            "public.utf8-plain-text" | "NSStringPboardType" => text = true,
+            "public.png"
+            | "public.tiff"
+            | "public.jpeg"
+            | "com.compuserve.gif"
+            | "com.adobe.pdf"
+            | "Apple TIFF pasteboard type" => image = true,
+            _ => {}
+        }
+    }
+    (text && !image).then_some(PasteKind::Text)
+}
+
+#[cfg(target_os = "macos")]
+fn advertised_paste() -> Option<PasteKind> {
+    // Inspect advertised formats only. Lazy representations are fetched off
+    // the UI thread. Finder often advertises plain text alongside file URLs.
+    objc2::rc::autoreleasepool(|_| {
+        let types = objc2_app_kit::NSPasteboard::generalPasteboard().types()?;
+        paste_kind(types.iter().map(|t| t.to_string()))
+    })
 }
 
 /// 单个会话的同步状态。
@@ -514,8 +568,8 @@ pub struct ClipSync {
     /// An older write may already be in the OS, or the initial sequence unavailable.
     rebase: bool,
     synced: Arc<AtomicU64>,
-    /// Only a new local file copy during this lease may drive a paste shortcut.
-    local_files: Arc<AtomicU64>,
+    /// Local clipboard provenance for explicit keyboard paste.
+    local_copy: Arc<AtomicU64>,
     /// 最近放进本机剪贴板的对方的文件。后台 OLE / FUSE 任务只拿弱引用，关闭同步就不再放置。
     applied: Mutex<Option<Arc<RemoteOffer>>>,
 }
@@ -538,7 +592,11 @@ impl ClipSync {
             last_seq,
             rebase: rebase || (cfg!(windows) && last_seq == 0),
             synced: Arc::new(AtomicU64::new(0)),
-            local_files: Arc::default(),
+            local_copy: Arc::new(AtomicU64::new(if cfg!(target_os = "macos") && !rebase {
+                EXPLICIT_ONLY
+            } else {
+                0
+            })),
             applied: Mutex::new(None),
         }
     }
@@ -565,27 +623,48 @@ impl ClipSync {
             .map(RemoteOffer::key)
     }
 
-    pub(crate) fn file_paste(&mut self) -> Option<FilePaste> {
-        if self.rebase || writer().busy() {
+    fn claim_paste(&mut self, seq: u32, kind: PasteKind) -> Option<LocalPaste> {
+        let marker = self.local_copy.load(Ordering::Acquire);
+        if self.rebase
+            || (self.last_seq == seq && marker != EXPLICIT_ONLY && marker != u64::from(seq) + 1)
+        {
+            return None;
+        }
+        // Suppress a second background Offer racing the explicit paste.
+        self.last_seq = seq;
+        self.local_copy.store(u64::from(seq) + 1, Ordering::Release);
+        Some(LocalPaste {
+            seq,
+            kind,
+            local_copy: Arc::downgrade(&self.local_copy),
+        })
+    }
+
+    pub(crate) fn local_paste(&mut self) -> Option<LocalPaste> {
+        if self.rebase || writer().busy() || crate::clipfiles::is_ours() {
             return None;
         }
         let seq = sequence();
-        if self.last_seq != seq
-            && !crate::clipfiles::is_ours()
-            && new_file_selection()
-            && sequence() == seq
-        {
-            // Claim before the next poll so that a background Offer cannot
-            // race this user-initiated Drop for the very same selection.
-            self.last_seq = seq;
-            self.local_files
-                .store(u64::from(seq) + 1, Ordering::Release);
-        }
-        let paste = FilePaste {
-            seq,
-            local_files: Arc::downgrade(&self.local_files),
+        #[cfg(target_os = "macos")]
+        let kind = advertised_paste()?;
+        #[cfg(not(target_os = "macos"))]
+        let kind = {
+            if self.local_copy.load(Ordering::Acquire) != u64::from(seq) + 1 {
+                return None;
+            }
+            PasteKind::Files
         };
-        paste.valid_at(seq).then_some(paste)
+        if sequence() != seq {
+            return None;
+        }
+        self.claim_paste(seq, kind)
+    }
+
+    /// After forwarding Copy/Cut, a quick paste belongs to the remote app
+    /// even if its clipboard update has not reached this Mac yet.
+    pub(crate) fn remote_copy(&mut self, seq: u32) {
+        self.last_seq = seq;
+        self.local_copy.store(0, Ordering::Release);
     }
 
     /// Only publish asynchronously prepared files for the exact copy we read.
@@ -607,24 +686,32 @@ impl ClipSync {
         if writer().busy() || sequence() != seq {
             return None;
         }
+        self.record_copy(seq, clip.as_deref())
+    }
+
+    fn record_copy(&mut self, seq: u32, clip: Option<&Clip>) -> Option<Clip> {
         self.last_seq = seq;
-        let files = matches!(clip.as_deref(), Some(Clip::Files(_)));
-        self.local_files.store(
-            if files { u64::from(seq) + 1 } else { 0 },
-            Ordering::Release,
-        );
+        let previous = self.local_copy.swap(0, Ordering::AcqRel);
         let clip = clip?;
-        let h = hash_clip(&clip);
-        // Copying the same path again may select a new revision of the file.
-        if self.synced.swap(h, Ordering::AcqRel) == h && !files {
-            return None;
+        let h = hash_clip(clip);
+        let files = matches!(clip, Clip::Files(_));
+        let duplicate = self.synced.swap(h, Ordering::AcqRel) == h;
+        // A repeated local copy can drive another explicit paste even when
+        // the bytes didn't change. apply() clears the marker for remote writes.
+        if files
+            || (cfg!(target_os = "macos")
+                && matches!(clip, Clip::Text(_))
+                && (!duplicate || (previous != 0 && previous != EXPLICIT_ONLY)))
+        {
+            self.local_copy.store(u64::from(seq) + 1, Ordering::Release);
         }
-        Some((*clip).clone())
+        // Copying the same path again may select a new revision of the file.
+        (files || !duplicate).then(|| clip.clone())
     }
 
     /// 位图单独解码，普通文件交给各平台的剪贴板适配器。
     pub fn apply_files(&self, offer: RemoteOffer) {
-        self.local_files.store(0, Ordering::Release);
+        self.local_copy.store(0, Ordering::Release);
         // 之后本机再复制同样的东西也要同步过去
         self.synced.store(0, Ordering::Release);
         if let Some(file) = offer.image() {
@@ -644,7 +731,7 @@ impl ClipSync {
         if text.len() > MAX_CLIPBOARD_TEXT {
             return;
         }
-        self.local_files.store(0, Ordering::Release);
+        self.local_copy.store(0, Ordering::Release);
         #[cfg(target_os = "macos")]
         self.withdraw_files();
         if !writer().busy() && self.synced.load(Ordering::Acquire) == hash(&text) {
@@ -685,19 +772,69 @@ mod tests {
     #[test]
     fn file_paste_requires_the_same_copy_and_live_lease() {
         let sync = ClipSync::at_sequence(70, false);
-        let paste = FilePaste {
+        let paste = LocalPaste {
             seq: 70,
-            local_files: Arc::downgrade(&sync.local_files),
+            kind: PasteKind::Files,
+            local_copy: Arc::downgrade(&sync.local_copy),
         };
         assert!(!paste.valid_at(70)); // predates authorization
-        sync.local_files.store(71, Ordering::Release);
+        sync.local_copy.store(71, Ordering::Release);
         assert!(paste.valid_at(70));
         assert!(!paste.valid_at(72));
-        sync.local_files.store(0, Ordering::Release);
+        sync.local_copy.store(0, Ordering::Release);
         assert!(!paste.valid_at(70)); // remote copy superseded the local files
-        sync.local_files.store(71, Ordering::Release);
+        sync.local_copy.store(71, Ordering::Release);
         drop(sync);
         assert!(!paste.valid_at(70));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unchanged_clipboard_needs_an_explicit_paste_and_remote_copy_revokes_it() {
+        for kind in [PasteKind::Text, PasteKind::Files] {
+            let mut sync = ClipSync::at_sequence(42, false);
+            assert!(!sync.changed(42));
+            let request = sync.claim_paste(42, kind).unwrap();
+            assert!(request.valid_at(42));
+            assert!(!sync.changed(42));
+            sync.remote_copy(42);
+            assert!(!request.valid_at(42));
+            assert!(sync.claim_paste(42, kind).is_none());
+            let fresh = sync.claim_paste(43, kind).unwrap();
+            assert!(fresh.valid_at(43));
+            drop(sync);
+            assert!(!fresh.valid_at(43));
+        }
+        let mut busy = ClipSync::at_sequence(3, true);
+        assert!(busy.claim_paste(3, PasteKind::Text).is_none());
+        assert!(!busy.changed(4));
+        assert!(busy.claim_paste(4, PasteKind::Files).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn repeated_local_text_can_be_pasted_but_remote_echoes_cannot_be_reclaimed() {
+        let mut sync = ClipSync::at_sequence(10, false);
+        let text = Clip::Text("你好".into());
+        assert_eq!(sync.record_copy(11, Some(&text)), Some(text.clone()));
+        assert!(sync.record_copy(12, Some(&text)).is_none());
+        assert!(sync.claim_paste(12, PasteKind::Text).is_some());
+        sync.remote_copy(12);
+        assert!(sync.record_copy(13, Some(&text)).is_none());
+        assert!(sync.claim_paste(13, PasteKind::Text).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_files_win_over_text_and_images_never_become_text() {
+        let text = "public.utf8-plain-text";
+        assert_eq!(paste_kind([text].into_iter()), Some(PasteKind::Text));
+        assert_eq!(paste_kind([text, "public.png"].into_iter()), None);
+        assert_eq!(
+            paste_kind(["public.tiff", text, "public.file-url"].into_iter()),
+            Some(PasteKind::Files)
+        );
+        assert_eq!(paste_kind(["public.rtf"].into_iter()), None);
     }
 
     #[test]
@@ -849,7 +986,7 @@ mod tests {
         assert_eq!(got.as_deref(), Some(&Clip::Text("late".into())));
     }
 
-    /// 读取一直不返回、剪贴板又换了内容：等一会儿（READ_TIMEOUT）就不再等旧的，读新的
+    /// 读取一直不返回、剪贴板又换了内容：短暂等待后就不再等旧的，读新的
     #[tokio::test]
     async fn a_stuck_read_of_replaced_content_is_left_behind() {
         let reader = ClipboardReader::default();
@@ -866,12 +1003,14 @@ mod tests {
         // 旧的还没等够：接着等，不开新的读取
         assert!(
             reader
-                .poll(2, start + READ_TIMEOUT / 2, || panic!("still waiting"))
+                .poll(2, start + REPLACED_READ_GRACE / 2, || panic!(
+                    "still waiting"
+                ))
                 .is_none()
         );
         assert_eq!(reader.0.lock().unwrap().pending.as_ref().unwrap().seq, 1);
         // 等够了：读新的（卡住的那个还没返回）
-        let got = poll_until(&reader, 2, start + READ_TIMEOUT, "new").await;
+        let got = poll_until(&reader, 2, start + REPLACED_READ_GRACE, "new").await;
         assert_eq!(got.as_deref(), Some(&Clip::Text("new".into())));
     }
 

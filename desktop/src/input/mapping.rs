@@ -77,6 +77,14 @@ impl Chord {
         })
     }
 
+    pub(crate) fn clipboard_key(&self, command: bool) -> Option<&'static str> {
+        if self.mods == if command { META } else { CTRL } {
+            self.key
+        } else {
+            None
+        }
+    }
+
     pub fn label(&self) -> String {
         let mut names: Vec<_> = MODS
             .iter()

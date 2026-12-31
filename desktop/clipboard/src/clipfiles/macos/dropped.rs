@@ -27,6 +27,9 @@ pub(super) struct Queue {
     worker: Option<std::thread::JoinHandle<()>>,
     pending: Option<Placement>,
     running: Option<Running>,
+    // The same offer may still be staging at tab switch, or may already
+    // own Finder's pasteboard. Never accept a change made by another app.
+    selection: Option<(u64, isize)>,
 }
 
 struct Running {
@@ -42,6 +45,10 @@ struct Placement {
 }
 
 impl Queue {
+    fn forwarding_sequence(&self, key: u64, current: isize) -> Option<u32> {
+        (self.selection == Some((key, current))).then_some(current as u32)
+    }
+
     pub(super) fn place(&mut self, owner: &Arc<RemoteOffer>) {
         if self
             .pending
@@ -60,10 +67,12 @@ impl Queue {
             self.worker = Some(worker);
         }
         self.preempt(owner.is_drop());
+        let sequence = pasteboard_change_count();
+        self.selection = Some((owner.key(), sequence));
         if let Some(old) = self.pending.replace(Placement {
             offer: owner.as_ref().clone(),
             owner: Arc::downgrade(owner),
-            sequence: pasteboard_change_count(),
+            sequence,
         }) {
             old.offer.unavailable();
         }
@@ -80,6 +89,9 @@ impl Queue {
     }
 
     pub(super) fn withdraw(&mut self, key: u64) {
+        if self.selection.is_some_and(|(id, _)| id == key) {
+            self.selection = None;
+        }
         if self.running.as_ref().is_some_and(|job| job.key == key) {
             self.running.take();
         }
@@ -94,6 +106,7 @@ impl Queue {
     }
 
     pub(super) fn stop(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.selection = None;
         self.running.take();
         if let Some(next) = self.pending.take() {
             next.offer.unavailable();
@@ -131,6 +144,10 @@ impl Queue {
                     && work.offer.is_current()
                     && is_ours()
             });
+            if placed {
+                state.pasteboard.selection =
+                    Some((work.offer.key(), OUR_CHANGE_COUNT.load(Ordering::Acquire)));
+            }
             drop(state);
             if placed {
                 work.offer.ready();
@@ -171,6 +188,13 @@ impl Placement {
 
 fn pasteboard_change_count() -> isize {
     objc2::rc::autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount())
+}
+
+pub(crate) fn forwarding_sequence(key: u64) -> Option<u32> {
+    let state = super::inbox().lock().unwrap();
+    state
+        .pasteboard
+        .forwarding_sequence(key, pasteboard_change_count())
 }
 
 fn stage_root() -> io::Result<&'static PathBuf> {
@@ -338,6 +362,22 @@ fn finder_urls_require_a_complete_batch_without_links() {
     assert!(file_urls(&[file.clone(), link]).is_none());
     fs::remove_dir(&folder).unwrap();
     assert!(file_urls(&[file, folder]).is_none());
+}
+
+#[test]
+fn handoff_matches_the_exact_pending_or_placed_selection() {
+    let mut queue = Queue {
+        selection: Some((11, 42)),
+        ..Default::default()
+    };
+    assert_eq!(queue.forwarding_sequence(11, 42), Some(42));
+    assert_eq!(queue.forwarding_sequence(12, 42), None);
+    assert_eq!(queue.forwarding_sequence(11, 43), None);
+    queue.selection = Some((11, 44));
+    queue.withdraw(12);
+    assert_eq!(queue.forwarding_sequence(11, 44), Some(44));
+    queue.withdraw(11);
+    assert_eq!(queue.forwarding_sequence(11, 44), None);
 }
 
 #[test]

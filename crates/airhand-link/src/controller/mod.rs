@@ -1304,26 +1304,61 @@ impl ControllerService {
         provider: Arc<dyn Provider>,
         wait: Duration,
     ) -> Result<bool, Problem> {
-        let files = {
+        self.place_clipboard_files(sid, wait, |files| files.drop_files(provider))
+            .await
+    }
+
+    /// Place files from a different live session for an explicit paste. A
+    /// plain Offer may only add a menu item on older hosts, so require Drop.
+    pub async fn forward_clipboard_files_ready(
+        &self,
+        sid: u32,
+        copy: RemoteOffer,
+        wait: Duration,
+    ) -> Result<bool, Problem> {
+        self.place_clipboard_files(sid, wait, |files| files.forward_drop(copy))
+            .await
+    }
+
+    async fn place_clipboard_files(
+        &self,
+        sid: u32,
+        wait: Duration,
+        publish: impl FnOnce(&Files) -> Option<u32>,
+    ) -> Result<bool, Problem> {
+        let (files, clip, lease) = {
             let sessions = self.inner.sessions.lock().unwrap();
             let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-            let Some(gate) = &s.clipboard_gate else {
+            let Some(lease) = &s.clipboard_gate else {
                 return Ok(false);
             };
-            let mut gate = gate.lock().unwrap();
+            let mut gate = lease.lock().unwrap();
             if s.tx.view_only() || s.terminal || s.files.paused() || !gate.enabled() {
                 return Ok(false);
             }
-            let Some(clip) = s.files.drop_files(provider) else {
+            let Some(clip) = publish(&s.files) else {
                 return Ok(false);
             };
             // A slower metadata lookup from before this explicit paste must
             // not replace the exact offer whose Ready we are about to await.
             gate.invalidate();
             s.files.remote_cleared();
-            (s.files.clone(), clip)
+            (s.files.clone(), clip, lease.clone())
         };
-        Ok(files.0.await_clip_ready(files.1, wait).await)
+        if !files.await_clip_ready(clip, wait).await {
+            return Ok(false);
+        }
+        // Focus can move while waiting for the host to stage a large copy.
+        let sessions = self.inner.sessions.lock().unwrap();
+        Ok(sessions.get(&sid).is_some_and(|s| {
+            s.clipboard_gate
+                .as_ref()
+                .is_some_and(|gate| Arc::ptr_eq(gate, &lease))
+                && lease.lock().unwrap().enabled()
+                && !s.tx.view_only()
+                && s.files.supports_file_drop()
+                && s.files.clip_ready(clip)
+        }))
     }
 
     /// Release the native clipboard lease on focus transfer. File replies for

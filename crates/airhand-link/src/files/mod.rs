@@ -209,10 +209,21 @@ impl Files {
     }
 
     pub(crate) fn drop_files(&self, provider: Arc<dyn Provider>) -> Option<u32> {
+        self.place(serve::Source::Local(provider))
+    }
+
+    pub(crate) fn forward_drop(&self, copy: RemoteOffer) -> Option<u32> {
+        if !copy.can_forward_to(&self.0) {
+            return None;
+        }
+        self.place(serve::Source::Forward(copy))
+    }
+
+    fn place(&self, source: serve::Source) -> Option<u32> {
         if !self.supports_file_drop() || self.paused() {
             return None;
         }
-        serve::offer_drop(&self.0, provider)
+        serve::offer_drop(&self.0, source)
     }
 
     pub(crate) async fn save_to_downloads(&self, provider: Arc<dyn Provider>) -> bool {
@@ -274,7 +285,17 @@ impl Files {
         let mut rx = self.0.ready.subscribe();
         let done =
             tokio::time::timeout(wait, rx.wait_for(|s| *s != ReadyState::Pending(clip))).await;
-        matches!(done, Ok(Ok(state)) if *state == ReadyState::Ready(clip))
+        // Release the watch borrow before locking local: insert_offer holds
+        // local while publishing a new Pending state.
+        let ready = matches!(done, Ok(Ok(state)) if *state == ReadyState::Ready(clip));
+        ready && self.clip_ready(clip)
+    }
+
+    pub(crate) fn clip_ready(&self, clip: u32) -> bool {
+        let local = self.0.local.lock().unwrap();
+        !self.0.is_closed()
+            && local.current_copy(clip)
+            && *self.0.ready.borrow() == ReadyState::Ready(clip)
     }
 
     /// 本机最新的公告对方还没放好

@@ -663,8 +663,21 @@ impl ClipSync {
     /// After forwarding Copy/Cut, a quick paste belongs to the remote app
     /// even if its clipboard update has not reached this Mac yet.
     pub(crate) fn remote_copy(&mut self, seq: u32) {
+        // A second Cmd+C may precede its new file list. Do not let the
+        // previous selection follow the user into another tab in the gap.
+        #[cfg(target_os = "macos")]
+        self.withdraw_files();
         self.last_seq = seq;
         self.local_copy.store(0, Ordering::Release);
+    }
+
+    /// An explicit handoff is valid only while this lease is untouched.
+    /// Receiving a remote offer invalidates it before Finder staging finishes.
+    pub(crate) fn accepts_handoff(&self, source: u32, current: u32) -> bool {
+        !self.rebase
+            && self.last_seq == source
+            && current == source
+            && self.local_copy.load(Ordering::Acquire) == EXPLICIT_ONLY
     }
 
     /// Only publish asynchronously prepared files for the exact copy we read.
@@ -786,6 +799,21 @@ mod tests {
         sync.local_copy.store(71, Ordering::Release);
         drop(sync);
         assert!(!paste.valid_at(70));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn handoff_requires_the_same_selection_and_an_untouched_target_lease() {
+        let mut sync = ClipSync::at_sequence(32, false);
+        assert!(sync.accepts_handoff(32, 32));
+        assert!(!sync.accepts_handoff(31, 32));
+        assert!(!sync.accepts_handoff(32, 33));
+        assert!(!ClipSync::at_sequence(32, true).accepts_handoff(32, 32));
+        sync.remote_copy(32);
+        assert!(!sync.accepts_handoff(32, 32));
+        let mut sync = ClipSync::at_sequence(32, false);
+        sync.claim_paste(32, PasteKind::Text).unwrap();
+        assert!(!sync.accepts_handoff(32, 32));
     }
 
     #[cfg(target_os = "macos")]

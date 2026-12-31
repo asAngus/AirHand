@@ -3,14 +3,16 @@
 use super::*;
 use airhand_clipboard::clipboard::{LocalPaste, PasteKind};
 use airhand_link::controller::{ClipboardMode, SessionUi, UiClosed};
-use airhand_link::files::LocalFs;
+use airhand_link::files::{LocalFs, RemoteOffer};
 use airhand_profile::Device;
 use std::path::PathBuf;
 use tokio::sync::watch;
+use tools::SessionCopy;
 
 enum Selection {
     Paths(Vec<PathBuf>),
     Clipboard(LocalPaste),
+    Forward(RemoteOffer),
 }
 
 async fn provider(selection: Selection) -> Option<Arc<LocalFs>> {
@@ -18,6 +20,8 @@ async fn provider(selection: Selection) -> Option<Arc<LocalFs>> {
         let paths = match selection {
             Selection::Paths(paths) => paths,
             Selection::Clipboard(copy) => copy.paths()?,
+            // Never read a remote filename or a staged copy as a local path.
+            Selection::Forward(_) => return None,
         };
         if paths.is_empty()
             || paths.len() > airhand_proto::files::MAX_OFFER
@@ -99,8 +103,7 @@ impl Remote {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.clipboard_wanted
-            || !self.access.control_ready(self.launch.mode)
+        if !self.access.control_ready(self.launch.mode)
             || self.settings.video_paused
             || self.locked()
         {
@@ -110,13 +113,25 @@ impl Remote {
         let Some(action) = clipboard_key(key, mac, self.key_options(w, &self.keymaps)) else {
             return false;
         };
+        if action == ClipboardKey::CopyOrCut {
+            SessionCopy::cancel(cx);
+            #[cfg(target_os = "macos")]
+            if let Some(connection) = &self.connection {
+                connection.clipboard.remote_copy();
+            }
+            return false;
+        }
+        if !self.clipboard_wanted {
+            return false;
+        }
+        self.check_clipboard(w);
         let Some(connection) = self.connection.as_ref() else {
             return false;
         };
-        if action == ClipboardKey::CopyOrCut {
-            #[cfg(target_os = "macos")]
-            connection.clipboard.remote_copy();
-            return false;
+        if let Some(copy) = SessionCopy::for_paste(self, cx) {
+            self.release();
+            self.paste_selection(Selection::Forward(copy), None, w, cx);
+            return true;
         }
         let Some(copy) = connection.clipboard.local_paste() else {
             return false;
@@ -234,11 +249,13 @@ impl Remote {
         let controller = self.controller.clone();
         let bindings = self.screens.bindings.clone();
         let tiles = self.tiles;
-        let copy = match &selection {
-            Selection::Clipboard(copy) => Some(copy.clone()),
-            Selection::Paths(_) => None,
+        let (copy, expected) = match &selection {
+            Selection::Clipboard(copy) => (Some(copy.clone()), None),
+            Selection::Forward(copy) => (None, Some(copy.clone())),
+            Selection::Paths(_) => (None, None),
         };
-        let valid = move |view: &Remote, w: &Window| {
+        let forwarding = expected.is_some();
+        let valid = move |view: &Remote, w: &Window, cx: &Context<Remote>| {
             view.sid() == Some(sid)
                 && view.tab_active
                 && controls::focused(&view.focus, w)
@@ -251,16 +268,24 @@ impl Remote {
                 && view.clipboard_wanted
                 && view.syncing()
                 && copy.as_ref().is_none_or(LocalPaste::current)
+                && expected
+                    .as_ref()
+                    .is_none_or(|offer| SessionCopy::for_paste(view, cx).as_ref() == Some(offer))
         };
         let cancel = move |view: &mut Remote, cx: &mut Context<Self>| {
             if view.sid() == Some(sid) {
-                view.notice = Some(
+                let message = if forwarding {
+                    tr(
+                        "跨设备粘贴失败，请保持两台设备连接并确认目标端支持文件拖放。",
+                        "Keep both devices connected and check that the destination supports file drops.",
+                    )
+                } else {
                     tr(
                         "文件未粘贴。请检查剪贴板同步、目标窗口和文件大小。",
                         "Files were not pasted. Check clipboard sync, focus and file size.",
                     )
-                    .into(),
-                );
+                };
+                view.notice = Some(message.into());
                 cx.notify();
             }
         };
@@ -277,7 +302,7 @@ impl Remote {
                         return None;
                     }
                     view.check_clipboard(w);
-                    let ok = valid(view, w);
+                    let ok = valid(view, w, cx);
                     if !ok {
                         cancel(view, cx);
                     }
@@ -293,26 +318,37 @@ impl Remote {
                     _ => return,
                 }
             }
-            let mut prepare = OwnedTask(tokio::spawn(provider(selection)));
-            let files = (&mut prepare.0).await.ok().flatten();
-            let Some(files) = files.filter(|_| {
-                this.update_in(cx, |view, w, _| valid(view, w))
-                    .unwrap_or(false)
-            }) else {
-                let _ = this.update_in(cx, |view, _, cx| cancel(view, cx));
-                return;
+            let wait = Duration::from_secs(90);
+            let mut task = if let Selection::Forward(offer) = selection {
+                OwnedTask(tokio::spawn(async move {
+                    controller
+                        .service
+                        .forward_clipboard_files_ready(sid, offer, wait)
+                        .await
+                        .unwrap_or(false)
+                }))
+            } else {
+                let mut prepare = OwnedTask(tokio::spawn(provider(selection)));
+                let files = (&mut prepare.0).await.ok().flatten();
+                let Some(files) = files.filter(|_| {
+                    this.update_in(cx, |view, w, cx| valid(view, w, cx))
+                        .unwrap_or(false)
+                }) else {
+                    let _ = this.update_in(cx, |view, _, cx| cancel(view, cx));
+                    return;
+                };
+                OwnedTask(tokio::spawn(async move {
+                    controller
+                        .service
+                        .offer_files_ready(sid, files, wait)
+                        .await
+                        .unwrap_or(false)
+                }))
             };
-            let mut task = OwnedTask(tokio::spawn(async move {
-                controller
-                    .service
-                    .offer_files_ready(sid, files, Duration::from_secs(90))
-                    .await
-                    .unwrap_or(false)
-            }));
             let ready = (&mut task.0).await.unwrap_or(false);
             if let Some(position) = position {
                 let clicked = this.update_in(cx, |view, w, cx| {
-                    if !ready || !valid(view, w) {
+                    if !ready || !valid(view, w, cx) {
                         cancel(view, cx);
                         return false;
                     }
@@ -326,7 +362,15 @@ impl Remote {
                 cx.background_executor().timer(FOCUS_SETTLE).await;
             }
             let _ = this.update_in(cx, |view, w, cx| {
-                if ready && valid(view, w) {
+                if ready && valid(view, w, cx) {
+                    if forwarding {
+                        SessionCopy::sent(cx);
+                        // Repeat Paste now targets the destination's clipboard,
+                        // even if the source was detached before local staging.
+                        if let Some(c) = &view.connection {
+                            c.clipboard.remote_copy();
+                        }
+                    }
                     view.input(paste_keys(view.platform == Some(Platform::Mac)));
                 } else {
                     cancel(view, cx);

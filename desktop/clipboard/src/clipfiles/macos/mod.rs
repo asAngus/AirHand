@@ -15,6 +15,7 @@ macro_rules! tr {
 }
 
 pub(super) mod dropped;
+pub(crate) use dropped::forwarding_sequence;
 mod staging;
 mod transfer;
 

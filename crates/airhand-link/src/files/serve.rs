@@ -53,6 +53,17 @@ impl Local {
             .chain(self.download.iter().map(|(o, _)| o))
             .find(|o| o.clip == clip)
     }
+
+    /// A late Ready from the destination cannot confirm a superseded source.
+    pub(super) fn current_copy(&self, clip: u32) -> bool {
+        self.offers.back().is_some_and(|o| {
+            o.clip == clip
+                && match &o.source {
+                    Source::Local(_) => true,
+                    Source::Forward(copy) => copy.is_current(),
+                }
+        })
+    }
 }
 
 /// A forwarded selection is never interpreted as a path on the controller.
@@ -60,6 +71,15 @@ impl Local {
 pub(super) enum Source {
     Local(Arc<dyn Provider>),
     Forward(RemoteOffer),
+}
+
+impl Source {
+    fn items(&self) -> Vec<FileEntry> {
+        match self {
+            Self::Local(provider) => provider.items(),
+            Self::Forward(copy) => copy.items().to_vec(),
+        }
+    }
 }
 
 /// 本端的一个公告
@@ -166,15 +186,15 @@ fn insert_offer(
     Some(clip)
 }
 
-pub(super) fn offer_drop(inner: &Arc<Inner>, provider: Arc<dyn Provider>) -> Option<u32> {
-    let items = provider.items();
+pub(super) fn offer_drop(inner: &Arc<Inner>, source: Source) -> Option<u32> {
+    let items = source.items();
     if items.is_empty()
         || items.len() > MAX_OFFER
         || encoded_len(&items) > airhand_proto::MAX_BULK_MSG / 2
     {
         return None;
     }
-    let clip = insert_offer(inner, Source::Local(provider), items.clone(), None)?;
+    let clip = insert_offer(inner, source, items.clone(), None)?;
     inner.send(FileMsg::Drop { clip, items });
     Some(clip)
 }
@@ -183,10 +203,7 @@ pub(super) fn offer(inner: &Arc<Inner>, source: Source, png: bool) -> Option<u32
     if inner.is_closed() {
         return None;
     }
-    let mut items = match &source {
-        Source::Local(provider) => provider.items(),
-        Source::Forward(copy) => copy.items().to_vec(),
-    };
+    let mut items = source.items();
     items.truncate(MAX_OFFER);
     // 公告是一条大块通道上的消息：太长的（成千上万个很长的名字）去掉后面的
     let budget = airhand_proto::MAX_BULK_MSG / 2;

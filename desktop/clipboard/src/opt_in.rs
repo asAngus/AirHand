@@ -97,6 +97,28 @@ impl ClipboardControl {
         }
     }
 
+    /// Snapshot the origin before releasing the lease. Other platforms
+    /// withdraw virtual OS files on release and retain the explicit menu.
+    pub fn forwarding_sequence(&self, key: u64) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        if self.offer_key() == Some(key) {
+            return crate::clipfiles::macos::forwarding_sequence(key);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = key;
+        None
+    }
+
+    pub fn accepts_handoff(&self, sequence: u32) -> bool {
+        self.0.upgrade().is_some_and(|state| {
+            state.lock().unwrap().as_ref().is_some_and(|active| {
+                active
+                    .sync
+                    .accepts_handoff(sequence, crate::clipboard::sequence())
+            })
+        })
+    }
+
     #[cfg(target_os = "macos")]
     fn offer_key(&self) -> Option<u64> {
         self.0.upgrade()?.lock().unwrap().as_ref()?.sync.offer_key()

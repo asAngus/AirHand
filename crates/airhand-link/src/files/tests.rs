@@ -273,6 +273,105 @@ async fn cross_session_copy_is_lazy_scoped_and_seekable() {
 }
 
 #[tokio::test]
+async fn forwarded_drop_streams_across_independent_sessions_and_waits_for_placement() {
+    let tmp = Temp::new("forward-drop");
+    let dir = tmp.0.join("跨设备");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let data = content(WINDOW as usize + 37, 11);
+    std::fs::write(dir.join("sub/example"), &data).unwrap();
+    let mut a = pair(Some(data.len() as u64)).await;
+    let mut b = pair(None).await;
+    a.giver.offer(Arc::new(LocalFs::new(&[dir])));
+    let original = next_offer(&mut a).await;
+    let copy = a.taker.detach_copy(Some(original.clone())).unwrap();
+    assert!(!original.is_current());
+    b.giver.announce_file_drop(true);
+    let clip = b.giver.forward_drop(copy.clone()).unwrap();
+    let batch = next_offer(&mut b).await;
+    assert!(batch.is_drop() && !batch.is_download());
+    let entries = batch.list(&p(&["跨设备"]), true).await.unwrap();
+    let f = entries.iter().find(|e| e.name() == "example").unwrap();
+    let mut stream = batch.open(p(&["跨设备", "sub", "example"]), f.size, f.mtime);
+    assert_eq!(read_all(&mut stream).await.unwrap(), data);
+    assert!(b.giver.awaiting_ready());
+    assert!(!b.giver.await_clip_ready(clip, Duration::ZERO).await);
+    batch.ready();
+    assert!(b.giver.await_clip_ready(clip, Duration::from_secs(2)).await);
+    assert!(copy.is_current());
+}
+
+#[tokio::test]
+async fn forwarded_drop_requires_capability_permission_and_a_current_distinct_source() {
+    let mut a = pair(None).await;
+    let mut b = pair(None).await;
+    a.giver.offer(one_file("selected"));
+    let original = next_offer(&mut a).await;
+    let copy = a.taker.detach_copy(Some(original.clone())).unwrap();
+    a.taker.announce_file_drop(true);
+    assert!(a.taker.forward_drop(copy.clone()).is_none());
+    assert!(b.giver.forward_drop(copy.clone()).is_none());
+    b.giver.announce_file_drop(true);
+    assert!(b.giver.forward_drop(original).is_none());
+    b.giver.set_clipboard_enabled(false);
+    assert!(b.giver.forward_drop(copy.clone()).is_none());
+    b.giver.set_clipboard_enabled(true);
+    b.giver.set_paused(true);
+    assert!(b.giver.forward_drop(copy.clone()).is_none());
+    b.giver.set_paused(false);
+    copy.discard();
+    assert!(b.giver.forward_drop(copy).is_none());
+    assert!(!b.giver.awaiting_ready());
+    assert!(b.offers.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn forwarded_drop_rejects_late_ready_after_either_session_changes() {
+    let mut a = pair(None).await;
+    let mut b = pair(None).await;
+    b.giver.announce_file_drop(true);
+    for change in [
+        "source copy",
+        "source revoked",
+        "target copy",
+        "lost focus",
+        "failed",
+        "closed",
+    ] {
+        a.giver.offer(one_file("selected"));
+        let original = next_offer(&mut a).await;
+        let copy = a.taker.detach_copy(Some(original)).unwrap();
+        let clip = b.giver.forward_drop(copy).unwrap();
+        let batch = next_offer(&mut b).await;
+        match change {
+            "source copy" => {
+                a.giver.offer(one_file("different"));
+                next_offer(&mut a).await;
+            }
+            "source revoked" => {
+                a.taker.set_paused(true);
+                a.taker.set_paused(false);
+            }
+            "target copy" => {
+                b.giver.offer(one_file("replacement"));
+                next_offer(&mut b).await.ready();
+            }
+            "lost focus" => {
+                b.giver.set_clipboard_enabled(false);
+                b.giver.set_clipboard_enabled(true);
+            }
+            "failed" => batch.unavailable(),
+            "closed" => a.taker.close(),
+            _ => unreachable!(),
+        }
+        batch.ready();
+        assert!(
+            !b.giver.await_clip_ready(clip, Duration::from_secs(2)).await,
+            "{change}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cross_session_copy_respects_both_relay_limits_and_refuses_images() {
     let tmp = Temp::new("bridge-limits");
     let file = tmp.0.join("document");
@@ -284,12 +383,18 @@ async fn cross_session_copy_respects_both_relay_limits_and_refuses_images() {
             .offer(Arc::new(LocalFs::new(std::slice::from_ref(&file))));
         let original = next_offer(&mut a).await;
         let copy = a.taker.detach_copy(Some(original)).unwrap();
-        b.giver.forward_copy(copy).unwrap();
-        let offered = next_offer(&mut b).await;
-        let mut reader = offered.open(p(&["document"]), 5, None);
-        assert!(read_all(&mut reader).await.is_err());
+        b.giver.announce_file_drop(true);
+        for forward in [Files::forward_copy, Files::forward_drop] {
+            let clip = forward(&b.giver, copy.clone()).unwrap();
+            let offered = next_offer(&mut b).await;
+            let mut reader = offered.open(p(&["document"]), 5, None);
+            assert!(read_all(&mut reader).await.is_err());
+            offered.unavailable();
+            assert!(!b.giver.await_clip_ready(clip, Duration::from_secs(2)).await);
+        }
         a.giver.offer_image(bytes::Bytes::from_static(b"png"));
         let image = next_offer(&mut a).await;
+        assert!(b.giver.forward_drop(image.clone()).is_none());
         assert!(a.taker.detach_copy(Some(image)).is_none());
         assert!(a.taker.paused());
     }

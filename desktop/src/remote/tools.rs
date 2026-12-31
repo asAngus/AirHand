@@ -26,6 +26,7 @@ struct Selection {
     from: EntityId,
     device: String,
     copy: RemoteOffer,
+    sequence: Option<u32>,
     since: std::time::Instant,
     sent: bool,
     _expiry: Task<()>,
@@ -40,7 +41,7 @@ impl Drop for Selection {
 }
 
 #[derive(Default)]
-struct SessionCopy(Option<Selection>);
+pub(super) struct SessionCopy(Option<Selection>);
 impl Global for SessionCopy {}
 
 impl SessionCopy {
@@ -50,6 +51,29 @@ impl SessionCopy {
         let s = cx.try_global::<Self>()?.0.as_ref()?;
         (cx.entity_id() != s.from && s.since.elapsed() < Self::LIFETIME && s.copy.is_current())
             .then_some(s)
+    }
+
+    /// Only an explicit Paste in the new tab can use a detached file list.
+    pub(super) fn for_paste(view: &Remote, cx: &Context<Remote>) -> Option<RemoteOffer> {
+        let selection = Self::pending(cx)?;
+        view.connection
+            .as_ref()?
+            .clipboard
+            .accepts_handoff(selection.sequence?)
+            .then(|| selection.copy.clone())
+    }
+
+    pub(super) fn cancel(cx: &mut Context<Remote>) {
+        if cx.try_global::<Self>().is_some() {
+            cx.set_global(Self::default());
+        }
+    }
+
+    pub(super) fn sent(cx: &mut Context<Remote>) {
+        if let Some(mut selection) = cx.global_mut::<Self>().0.take() {
+            // The destination may do lazy reads after accepting the list.
+            selection.sent = true;
+        }
     }
 }
 
@@ -300,9 +324,7 @@ impl Remote {
                             .forward_clipboard_files(sid, expected.clone());
                     this.notice = Some(
                         if ok {
-                            if let Some(mut selection) = cx.global_mut::<SessionCopy>().0.take() {
-                                selection.sent = true;
-                            }
+                            SessionCopy::sent(cx);
                             tr(
                                 "已复制，请在目标文件夹粘贴并保持两个会话连接。",
                                 "Paste in the destination folder. Keep both sessions connected.",
@@ -509,6 +531,9 @@ impl Remote {
         }
         if let Some(c) = &self.connection {
             let copy = self.controller.service.detach_clipboard_files(c.info.sid);
+            let sequence = copy
+                .as_ref()
+                .and_then(|offer| c.clipboard.forwarding_sequence(offer.key()));
             let _ = c.clipboard.set_enabled(false);
             if let Some(copy) = copy {
                 let expected = copy.clone();
@@ -529,6 +554,7 @@ impl Remote {
                     from,
                     device: self.tab_title(),
                     copy,
+                    sequence,
                     since: std::time::Instant::now(),
                     sent: false,
                     _expiry: expiry,

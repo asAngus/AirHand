@@ -4,6 +4,12 @@ use crate::{config, runtime, single_instance, status};
 use airhand_link::ServerState;
 use anyhow::{Result, ensure};
 use tokio::sync::{mpsc, watch};
+#[cfg(windows)]
+use windows::Win32::Security::{
+    TOKEN_ELEVATION_TYPE, TokenElevationTypeDefault as DEFAULT, TokenElevationTypeFull as FULL,
+    TokenElevationTypeLimited as LIMITED, WELL_KNOWN_SID_TYPE, WinHighLabelSid as HIGH,
+    WinMediumLabelSid as MEDIUM,
+};
 
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct LocalState {
@@ -31,8 +37,8 @@ pub enum LocalAction {
     NewPairing(String),
 }
 
-/// A foreground, unprivileged host. Owning this object is the lifetime of
-/// sharing: no service is installed/started, no system credentials are copied.
+/// A foreground host with the user's sign-in rights. Dropping it stops sharing.
+/// No service is installed or started, and no system credentials are copied.
 /// Start once, on an entered Tokio runtime, from a graphical user session.
 pub struct InteractiveHost {
     service: Option<runtime::HostService>,
@@ -179,13 +185,43 @@ fn project(app: &status::AppStatus) -> LocalState {
 }
 
 #[cfg(windows)]
+fn check_desktop_token(
+    kind: TOKEN_ELEVATION_TYPE,
+    elevated: bool,
+    integrity: Option<WELL_KNOWN_SID_TYPE>,
+    admin: bool,
+    ui_access: bool,
+) -> Result<()> {
+    // Default 只表示没有链接令牌。内置 Administrator 或关闭 UAC 的管理员
+    // 登录时可能只有高完整性令牌，此时管理员组必须已启用。
+    match (kind, elevated, integrity) {
+        (DEFAULT | LIMITED, false, Some(MEDIUM)) if !admin && !ui_access => Ok(()),
+        (DEFAULT, true, Some(HIGH)) if admin && !ui_access => {
+            tracing::warn!(
+                "unsplit administrator sign-in; remote terminals can run as administrator"
+            );
+            Ok(())
+        }
+        (FULL, ..) => anyhow::bail!(tr!(
+            "请从开始菜单或文件资源管理器正常打开 Airhand，不要选择“以管理员身份运行”或从已提权的终端启动。",
+            "Open Airhand from the Start menu or File Explorer, not with “Run as administrator” or from an elevated terminal."
+        )),
+        _ => anyhow::bail!(tr!(
+            "当前进程的权限不适合共享本机。请登录 Windows 桌面后直接打开 Airhand。",
+            "Airhand can't share this device with these permissions. Open it directly from your Windows desktop."
+        )),
+    }
+}
+
+#[cfg(windows)]
 pub fn check_desktop_user() -> Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
         CheckTokenMembership, CreateWellKnownSid, DuplicateToken, GetTokenInformation,
         IsWellKnownSid, PSID, SECURITY_MAX_SID_SIZE, SecurityIdentification, TOKEN_DUPLICATE,
-        TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
-        WinInteractiveSid, WinLocalSystemSid, WinMediumLabelSid, WinServiceSid,
+        TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenElevationType,
+        TokenIntegrityLevel, TokenUIAccess, WinBuiltinAdministratorsSid, WinInteractiveSid,
+        WinLocalSystemSid, WinServiceSid,
     };
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows::Win32::System::Threading::{
@@ -218,9 +254,23 @@ pub fn check_desktop_user() -> Result<()> {
             size_of_val(&elevation) as u32,
             &mut len,
         )?;
-        ensure!(elevation.TokenIsElevated == 0, "elevated process");
+        let mut elevation_type = TOKEN_ELEVATION_TYPE::default();
+        GetTokenInformation(
+            *token,
+            TokenElevationType,
+            Some((&raw mut elevation_type).cast()),
+            size_of_val(&elevation_type) as u32,
+            &mut len,
+        )?;
+        let mut ui_access = 0u32;
+        GetTokenInformation(
+            *token,
+            TokenUIAccess,
+            Some((&raw mut ui_access).cast()),
+            size_of_val(&ui_access) as u32,
+            &mut len,
+        )?;
 
-        // 只允许普通的中完整性令牌，排除高完整性、SYSTEM 和 UIAccess。
         #[repr(C)]
         struct Level {
             label: TOKEN_MANDATORY_LABEL,
@@ -234,10 +284,9 @@ pub fn check_desktop_user() -> Result<()> {
             size_of::<Level>() as u32,
             &mut len,
         )?;
-        ensure!(
-            IsWellKnownSid(level.label.Label.Sid, WinMediumLabelSid).as_bool(),
-            "not medium integrity"
-        );
+        let integrity = [MEDIUM, HIGH]
+            .into_iter()
+            .find(|&kind| IsWellKnownSid(level.label.Label.Sid, kind).as_bool());
 
         // CheckTokenMembership 需要模拟令牌，显式复制进程令牌，而不是传 None。
         let mut copy = HANDLE::default();
@@ -256,8 +305,40 @@ pub fn check_desktop_user() -> Result<()> {
             member(WinInteractiveSid)? && !member(WinLocalSystemSid)? && !member(WinServiceSid)?,
             "not an interactive user"
         );
+        check_desktop_token(
+            elevation_type,
+            elevation.TokenIsElevated != 0,
+            integrity,
+            member(WinBuiltinAdministratorsSid)?,
+            ui_access != 0,
+        )
     }
-    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_normal_windows_sign_in_tokens_can_share() {
+    for (kind, elevated, label) in [
+        (DEFAULT, false, MEDIUM),
+        (LIMITED, false, MEDIUM),
+        (DEFAULT, true, HIGH),
+    ] {
+        let check = |level, admin, ui| check_desktop_token(kind, elevated, level, admin, ui);
+        assert!(check(Some(label), elevated, false).is_ok());
+        assert!(check(Some(label), !elevated, false).is_err());
+        assert!(check(Some(label), elevated, true).is_err());
+        assert!(check(None, elevated, false).is_err());
+    }
+    for (kind, elevated, label) in [
+        (FULL, true, HIGH),
+        (FULL, false, MEDIUM),
+        (LIMITED, true, HIGH),
+        (DEFAULT, false, HIGH),
+        (DEFAULT, true, MEDIUM),
+        (TOKEN_ELEVATION_TYPE(0), false, MEDIUM),
+    ] {
+        assert!(check_desktop_token(kind, elevated, Some(label), elevated, false).is_err());
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

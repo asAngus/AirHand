@@ -303,6 +303,7 @@ fn device(t: &Table, primary: &str) -> Result<Option<Device>> {
             == Some(true),
         auto_host_mute: t.get("auto_host_mute").and_then(Item::as_bool) == Some(true),
         connection: ConnectionPreferences::default(),
+        session: Default::default(),
         virtual_display: t
             .get("virtual_display")
             .and_then(|v| display_settings(v.as_table_like()?)),

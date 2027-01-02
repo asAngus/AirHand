@@ -144,6 +144,73 @@ pub(super) fn focused(focus: &FocusHandle, w: &Window) -> bool {
     w.is_window_active() && w.is_visible() && focus.is_focused(w)
 }
 
+pub(super) fn capture_hint(
+    keyboard: &Keyboard,
+    mouse: Option<&mouse::Mouse>,
+    w: &Window,
+) -> Option<Div> {
+    let progress = keyboard.release_progress();
+    let text = if progress.is_some() {
+        w.request_animation_frame();
+        match (
+            keyboard.locked(),
+            mouse.is_some_and(mouse::Mouse::capturing),
+        ) {
+            (true, true) => tr(
+                "长按 Ctrl+Alt+Shift 释放键盘和鼠标",
+                "Hold Ctrl+Alt+Shift to release both",
+            ),
+            (false, true) => tr(
+                "长按 Ctrl+Alt+Shift 释放鼠标",
+                "Hold Ctrl+Alt+Shift to release mouse",
+            ),
+            (true, false) => tr(
+                "长按 Ctrl+Alt+Shift 解除键盘接管",
+                "Hold Ctrl+Alt+Shift to release keyboard",
+            ),
+            (false, false) => return None,
+        }
+    } else if w.is_window_active()
+        && (keyboard.shortcuts_paused() || mouse.is_some_and(mouse::Mouse::paused))
+    {
+        tr(
+            "接管已暂停 · 点击画面恢复",
+            "Capture paused · Click video to resume",
+        )
+    } else {
+        return None;
+    };
+    Some(
+        div()
+            .absolute()
+            .top(px(86.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                column()
+                    .w(px(288.))
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgba(0x141821ec))
+                    .text_color(white())
+                    .text_sm()
+                    .child(text)
+                    .when_some(progress, |hint, progress| {
+                        hint.child(
+                            div()
+                                .h(px(3.))
+                                .w_full()
+                                .bg(rgba(0xffffff40))
+                                .child(div().h_full().w(relative(progress)).bg(rgb(0x80bfff))),
+                        )
+                    }),
+            ),
+    )
+}
+
 type Combo = (&'static str, &'static [&'static str]);
 
 pub(super) fn combos(platform: Option<Platform>) -> &'static [Combo] {
@@ -368,7 +435,7 @@ impl Remote {
         column()
             .w_full()
             .gap_3()
-            .child(note(if self.clipboard_wanted {
+            .child(note(if self.launch.session.clipboard_sync {
                 tr(
                     "允许向对方发送键鼠输入，并双向同步新复制的文字、图片和文件？",
                     "Send keyboard and mouse input and sync newly copied text, images and files both ways?",
@@ -418,10 +485,9 @@ impl Remote {
         input::KeyOptions {
             swap: self.swap_modifiers(),
             caps_lock: sync_caps(self.launch.mode, self.platform).then(|| w.capslock().on),
-            bindings: if self.mapping_allowed()
-                && self.dock.panel.is_none()
-                && !self.access.confirming()
-            {
+            // Each window checks its own focus and overlays. A menu left open
+            // in the session must not disable mappings in a focused popout.
+            bindings: if self.mapping_allowed() {
                 maps.effective(self.launch.device.host_key.as_deref())
             } else {
                 &[]
@@ -431,61 +497,93 @@ impl Remote {
 
     fn keyboard_input(
         &mut self,
-        w: &Window,
+        w: &mut Window,
+        cx: &mut Context<Self>,
         handle: impl FnOnce(&mut Keyboard, input::KeyOptions<'_>) -> Vec<InputEvent>,
     ) {
         let options = self.key_options(w, &self.keymaps);
         let events = handle(&mut self.keyboard, options);
+        #[cfg(any(windows, test))]
+        let events = if cfg!(windows) && self.keyboard.locked() {
+            self.captured_clipboard(events, w, cx)
+        } else {
+            events
+        };
         self.input(events);
+        if let Some(mut keys) =
+            self.keyboard
+                .check_release(self.mouse.capturing(), w, cx, Self::shortcut_wake)
+        {
+            // Unlike focus loss, this gesture must leave gamepads and the
+            // session alone. Each capture unwinds only its own held inputs.
+            keys.extend(self.pause_mouse());
+            self.input(keys);
+            self.refresh_cursor(w, cx);
+            cx.notify();
+        }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
-    pub(super) fn shortcut_target(&self) -> bool {
-        self.access.desktop_control(self.launch.mode, self.platform)
+    pub(super) fn shortcut_target(&self) -> airhand_profile::ShortcutMode {
+        if self.tab_active
+            && self.access.desktop_control(self.launch.mode, self.platform)
             && self.keyboard_ready()
             && !self.settings.video_paused
+        {
+            self.launch.session.shortcuts
+        } else {
+            airhand_profile::ShortcutMode::Off
+        }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
-    fn can_forward_shortcuts(&self, w: &Window) -> bool {
+    fn picture_owns_keys(&self) -> bool {
         self.tab_active
-            && self.shortcut_target()
-            && input::forward_system_keys(
-                self.launch.device.system_keys.as_deref(),
-                w.is_fullscreen(),
-            )
+            && self.keyboard_ready()
+            && !self.settings.video_paused
             && self.tiles.iter().any(Option::is_some)
-            && focused(&self.focus, w)
-            && self.dock.panel.is_none()
-            && !self.tools.capture_active()
+            && !self.blocking_panel()
+    }
+
+    // Ordinary keys (including Tab) do not require OS shortcut capture.
+    // Recording is the only local panel that wants raw keys instead of Tab navigation.
+    pub(super) fn wants_raw_keys(&self, sid: u32, w: &Window) -> bool {
+        if self.view_only || !focused(&self.focus, w) {
+            return false;
+        }
+        if let Some(term) = &self.terminal {
+            return term.accepts_input(sid);
+        }
+        self.picture_owns_keys() || (self.key_editor.recording() && self.mapping_allowed())
     }
 
     pub(super) fn check_keyboard(&mut self, w: &Window, _cx: &Context<Self>) {
-        #[cfg(any(windows, target_os = "macos"))]
-        if self.can_forward_shortcuts(w) {
+        let active = self.picture_owns_keys() && focused(&self.focus, w);
+        if active && self.shortcut_target().allows(w.is_fullscreen()) {
             if self.keyboard.locked() && !self.keyboard.lock_active() {
-                self.release();
-                self.keyboard.pause_shortcuts();
+                self.keyboard.lost_shortcuts();
+                // Losing the keyboard lease isn't necessarily a focus loss.
+                if self.keyboard.pressed() {
+                    let keys = self.keyboard.release_keys();
+                    self.input(keys);
+                }
             } else {
                 self.keyboard.ensure_shortcuts(w, _cx, Self::shortcut_wake);
             }
+        } else if self.keyboard.pressed() && (!active || self.keyboard.locked()) {
+            // A panel can take the next key-up even with OS capture turned off.
+            self.release();
         } else if self.keyboard.locked() {
             self.keyboard.stop_lock();
-            if self.keyboard.pressed() {
-                self.release();
-            }
         }
-        if self.keyboard_ready() && focused(&self.focus, w) {
+        if active {
             self.keyboard
                 .prime_caps(self.key_options(w, &self.keymaps).caps_lock);
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn shortcut_wake(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.check_keyboard(w, cx);
-        if self.keyboard.locked() {
-            self.keyboard_input(w, Keyboard::shortcuts);
+        if self.picture_owns_keys() && focused(&self.focus, w) {
+            self.keyboard_input(w, cx, Keyboard::shortcuts);
         } else {
             cx.notify();
         }
@@ -504,85 +602,70 @@ impl Remote {
             return;
         }
         if self.keyboard.consumed(key, down) {
-            #[cfg(any(windows, target_os = "macos"))]
             if !down && self.keyboard.ready_for_shortcuts() {
                 self.check_keyboard(w, cx);
             }
             cx.stop_propagation();
             return;
         }
-        let mut local = down && !repeat;
+        // With a Windows capture the physical queue owns every shortcut.
+        // A legacy window message must never run the clipboard action again.
+        let mut local = down && !repeat && !(cfg!(windows) && self.keyboard.locked());
         if local {
             // Don't paste into a new target after the user has moved on.
             self.file_drop = None;
         }
-        let escape = matches!(key.key.as_str(), "escape" | "esc");
-        if escape && down && !repeat {
-            self.mouse.pause_auto();
-        }
+        let escape = !self.keyboard.locked() && matches!(key.key.as_str(), "escape" | "esc");
         if self.annotation.active() {
             if !repeat {
                 self.annotation_key(key, down);
                 cx.notify();
             }
-        } else if escape && (self.access.confirming() || self.dock.panel.is_some()) {
+        } else if escape && self.blocking_panel() {
             if down && !repeat {
-                if self.mouse.capturing() {
-                    self.release();
-                }
                 self.dismiss_panel(w, cx);
             }
         } else if self.key_editor.editing() {
             cx.stop_propagation();
             return;
-        } else if escape
-            && (self.mouse.capturing() || self.tools.gamepads.is_some() || self.keyboard.locked())
+        } else if down && self.terminal.is_none() && self.keyboard.fullscreen_shortcut(key, repeat)
         {
-            if down && !repeat {
-                self.release();
-                #[cfg(any(windows, target_os = "macos"))]
-                self.keyboard.pause_shortcuts();
-                cx.notify();
-            }
-        } else if escape && self.tools.capture_active() {
-            if down && !repeat {
-                self.dismiss_panel(w, cx);
-            }
-        } else if key.key.eq_ignore_ascii_case("f11") {
-            if down && !repeat {
-                w.toggle_fullscreen();
-            }
+            self.launch.session.auto_fullscreen = false;
+            w.toggle_fullscreen();
         } else if self.view_only {
             return;
         } else if let Some(term) = &mut self.terminal {
             if self.keyboard.terminal_key(key, down, repeat) {
-                let clipboard = (cfg!(target_os = "macos") && key.modifiers.platform)
-                    || key.modifiers.control && key.modifiers.shift;
-                if clipboard && key.key.eq_ignore_ascii_case("c") {
-                    term.copy_selection(cx);
-                } else if clipboard && key.key.eq_ignore_ascii_case("v") {
-                    self.paste(sid, w, cx);
-                } else if let Some(command) = term.key(sid, key) {
-                    if matches!(command, Command::TerminalInput { .. }) {
+                if let Some(action) = term.window_shortcut(key) {
+                    self.terminal_action(sid, action, w, cx);
+                } else {
+                    let commands = term.key(sid, key);
+                    // A local shortcut can also send a pointer release to the
+                    // old PTY. Only a real key press may arm auto-repeat.
+                    if matches!(commands.as_slice(), [Command::TerminalInput { term: id, .. }]
+                        if term.active_id() == Some(*id) && term.accepts_input(sid))
+                    {
                         self.keyboard.terminal_sent(key);
                         local = false;
                     }
-                    self.send(command);
+                    for command in commands {
+                        self.send(command);
+                    }
+                    self.edit_terminal_name(sid, w, cx);
+                    cx.notify();
                 }
-                cx.notify();
             }
-        } else if self.keyboard_ready() && local && self.clipboard_shortcut(key, w, cx) {
+        } else if self.picture_owns_keys() && local && self.clipboard_shortcut(key, w, cx) {
             // The paste task owns this shortcut until delivery or cancellation.
-        } else if self.keyboard_ready() {
+        } else if self.picture_owns_keys() {
             local = false;
             self.check_keyboard(w, cx);
-            self.keyboard_input(w, |k, o| k.key_event(key, down, repeat, o));
-            #[cfg(any(windows, target_os = "macos"))]
+            self.keyboard_input(w, cx, |k, o| k.key_event(key, down, repeat, o));
             if !down && self.keyboard.ready_for_shortcuts() {
                 self.check_keyboard(w, cx);
             }
         }
-        // Record after the action: Esc and paste both call release().
+        // Record after the action: dismissing a panel or pasting can reset input.
         if local {
             self.keyboard.consume(key);
         }
@@ -595,14 +678,9 @@ impl Remote {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tab_active
-            && !self.key_editor.editing()
-            && self.keyboard_ready()
-            && focused(&self.focus, w)
-        {
+        if self.picture_owns_keys() && focused(&self.focus, w) {
             self.check_keyboard(w, cx);
-            self.keyboard_input(w, |k, o| k.modifiers_changed(event.modifiers, o));
-            #[cfg(any(windows, target_os = "macos"))]
+            self.keyboard_input(w, cx, |k, o| k.modifiers_changed(event.modifiers, o));
             if !event.modifiers.modified() && self.keyboard.ready_for_shortcuts() {
                 self.check_keyboard(w, cx);
             }
@@ -749,6 +827,16 @@ mod tests {
         let mut mode = Control;
         access.reset(&mut mode);
         assert!(!access.control_ready(mode));
+    }
+
+    #[test]
+    fn shortcut_policy_uses_the_focused_display_windows_own_fullscreen_state() {
+        use airhand_profile::ShortcutMode::*;
+        for fullscreen in [false, true] {
+            assert!(!Off.allows(fullscreen));
+            assert_eq!(Fullscreen.allows(fullscreen), fullscreen);
+            assert!(Focused.allows(fullscreen));
+        }
     }
 
     #[test]

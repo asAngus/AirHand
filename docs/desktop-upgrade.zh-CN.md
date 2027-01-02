@@ -1,6 +1,12 @@
 # AirHand 桌面版从 0.5 升级到 0.6
 
-本说明适用于 [asAngus/AirHand 的桌面测试包](https://github.com/asAngus/AirHand/releases/tag/desktop-preview-v0.6.0-rc.2)。本次使用上游 [0.6 原生桌面](https://github.com/sqlpxc/airhand/commit/e431584b0721221ed0c4aece0da5c1b6e7f13087) 的窗口和设置界面。移动端与网页版请继续使用对应版本的升级说明。
+本说明适用于 [asAngus/AirHand 的桌面正式版](https://github.com/asAngus/AirHand/releases/tag/desktop-v0.6.0)。本次使用上游 [0.6 原生桌面](https://github.com/sqlpxc/airhand/commit/2b34ec813a6b28f833e85196239194571a8b12ac) 的窗口和设置界面。移动端与网页版请继续使用对应版本的升级说明。
+
+## 在线更新
+
+在桌面版设置中选择正式版通道，点「检查更新」。确认安装后远程会话会暂时中断。Windows x64、Mac Intel、Mac Apple 芯片和通过 deb 安装的 Linux x64、ARM64 均提供更新包。使用便携版时可从上方发布页手动下载。
+
+0.6 和 0.5.8 混用可能无法建立会话。请先确认被控电脑还有其他登录途径，再安排两端一起升级。已使用 0.6 测试版的用户请先备份当前资料，保存新会话偏好后，旧测试版可能无法读取新版配置。
 
 ## 安装前
 

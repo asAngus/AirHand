@@ -47,8 +47,8 @@ pub struct Device {
     pub quality: Option<QualitySettings>,
     /// 仅用于已有配置和 v1 备份的往返校验；不会授权会话锁定鼠标。
     pub mouse: Option<String>,
-    /// Only a local profile can opt into passing system keys outside fullscreen.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read-only migration input from the local 0.5 and 0.6 RC profiles.
+    #[serde(default, skip_serializing)]
     pub system_keys: Option<String>,
     pub swap_ctrl_command: bool,
     /// 新建远程桌面时请求防窥，不保存会话中临时切换的状态。
@@ -60,6 +60,9 @@ pub struct Device {
     pub virtual_display: Option<VirtualDisplaySettings>,
     pub virtual_layout: Vec<VirtualMonitor>,
     pub connection: ConnectionPreferences,
+    /// Kept separate from the quick-connect draft and legacy `mouse` string.
+    #[serde(default, skip_serializing_if = "crate::SessionOverrides::is_empty")]
+    pub session: crate::SessionOverrides,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,6 +122,19 @@ impl ExtensionSize {
 }
 
 impl Device {
+    // Consume the old choice even when a newer override wins. Otherwise
+    // selecting "inherit" later could revive an old capture permission.
+    pub(super) fn migrate_system_keys(&mut self) -> Result<()> {
+        let mode = match self.system_keys.take().as_deref() {
+            None => return Ok(()),
+            Some("always") => crate::ShortcutMode::Focused,
+            Some("off") => crate::ShortcutMode::Off,
+            Some(_) => anyhow::bail!("invalid system key mode"),
+        };
+        self.session.shortcuts.get_or_insert(mode);
+        Ok(())
+    }
+
     pub fn is_lan(&self) -> bool {
         self.server == lan::NAMESPACE
     }
@@ -250,10 +266,7 @@ pub(super) fn checked(mut list: Vec<Device>) -> Result<Vec<Device>> {
             q.video_paused = false;
             q.riv_video_mask = 0;
         }
-        ensure!(
-            matches!(d.system_keys.as_deref(), None | Some("always" | "off")),
-            "invalid system key mode"
-        );
+        d.migrate_system_keys()?;
         d.name = clip(&d.name);
         d.os = clip(&d.os);
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());

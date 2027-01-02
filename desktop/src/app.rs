@@ -22,6 +22,7 @@ use crate::{
 pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut App) {
     let Startup { mode, instance } = start;
     crate::sessions::init(cx);
+    cx.bind_keys(crate::input::bindings());
     #[cfg(target_os = "macos")]
     let mut restore = crate::update_resume::startup(mode);
     #[cfg(windows)]

@@ -1,85 +1,47 @@
-//! Windows reserves these chords before delivery to GPUI. Install a filter
-//! only for the lifetime of one focused, interactive desktop view. The
-//! filter runs on the UI thread; it never reads a key outside that HWND,
-//! converts text, injects input, or contacts the session.
-use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
-
+//! The session and each popout own separate, focus-scoped capture leases.
+//! Native backends decide what the OS can yield, not when to ask for it.
+#[cfg(target_os = "linux")]
+use super::linux::Lock;
+#[cfg(target_os = "macos")]
+use super::macos::Lock;
+#[cfg(windows)]
+use super::windows::Lock;
+use super::{InputEvent, Keyboard};
 use gpui_kit::{Context, Modifiers, Task, Window};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_E, VK_F4, VK_LWIN, VK_MENU, VK_R,
-    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
-};
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GWLP_HINSTANCE, GetForegroundWindow, GetWindowLongPtrW, HC_ACTION, HHOOK,
-    IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-    SetWindowsHookExW, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE,
-    WM_ACTIVATEAPP, WM_CANCELMODE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_NCDESTROY,
-    WM_SHOWWINDOW, WM_SYSKEYDOWN, WM_SYSKEYUP,
-};
+use std::time::{Duration, Instant};
 
-use super::Keyboard;
+const HOLD: Duration = Duration::from_millis(800);
+const HINT: Duration = Duration::from_millis(300);
 
-// Never take the modifier itself: in particular the shell still sees Win+L,
-// and Ctrl+Alt+Del, Esc and all other unlisted keys are never intercepted.
-const KEYS: [(VIRTUAL_KEY, &str); 6] = [
-    (VK_D, "KeyD"),
-    (VK_E, "KeyE"),
-    (VK_R, "KeyR"),
-    (VK_TAB, "Tab"),
-    (VK_F4, "F4"),
-    (VK_SPACE, "Space"),
-];
-
-pub(super) struct Shortcut {
-    pub code: &'static str,
-    pub mods: Modifiers,
+#[derive(Default)]
+pub(super) enum ReleaseHold {
+    #[default]
+    Idle,
+    // Don't re-arm after Ctrl+Alt+Shift+K just because K was released first.
+    Blocked,
+    Holding {
+        start: Instant,
+        timer: Option<Task<()>>,
+    },
 }
 
-fn allowed(vk: VIRTUAL_KEY, mods: Modifiers) -> bool {
-    !mods.control
-        && !mods.function
-        && match (mods.platform, mods.alt, mods.shift) {
-            (true, false, false) => matches!(vk, VK_D | VK_E | VK_R | VK_TAB),
-            (false, true, false) => matches!(vk, VK_TAB | VK_F4 | VK_SPACE),
-            (false, true, true) => vk == VK_TAB,
-            _ => false,
+impl ReleaseHold {
+    pub(super) fn update(&mut self, mods: Modifiers, other: bool, now: Instant) {
+        if !(mods.control && mods.alt && mods.shift) {
+            *self = Self::Idle;
+        } else if other || mods.platform || mods.function {
+            *self = Self::Blocked;
+        } else if matches!(self, Self::Idle) {
+            *self = Self::Holding {
+                start: now,
+                timer: None,
+            };
         }
-}
-
-fn focused(hwnd: HWND) -> bool {
-    // GetFocus is local to the installing UI thread's input queue.
-    unsafe {
-        !hwnd.is_invalid()
-            && GetForegroundWindow() == hwnd
-            && GetFocus() == hwnd
-            && IsWindowVisible(hwnd).as_bool()
-            && !IsIconic(hwnd).as_bool()
     }
-}
 
-thread_local! {
-    static ACTIVE: RefCell<Weak<Capture>> = const { RefCell::new(Weak::new()) };
-}
-
-fn current() -> Option<Rc<Capture>> {
-    ACTIVE.with_borrow(Weak::upgrade)
-}
-
-struct Capture {
-    hwnd: HWND,
-    hook: Cell<Option<HHOOK>>,
-    held: Cell<u8>,
-    pending: RefCell<Vec<Shortcut>>,
-    wake: async_channel::Sender<()>,
-}
-
-pub(super) struct Lock {
-    capture: Rc<Capture>,
-    _listener: Task<()>,
+    pub(super) fn due(&self, now: Instant) -> bool {
+        matches!(self, Self::Holding { start, .. } if now.duration_since(*start) >= HOLD)
+    }
 }
 
 #[derive(Default)]
@@ -87,235 +49,168 @@ pub(super) enum Forwarding {
     #[default]
     Ready,
     Active(Lock),
-    // Esc or an installation failure must survive video redraws.
-    Local,
+    // Neither a deliberate pause nor a failed installation should retry on every frame.
+    Paused,
+    Unavailable,
 }
 
 impl Keyboard {
     pub fn stop_lock(&mut self) {
+        self.hold = ReleaseHold::Idle;
         self.forwarding = Forwarding::Ready;
     }
 
-    pub fn pause_shortcuts(&mut self) {
-        self.forwarding = Forwarding::Local;
+    pub fn pause_shortcuts(&mut self) -> Vec<InputEvent> {
+        let events = self.release_chord();
+        self.forwarding = Forwarding::Paused;
+        events
     }
 
-    pub fn resume_shortcuts(&mut self) {
-        if matches!(self.forwarding, Forwarding::Local) {
-            self.forwarding = Forwarding::Ready;
+    fn release_chord(&mut self) -> Vec<InputEvent> {
+        // ReleaseAll would also drop a held mouse button. Unwind just the
+        // physical keys through the same swap and mapping state as key-down.
+        let ignored = self.mods;
+        let events = self.release_keys();
+        self.ignored_mods = ignored;
+        events
+    }
+
+    // A new mouse press can complete a game binding too. Motion and button
+    // releases never interrupt the hold, even during an existing drag.
+    pub fn interrupt_hold(&mut self) {
+        if matches!(self.hold, ReleaseHold::Holding { .. }) {
+            self.hold = ReleaseHold::Blocked;
         }
     }
 
-    pub fn lock_active(&self) -> bool {
-        matches!(&self.forwarding, Forwarding::Active(lock) if lock.capture.active())
+    fn finish_hold(&mut self, mouse_captured: bool, now: Instant) -> Option<Vec<InputEvent>> {
+        if !self.locked() && !mouse_captured {
+            self.hold = ReleaseHold::Idle;
+            return None;
+        }
+        if !self.hold.due(now) {
+            return None;
+        }
+        Some(if self.locked() {
+            self.pause_shortcuts()
+        } else {
+            // Mouse only: unwind the modifiers without changing the keyboard
+            // policy (including an unavailable or previously paused lease).
+            self.release_chord()
+        })
     }
 
-    /// Recheck after the last key-up even if the remote picture is static.
+    /// Called after forwarding, including on timer wakes. Each wake rechecks
+    /// the view's focus and permission and drains any queued native edges first.
+    pub fn check_release<T: 'static>(
+        &mut self,
+        mouse_captured: bool,
+        w: &Window,
+        cx: &Context<T>,
+        wake: fn(&mut T, &mut Window, &mut Context<T>),
+    ) -> Option<Vec<InputEvent>> {
+        if let Some(events) = self.finish_hold(mouse_captured, Instant::now()) {
+            return Some(events);
+        }
+        if let ReleaseHold::Holding { start, timer } = &mut self.hold
+            && timer.is_none()
+        {
+            let start = *start;
+            *timer = Some(cx.spawn_in(w, async move |view, cx| {
+                for delay in [HINT, HOLD] {
+                    // Some platform timers round delays down to milliseconds.
+                    while let Some(left) = delay.checked_sub(start.elapsed()) {
+                        cx.background_executor()
+                            .timer(left.max(Duration::from_millis(1)))
+                            .await;
+                    }
+                    if delay == HINT && view.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+                let _ = view.update_in(cx, wake);
+            }));
+        }
+        None
+    }
+
+    pub fn release_progress(&self) -> Option<f32> {
+        let ReleaseHold::Holding { start, .. } = self.hold else {
+            return None;
+        };
+        let elapsed = start.elapsed();
+        (elapsed >= HINT).then(|| (elapsed.as_secs_f32() / HOLD.as_secs_f32()).min(1.))
+    }
+
+    pub fn resume_shortcuts(&mut self) -> bool {
+        if self.shortcuts_paused() {
+            self.stop_lock();
+            return true;
+        }
+        false
+    }
+
+    pub fn shortcuts_paused(&self) -> bool {
+        matches!(self.forwarding, Forwarding::Paused)
+    }
+
+    pub fn shortcuts_unavailable(&self) -> bool {
+        matches!(self.forwarding, Forwarding::Unavailable)
+    }
+
+    pub fn shortcut_pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Forwarding::Active(lock) = &self.forwarding {
+            return lock.pending();
+        }
+        false
+    }
+
+    pub fn lost_shortcuts(&mut self) {
+        self.hold = ReleaseHold::Idle;
+        // The native window can resign focus before GPUI reports the blur.
+        // Retire that lease just like release() would. Only an actual failure
+        // (including a compositor denial) should require a policy change.
+        self.forwarding = match &self.forwarding {
+            #[cfg(windows)]
+            Forwarding::Active(lock) if !lock.failed() => Forwarding::Ready,
+            #[cfg(target_os = "macos")]
+            Forwarding::Active(_) => Forwarding::Ready,
+            _ => Forwarding::Unavailable,
+        };
+    }
+
     pub fn ready_for_shortcuts(&self) -> bool {
         matches!(self.forwarding, Forwarding::Ready) && !self.pressed() && self.local.is_empty()
     }
 
-    /// The caller has checked the session, picture and GPUI focus. Check
-    /// native focus too, and never take over the middle of an Alt+Tab.
     pub fn ensure_shortcuts<T: 'static>(
         &mut self,
         window: &Window,
         cx: &Context<T>,
         deliver: fn(&mut T, &mut Window, &mut Context<T>),
     ) {
-        if !self.ready_for_shortcuts() || window.modifiers().modified() {
-            return;
-        }
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return;
-        };
-        let hwnd = HWND(handle.hwnd.get() as _);
-        if !focused(hwnd) || current().is_some_and(|c| c.hook.get().is_some()) {
-            return;
-        }
-        let (wake, rx) = async_channel::bounded(1);
-        let capture = Rc::new(Capture {
-            hwnd,
-            hook: Cell::new(None),
-            held: Cell::new(0),
-            pending: RefCell::new(Vec::new()),
-            wake,
-        });
-        // WH_KEYBOARD_LL is delivered to this thread's message loop, not
-        // injected into other processes. No background thread or polling.
-        let module = HINSTANCE(unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) } as _);
-        let Ok(hook) =
-            (unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(filter), Some(module), 0) })
-        else {
-            self.pause_shortcuts();
-            return;
-        };
-        capture.hook.set(Some(hook));
-        ACTIVE.with_borrow_mut(|slot| *slot = Rc::downgrade(&capture));
-        if !unsafe { SetWindowSubclass(hwnd, Some(window_proc), 0, 0) }.as_bool()
-            || !capture.active()
-        {
-            capture.stop();
-            self.pause_shortcuts();
-            return;
-        }
-        self.forwarding = Forwarding::Active(Lock {
-            capture,
-            _listener: cx.spawn_in(window, async move |view, cx| {
-                while rx.recv().await.is_ok() {
-                    if view.update_in(cx, deliver).is_err() {
-                        break;
-                    }
-                }
-            }),
-        });
-    }
-}
-
-impl Lock {
-    pub(super) fn take(&self) -> Vec<Shortcut> {
-        if self.capture.active() {
-            self.capture.pending.take()
-        } else {
-            Vec::new()
+        // Never take the second half of a chord used to focus this window.
+        if self.ready_for_shortcuts() && !window.modifiers().modified() {
+            self.acquire(window, cx, deliver);
         }
     }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        self.capture.stop();
-    }
-}
-
-impl Capture {
-    fn active(&self) -> bool {
-        self.hook.get().is_some() && focused(self.hwnd)
-    }
-
-    fn stop(&self) {
-        if let Some(hook) = self.hook.take() {
-            self.pending.borrow_mut().clear();
-            unsafe {
-                let _ = UnhookWindowsHookEx(hook);
-                let _ = RemoveWindowSubclass(self.hwnd, Some(window_proc), 0);
-            }
-            let _ = self.wake.try_send(());
-        }
-    }
-
-    fn intercept(
-        &self,
-        vk: VIRTUAL_KEY,
-        down: bool,
-        pressed: impl Fn(VIRTUAL_KEY) -> bool,
-    ) -> bool {
-        let Some(index) = KEYS.iter().position(|&(key, _)| key == vk) else {
-            return false;
-        };
-        let bit = 1 << index;
-        let held = self.held.get();
-        if held & bit != 0 {
-            // One tap per physical press. Never turn a repeated Alt+F4
-            // into more closes, or leak a letter after releasing Win first.
-            if !down {
-                self.held.set(held & !bit);
-            }
-            return true;
-        }
-        if !down || pressed(vk) {
-            return false; // key-up or repeat of a press we never owned
-        }
-        let mods = Modifiers {
-            control: pressed(VK_CONTROL),
-            shift: pressed(VK_SHIFT),
-            alt: pressed(VK_MENU),
-            platform: pressed(VK_LWIN) || pressed(VK_RWIN),
-            function: false,
-        };
-        if !allowed(vk, mods) {
-            return false;
-        }
-        if self.pending.borrow().len() >= 8 || self.wake.is_closed() {
-            self.stop();
-            return false;
-        }
-        self.held.set(held | bit);
-        self.pending.borrow_mut().push(Shortcut {
-            code: KEYS[index].1,
-            mods,
-        });
-        let _ = self.wake.try_send(());
-        true
-    }
-}
-
-unsafe extern "system" fn filter(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32
-        && let Some(capture) = current()
-    {
-        if !capture.active() {
-            capture.stop();
-        } else if matches!(
-            w.0 as u32,
-            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
-        ) {
-            // SAFETY: only HC_ACTION keyboard callbacks supply this structure.
-            let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-            if key.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) == Default::default()
-                && capture.intercept(
-                    VIRTUAL_KEY(key.vkCode as u16),
-                    matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
-                    |vk| unsafe { GetKeyState(vk.0.into()) < 0 },
-                )
-            {
-                return LRESULT(1);
-            }
-        }
-    }
-    unsafe { CallNextHookEx(None, code, w, l) }
-}
-
-unsafe extern "system" fn window_proc(
-    hwnd: HWND,
-    message: u32,
-    w: WPARAM,
-    l: LPARAM,
-    _: usize,
-    _: usize,
-) -> LRESULT {
-    let stop = match message {
-        WM_KILLFOCUS | WM_CANCELMODE | WM_DESTROY | WM_NCDESTROY => true,
-        WM_ACTIVATEAPP | WM_SHOWWINDOW => w.0 == 0,
-        WM_ACTIVATE => w.0 as u16 == WA_INACTIVE as u16,
-        _ => false,
-    };
-    if stop && let Some(capture) = current().filter(|c| c.hwnd == hwnd) {
-        capture.stop();
-    }
-    unsafe { DefSubclassProc(hwnd, message, w, l) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::Keystroke;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_ESCAPE, VK_L};
+    use gpui_kit::{Keystroke, Modifiers};
 
     #[test]
-    fn escape_stays_local_until_refocus_or_click_and_does_not_split_a_chord() {
+    fn pause_survives_reset_until_refocus_or_click_and_does_not_split_a_chord() {
         let mut keyboard = Keyboard::default();
         assert!(keyboard.ready_for_shortcuts());
-        let escape = Keystroke::parse("escape").unwrap();
-        keyboard.pause_shortcuts();
-        keyboard.consume(&escape);
-        assert!(keyboard.consumed(&escape, false));
+        assert!(keyboard.pause_shortcuts().is_empty());
         assert!(!keyboard.ready_for_shortcuts());
         assert!(!keyboard.locked());
-
+        keyboard.release();
+        assert!(!keyboard.ready_for_shortcuts());
         keyboard.resume_shortcuts();
         assert!(keyboard.ready_for_shortcuts());
         keyboard.modifiers(Modifiers::alt(), false);
@@ -330,47 +225,148 @@ mod tests {
     }
 
     #[test]
-    fn only_allowlisted_nonsecure_chords_are_candidates() {
-        let win = Modifiers::command();
-        let alt = Modifiers::alt();
-        for (key, _) in KEYS {
-            assert!(!allowed(key, Modifiers::none()));
-            assert!(!allowed(key, alt | win));
-            assert!(!allowed(key, alt | Modifiers::control()));
-            assert_eq!(
-                allowed(key, win),
-                matches!(key, VK_R | VK_D | VK_E | VK_TAB)
-            );
-            assert_eq!(allowed(key, alt), matches!(key, VK_F4 | VK_SPACE | VK_TAB));
-            assert_eq!(allowed(key, alt | Modifiers::shift()), key == VK_TAB);
-        }
-        for key in [VK_ESCAPE, VK_DELETE, VK_L, VK_LWIN, VK_RWIN] {
-            for mods in [win, alt, alt | Modifiers::control()] {
-                assert!(!allowed(key, mods));
-            }
+    fn a_denied_request_needs_an_explicit_retry() {
+        let mut keyboard = Keyboard {
+            forwarding: Forwarding::Unavailable,
+            ..Default::default()
+        };
+        keyboard.release();
+        keyboard.resume_shortcuts();
+        assert!(keyboard.shortcuts_unavailable());
+        assert!(!keyboard.ready_for_shortcuts());
+        keyboard.stop_lock();
+        assert!(keyboard.ready_for_shortcuts());
+    }
+
+    #[test]
+    fn only_a_continuous_isolated_trio_arms_and_repeats_do_not_restart_it() {
+        let now = Instant::now();
+        let pair = Modifiers::control() | Modifiers::alt();
+        let trio = pair | Modifiers::shift();
+        let mut hold = ReleaseHold::Idle;
+        hold.update(pair, false, now);
+        assert!(matches!(hold, ReleaseHold::Idle));
+        hold.update(trio, false, now);
+        hold.update(trio, false, now + HINT);
+        assert!(!hold.due(now + Duration::from_millis(799)));
+        assert!(hold.due(now + Duration::from_millis(800)));
+        assert!(matches!(hold, ReleaseHold::Holding { start, .. } if start == now));
+        for (mods, other) in [
+            (trio, true),
+            (trio | Modifiers::command(), false),
+            (trio | Modifiers::function(), false),
+        ] {
+            hold.update(mods, other, now);
+            hold.update(trio, false, now + HOLD);
+            assert!(matches!(hold, ReleaseHold::Blocked));
+            assert!(!hold.due(now + HOLD + HOLD));
+            hold.update(pair, false, now + HOLD);
+            hold.update(trio, false, now + HOLD);
+            assert!(matches!(hold, ReleaseHold::Holding { start, .. } if start == now + HOLD));
         }
     }
 
     #[test]
-    fn owned_press_taps_once_and_unowned_repeats_stay_local() {
-        let (wake, _rx) = async_channel::bounded(1);
-        let capture = Capture {
-            hwnd: HWND::default(),
-            hook: Cell::new(None),
-            held: Cell::new(0),
-            pending: RefCell::new(Vec::new()),
-            wake,
-        };
-        let win = |vk| vk == VK_LWIN;
-        assert!(!capture.intercept(VK_R, true, |vk| vk == VK_R || win(vk)));
-        assert!(!capture.intercept(VK_R, false, win));
-        assert!(capture.intercept(VK_R, true, win));
-        assert!(capture.intercept(VK_R, true, |_| false));
-        assert!(capture.intercept(VK_R, false, |_| false));
-        assert!(!capture.intercept(VK_R, true, |_| false));
-        let taps = capture.pending.take();
-        assert_eq!(taps.len(), 1);
-        assert_eq!(taps[0].code, "KeyR");
-        assert_eq!(taps[0].mods, Modifiers::command());
+    fn mouse_only_can_release_without_a_keyboard_hook_or_changing_its_policy() {
+        use super::super::KeyOptions;
+        let trio = Modifiers::control() | Modifiers::alt() | Modifiers::shift();
+        for forwarding in [
+            Forwarding::Ready,
+            Forwarding::Unavailable,
+            Forwarding::Paused,
+        ] {
+            let mut keyboard = Keyboard {
+                forwarding,
+                ..Default::default()
+            };
+            let policy = std::mem::discriminant(&keyboard.forwarding);
+            assert_eq!(
+                keyboard
+                    .modifiers_changed(trio, KeyOptions::default())
+                    .len(),
+                3
+            );
+            let now = Instant::now();
+            assert!(keyboard.finish_hold(true, now).is_none());
+            let releases = keyboard.finish_hold(true, now + HOLD).unwrap();
+            assert_eq!(releases.len(), 3);
+            assert!(
+                releases
+                    .iter()
+                    .all(|e| matches!(e, InputEvent::Key { down: false, .. }))
+            );
+            assert_eq!(std::mem::discriminant(&keyboard.forwarding), policy);
+            assert!(!keyboard.pressed());
+            assert!(keyboard.finish_hold(true, now + HOLD).is_none());
+            assert!(
+                keyboard
+                    .modifiers_changed(Modifiers::alt(), KeyOptions::default())
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_mouse_press_interrupts_the_trio_until_a_modifier_is_released() {
+        let mut keyboard = Keyboard::default();
+        let now = Instant::now();
+        let mods = Modifiers::control() | Modifiers::alt() | Modifiers::shift();
+        keyboard.hold.update(mods, false, now);
+        keyboard.interrupt_hold();
+        keyboard.hold.update(mods, false, now + HOLD);
+        assert!(keyboard.finish_hold(true, now + HOLD + HOLD).is_none());
+        keyboard
+            .hold
+            .update(Modifiers::alt(), false, now + HOLD + HOLD);
+        assert!(matches!(keyboard.hold, ReleaseHold::Idle));
+    }
+
+    #[test]
+    fn no_capture_or_a_fourth_key_cannot_release_a_later_mouse_lock() {
+        use super::super::KeyOptions;
+        let mods = Modifiers::control() | Modifiers::alt() | Modifiers::shift();
+        let mut keyboard = Keyboard::default();
+        let opts = KeyOptions::default();
+        keyboard.modifiers_changed(mods, opts);
+        let now = Instant::now();
+        assert!(keyboard.finish_hold(false, now).is_none());
+        assert!(keyboard.finish_hold(true, now + HOLD).is_none());
+        keyboard.modifiers_changed(Modifiers::none(), opts);
+        keyboard.modifiers_changed(mods, opts);
+        let key = Keystroke::parse("ctrl-alt-shift-escape").unwrap();
+        for down in [true, false] {
+            assert!(keyboard.key_event(&key, down, false, opts).iter().any(|event|
+                matches!(event, InputEvent::Key { code, down: pressed, .. } if code == "Escape" && *pressed == down)
+            ));
+        }
+        assert!(keyboard.finish_hold(true, Instant::now() + HOLD).is_none());
+        assert!(keyboard.pressed());
+    }
+
+    #[test]
+    fn pause_unwinds_only_keyboard_and_does_not_replay_the_releasing_modifiers() {
+        use super::super::{KeyOptions, edge};
+        let mut keyboard = Keyboard::default();
+        let pair = Modifiers::control() | Modifiers::shift();
+        keyboard.modifiers_changed(pair | Modifiers::alt(), KeyOptions::default());
+        assert_eq!(
+            keyboard.pause_shortcuts(),
+            [
+                edge("ControlLeft", false),
+                edge("AltLeft", false),
+                edge("ShiftLeft", false),
+            ]
+        );
+        for mods in [pair, Modifiers::shift(), Modifiers::none()] {
+            assert!(
+                keyboard
+                    .modifiers_changed(mods, KeyOptions::default())
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            keyboard.modifiers_changed(Modifiers::alt(), KeyOptions::default()),
+            [edge("AltLeft", true)]
+        );
     }
 }

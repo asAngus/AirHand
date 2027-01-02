@@ -339,7 +339,7 @@ impl Remote {
         true
     }
 
-    pub(super) fn keyboard_panel(&self, sid: u32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn keyboard_panel(&self, sid: u32, w: &Window, cx: &mut Context<Self>) -> Div {
         let mut panel = column().w_full().flex_none().gap(px(6.));
         if !self.keys_live(sid) {
             return panel.child(tools::caption(tr(
@@ -376,6 +376,12 @@ impl Remote {
         if self.key_editor.editing() {
             return self.mapping_panel(sid, cx);
         }
+        if self.access.desktop_control(self.launch.mode, self.platform) {
+            panel = panel
+                .child(self.shortcut_policy(sid, w, cx))
+                .child(tools::divider())
+                .child(tools::section_label(tr("直接发送", "Send to remote")));
+        }
         let mut grid = tools::grid(3).gap(px(5.));
         for &(label, codes) in combos(self.platform) {
             grid = grid.child(
@@ -402,45 +408,6 @@ impl Remote {
             );
         }
         panel = panel.child(grid).child(tools::divider());
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let mut modes = tools::grid(3);
-            for (i, (value, title)) in crate::input::system_key_modes().into_iter().enumerate() {
-                modes = modes.child(
-                    tools::toggle(
-                        cx,
-                        ("system-keys", i),
-                        title,
-                        self.launch.device.system_keys.as_deref() == value,
-                    )
-                    .w_full()
-                    .min_w_0()
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if !w.is_window_active()
-                            || !this.keys_live(sid)
-                            || this.dock.panel != Some(Panel::Keyboard)
-                        {
-                            return;
-                        }
-                        this.release();
-                        this.launch.device.system_keys = value.map(str::to_owned);
-                        this.save_device_option(
-                            move |d| d.system_keys = value.map(str::to_owned),
-                            cx,
-                        );
-                        w.focus(&this.focus, cx);
-                        cx.notify();
-                    })),
-                );
-            }
-            panel = panel
-                .child(tools::caption(tr(
-                    "传递系统快捷键到远端",
-                    "Forward system shortcuts",
-                )))
-                .child(modes)
-                .child(tools::divider());
-        }
         panel = panel.child(
             tools::link(
                 cx,
@@ -475,12 +442,99 @@ impl Remote {
         if self.bindings().iter().any(|b| b.enabled) {
             panel = panel.child(custom);
         }
-        #[cfg(windows)]
-        let panel = panel.child(tools::caption(tr(
-            "Esc 暂停快捷键转发，点击画面恢复。",
-            "Esc pauses forwarding. Click the picture to resume.",
-        )));
         panel
+    }
+
+    fn shortcut_policy(&self, sid: u32, w: &Window, cx: &mut Context<Self>) -> Div {
+        use airhand_profile::ShortcutMode;
+        let selected = self.launch.session.shortcuts;
+        let mut modes = tools::grid(3);
+        for (mode, name) in launch::shortcut_modes() {
+            modes = modes.child(
+                tools::toggle(
+                    cx,
+                    ("shortcut-policy", mode as usize),
+                    name,
+                    selected == mode,
+                )
+                .w_full()
+                .min_w_0()
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if this.dock.panel == Some(Panel::Keyboard)
+                        && this.keys_live(sid)
+                        && this.access.desktop_control(this.launch.mode, this.platform)
+                        && w.is_window_active()
+                    {
+                        this.launch.session.shortcuts = mode;
+                        this.launch.device.session.shortcuts = Some(mode);
+                        this.save_device_option(move |d| d.session.shortcuts = Some(mode), cx);
+                        // Applying (or reselecting) a policy is a deliberate
+                        // retry. Do not reacquire while the flyout is open.
+                        this.keyboard.stop_lock();
+                        #[cfg(target_os = "macos")]
+                        if mode != ShortcutMode::Off && !input::macos::trusted() {
+                            cx.notify();
+                            return;
+                        }
+                        this.dismiss_panel(w, cx);
+                    }
+                })),
+            );
+        }
+        let controls = column()
+            .gap_2()
+            .child(tools::section_label(tr(
+                "系统快捷键 · 当前设备",
+                "System shortcuts · This device",
+            )))
+            .child(modes);
+        #[cfg(target_os = "macos")]
+        if !input::macos::trusted() {
+            return controls.child(tools::caption(tr(
+                "转发 ⌘空格等系统快捷键需要辅助功能权限。授权后重新选择模式。下方按钮无需此权限。",
+                "Forwarding ⌘ Space and similar shortcuts requires Accessibility. Reselect a mode after granting access. Buttons below work without it.",
+            ))).child(
+                tools::link(cx, "shortcut-accessibility", "external-link", tr("打开辅助功能设置", "Open Accessibility settings"), false)
+                    .on_click(cx.listener(move |this, _, w, _| {
+                        if w.is_window_active() && this.keys_live(sid) {
+                            use airhand_host::runtime::macos::{open_privacy_settings, PrivacyPane};
+                            open_privacy_settings(PrivacyPane::Accessibility);
+                        }
+                    })),
+            );
+        }
+        let hint = if selected == ShortcutMode::Off {
+            tr(
+                "系统快捷键留在本机，仍可用下方按钮发送。",
+                "Shortcuts stay local. The buttons below still work.",
+            )
+        } else if cfg!(target_os = "linux") && self.keyboard.shortcuts_unavailable() {
+            tr(
+                "桌面环境未允许接管。可重选模式重试，或直接使用下方按钮。",
+                "Desktop did not grant capture. Reselect a mode to retry or use the buttons below.",
+            )
+        } else if self.keyboard.shortcuts_unavailable() {
+            tr(
+                "未能接管，请重新选择模式以重试。",
+                "Capture unavailable. Select a mode to retry.",
+            )
+        } else if self.keyboard.shortcuts_paused() {
+            tr(
+                "已暂停。重新选择模式或关闭面板后点击画面恢复。",
+                "Paused. Reselect a mode or close this panel and click the picture.",
+            )
+        } else if !selected.allows(w.is_fullscreen()) {
+            tr(
+                "按 F11 全屏后接管。独立窗口按各自的全屏状态判断。",
+                "Press F11 to start. Each display uses its own fullscreen state.",
+            )
+        } else {
+            tr(
+                "接管时 Esc、F11 也发往远端。单独按住 Ctrl+Alt+Shift 0.8 秒暂停键盘接管和鼠标锁定，点击画面恢复。",
+                "Capture forwards Esc and F11 too. Hold only Ctrl+Alt+Shift for 0.8 s to pause keyboard capture and mouse lock. Click the picture to resume.",
+            )
+        };
+        controls.child(tools::caption(hint))
     }
 
     fn edit_rules(&self) -> &[Binding] {

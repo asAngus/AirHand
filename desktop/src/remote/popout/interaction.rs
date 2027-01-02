@@ -6,7 +6,6 @@ pub(super) enum Event<'a> {
     KeyDown(&'a Keystroke, bool),
     KeyUp(&'a Keystroke),
     Modifiers(Modifiers),
-    #[cfg(any(windows, target_os = "macos"))]
     Shortcuts,
     Move(Point<Pixels>),
     Down(Point<Pixels>, MouseButton),
@@ -43,12 +42,10 @@ impl LocalInput {
 
     pub(super) fn release(&mut self) -> Vec<InputEvent> {
         let held = self.keyboard.pressed() || !self.pressed.is_empty();
-        *self = Self::default();
-        if held {
-            vec![InputEvent::ReleaseAll]
-        } else {
-            vec![]
-        }
+        self.exclusion = None;
+        self.pressed = Default::default();
+        let events = self.keyboard.release();
+        if held { events } else { vec![] }
     }
 
     pub(super) fn events(
@@ -80,10 +77,15 @@ impl LocalInput {
                 None => Vec::new(),
             },
             Event::Down(point, button) => {
-                if let Some(at) = self.position(rect, stream, point)
-                    && let Some(down) = self.pressed.edge(button, true)
-                {
-                    return vec![at, down];
+                if let Some(at) = self.position(rect, stream, point) {
+                    if button == MouseButton::Left && self.keyboard.resume_shortcuts() {
+                        // Do not claim this down, so its up is ignored too.
+                        return Vec::new();
+                    }
+                    if let Some(down) = self.pressed.edge(button, true) {
+                        self.keyboard.interrupt_hold();
+                        return vec![at, down];
+                    }
                 }
                 Vec::new()
             }
@@ -99,7 +101,6 @@ impl LocalInput {
             Event::KeyDown(key, held) => self.keyboard.key_event(key, true, held, options),
             Event::KeyUp(key) => self.keyboard.key_event(key, false, false, options),
             Event::Modifiers(mods) => self.keyboard.modifiers_changed(mods, options),
-            #[cfg(any(windows, target_os = "macos"))]
             Event::Shortcuts => self.keyboard.shortcuts(options),
         }
     }

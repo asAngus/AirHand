@@ -108,11 +108,16 @@ system_keys = "off"
     assert_eq!(d.quality.unwrap().max_short, 1080);
     assert!(!d.connection.auto_resolution);
     assert!(d.swap_ctrl_command && !d.auto_privacy && d.auto_host_mute);
-    assert_eq!(d.system_keys.as_deref(), Some("always"));
+    assert_eq!(d.session.shortcuts, Some(crate::ShortcutMode::Focused));
+    assert!(d.system_keys.is_none());
     assert_eq!(profile.devices[1].server, "b:4433");
     assert_eq!(profile.devices[1].host_key, Some("bb".repeat(32)));
     assert!(profile.devices[1].auto_privacy);
-    assert_eq!(profile.devices[1].system_keys.as_deref(), Some("off"));
+    assert_eq!(
+        profile.devices[1].session.shortcuts,
+        Some(crate::ShortcutMode::Off)
+    );
+    assert!(profile.devices[1].system_keys.is_none());
     assert_eq!(fs::read_to_string(&path).unwrap(), old);
     // A deliberate deletion on 0.6 must never be undone by a stale 0.5 file.
     profile.save_devices(vec![]).unwrap();
@@ -191,12 +196,14 @@ fn verify_local_legacy_copy() {
     );
     assert!(p.identity.private().as_slice() == key.as_slice());
     for t in doc["device"].as_array_of_tables().unwrap() {
-        let d = device(t, &p.server).unwrap().unwrap();
+        let mut d = device(t, &p.server).unwrap().unwrap();
+        d.migrate_system_keys().unwrap();
         assert!(p.devices.iter().any(|item| item.same_target(&d)
             && item.host_key == d.host_key
             && item.resume == d.resume
             && item.alias == d.alias
-            && item.system_keys == d.system_keys));
+            && item.system_keys.is_none()
+            && item.session.shortcuts == d.session.shortcuts));
     }
     let second = open(&root, &path).unwrap();
     assert!(second.devices == p.devices && second.relays == p.relays);

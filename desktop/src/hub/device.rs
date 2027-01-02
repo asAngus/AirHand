@@ -32,8 +32,8 @@ fn mode_hint(mode: ConnectionMode) -> &'static str {
             "Watch and listen without sending input.",
         ),
         ConnectionMode::Terminal => tr(
-            "打开远程命令行，不传输桌面画面。",
-            "Open a remote shell without streaming the desktop.",
+            "打开远程命令行。可在同一窗口新建多个终端标签，断开后程序继续运行。",
+            "Open remote shells in tabs, without streaming video. Programs keep running when you disconnect.",
         ),
         ConnectionMode::Application => tr(
             "选择对方 Windows 设备上的一个应用窗口。",
@@ -141,6 +141,7 @@ impl Hub {
             return;
         };
         let launch = SessionLaunch {
+            session: ConnectionMode::Control.session_defaults(&target, profile.session_defaults),
             device: target.clone(),
             view: Vec::new(),
             mode: ConnectionMode::Control,
@@ -285,8 +286,8 @@ impl Hub {
             .to_string()
         } else if self.code_error && local {
             tr(
-                "请输入私有 IPv4 或 IPv6 ULA 地址，例如 192.168.1.20:4434 或 [fd00::20]:4434。",
-                "Enter a private IPv4 or IPv6 ULA address, e.g. 192.168.1.20:4434 or [fd00::20]:4434.",
+                "请输入私有 IPv4、CGNAT IPv4 或 IPv6 ULA 地址，例如 100.101.102.103:4434 或 [fd00::20]:4434。",
+                "Enter a private IPv4, CGNAT IPv4 or IPv6 ULA address, e.g. 100.101.102.103:4434 or [fd00::20]:4434.",
             )
             .to_string()
         } else if self.code_error {
@@ -296,7 +297,16 @@ impl Hub {
             )
             .to_string()
         } else if let Some(device) = known {
-            format!("{}  ·  {}", tr("已保存", "Saved"), device.title())
+            let mut hint = format!("{}  ·  {}", tr("已保存", "Saved"), device.title());
+            if matches!(mode, ConnectionMode::Control | ConnectionMode::Watch)
+                && !device.session.is_empty()
+            {
+                hint.push_str(tr(
+                    "  ·  使用此设备的会话偏好",
+                    "  ·  Using device session overrides",
+                ));
+            }
+            hint
         } else if local {
             format!(
                 "{} {}",
@@ -439,7 +449,7 @@ impl Hub {
         let quality = device.map_or(self.manual_quality, |d| d.quality.unwrap_or_default());
         let mut tabs = capsule();
         let mut active = self.options;
-        let control = device.is_some_and(|d| ConnectionMode::Terminal.offered(&d.os));
+        let control = device.is_some();
         let display = device.is_none_or(|d| ConnectionMode::Extend.offered(&d.os));
         if active == Options::Control && !control || active == Options::Display && !display {
             active = Options::Video;
@@ -986,21 +996,6 @@ impl Hub {
         options
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
-    fn system_key_options(&self, d: &Device, cx: &mut Context<Self>) -> Div {
-        let mut options = row()
-            .flex_wrap()
-            .child(label(tr("系统快捷键", "System shortcuts")));
-        for (value, text) in crate::input::system_key_modes() {
-            options = options.child(choice(text, d.system_keys.as_deref() == value).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.edit_device(move |d| d.system_keys = value.map(str::to_owned), cx);
-                }),
-            ));
-        }
-        options
-    }
-
     pub(super) fn save_alias(&mut self, cx: &mut Context<Self>) {
         let name = self.alias.read(cx).value().trim().to_owned();
         if name.chars().count() > 60 || name.chars().any(char::is_control) {
@@ -1167,6 +1162,14 @@ impl Hub {
     }
 
     fn control_options(&self, d: &Device, cx: &mut Context<Self>) -> Div {
+        let panel = column().gap_4().child(self.session_panel(Some(d), cx));
+        if !ConnectionMode::Terminal.offered(&d.os) {
+            return panel;
+        }
+        panel.child(self.host_options(d, cx))
+    }
+
+    fn host_options(&self, d: &Device, cx: &mut Context<Self>) -> Div {
         panel_surface()
             .p_5()
             .gap_3()
@@ -1196,13 +1199,6 @@ impl Hub {
                     this.edit_device(move |d| d.auto_host_mute = on, cx);
                 }),
             ))
-            .child({
-                #[cfg(any(windows, target_os = "macos"))]
-                let options = self.system_key_options(d, cx);
-                #[cfg(not(any(windows, target_os = "macos")))]
-                let options = div();
-                options
-            })
             .child(switch_row(
                 tr("互换 Ctrl 和 Command", "Swap Ctrl and Command"),
                 tr(

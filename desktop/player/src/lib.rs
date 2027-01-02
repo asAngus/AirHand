@@ -27,6 +27,8 @@ mod windows;
 use linux as platform;
 #[cfg(target_os = "linux")]
 pub use linux::x11;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(windows)]
@@ -53,9 +55,11 @@ pub struct Frame {
 #[derive(Clone)]
 enum Pixels {
     Cpu(Arc<Vec<u8>>),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Desktop(Box<riv::Desktop>),
     Gpu(platform::GpuFrame),
+    #[cfg(target_os = "linux")]
+    Dma(linux::DmaFrame),
 }
 
 impl Frame {
@@ -92,7 +96,9 @@ impl Frame {
         match &self.pixels {
             Pixels::Cpu(_) => false,
             Pixels::Gpu(_) => true,
-            #[cfg(windows)]
+            #[cfg(target_os = "linux")]
+            Pixels::Dma(_) => true,
+            #[cfg(any(windows, target_os = "macos"))]
             Pixels::Desktop(desktop) => {
                 matches!(desktop.video, Some((_, riv::Overlay::Surface(_))))
             }
@@ -156,9 +162,11 @@ impl Frame {
     pub fn into_rgba(self) -> Result<Vec<u8>> {
         match self.pixels {
             Pixels::Cpu(rgba) => Ok(Arc::unwrap_or_clone(rgba)),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Pixels::Desktop(desktop) => desktop.into_rgba(self.width),
             Pixels::Gpu(frame) => frame.into_rgba(),
+            #[cfg(target_os = "linux")]
+            Pixels::Dma(frame) => frame.into_rgba(),
         }
     }
 }
@@ -191,6 +199,14 @@ pub fn supported(codec: Codec) -> bool {
 }
 
 pub fn riv_video_mask() -> u8 {
+    // Hybrid prefers AV1 to HEVC. On Macs without AV1 hardware that
+    // otherwise forces software decoding even when VT can play HEVC.
+    #[cfg(target_os = "macos")]
+    {
+        static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MASK.get_or_init(|| riv::mac_video_mask(platform::supported))
+    }
+    #[cfg(not(target_os = "macos"))]
     riv::video_mask(supported)
 }
 

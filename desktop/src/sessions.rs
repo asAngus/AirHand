@@ -21,7 +21,6 @@ struct Sessions(Vec<Entry>);
 impl Global for Sessions {}
 
 pub(super) fn init(cx: &mut App) {
-    cx.bind_keys(crate::input::remote_key_bindings());
     cx.set_global(Sessions::default());
     cx.on_window_closed(|cx, id| {
         cx.global_mut::<Sessions>()

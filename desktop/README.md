@@ -25,15 +25,16 @@ sudo apt install build-essential cmake pkg-config nasm perl libfontconfig-dev li
 点击右上角的服务器名称或地址，可以查看连接状态、切换快速连接使用的服务器，或选择「管理服务器…」进入「设置 → 连接与服务器」。在这里填写 `host:port` 和证书 SHA-256 指纹。未指定地址时默认 `127.0.0.1:4433`。`AIRHAND_SERVER` 和 `AIRHAND_SERVER_FP` 在编译时提供初始值，运行时设置则只覆盖本次启动的控制端。未设置指纹时首次连接会记住证书，请先独立核实指纹。
 
 - **快速连接** 输入 6 位控制码，选择连接方式，点「连接」或按回车。每个会话在主窗口中单独打开一个标签。点「主页」回到原页面，点「＋」聚焦快速连接。点标签上的 × 只断开该会话。
-- **窗口与外观**：拖动标题栏空白处移动窗口，点 Airhand 旁的按钮收起或展开侧栏。主窗口和配对窗口使用系统毛玻璃效果，实际效果取决于系统的透明度设置。在「设置 → 通用」可切换界面语言和明暗主题，或开启「减少动态效果」。
+- **窗口与外观**：拖动标题栏空白处移动窗口，点 Airhand 旁的按钮收起或展开侧栏。主窗口和配对窗口默认使用系统毛玻璃效果，透明度取决于系统设置。为避免拖动卡顿，Windows 10 和 Windows 11 21H2 改用跟随明暗主题的不透明渐变背景。在「设置 → 通用」可切换界面语言和明暗主题，或开启「减少动态效果」。
 - **我的设备**：左侧选设备，右侧直接打开远程控制、仅观看、终端、远程应用或扩展屏。设备偏好按「服务器 + 控制码」保存，画面、输入、防窥、对方扬声器、选路、本机声音、扩展屏尺寸与位置分别设置。分辨率上限不会改变扩展屏物理尺寸。设备操作不覆盖临时连接的草稿。
 - **画面设置**：新连接默认 **RIV**，手动偏好优先。在「画面 → 高级参数」也可选择 AV1、HEVC、H.264 或 AV1 真彩（4:4:4）。`airhand-link` 根据被控端的编码能力和本机解码能力协商，不支持所选格式时回退到 H.264。RIV 的视频层单独协商，必要时可退到纯无损桌面。连接后点工具栏的「画质」调整本次会话的画质和本地缩放。
 - **多屏**：在「显示器」选择单屏或拼接显示。拼接时可在「在单独窗口查看」下打开其中一路，与会话窗口共用同一连接。
-- **会话**：F11 切换全屏。点击屏幕编号轮换单屏；「拼接」按远端显示器的真实位置和大小组合，最多四路，受对方上限约束。重叠显示器横向排列。工具栏中的帧率来自会话统计，Windows 上「GPU 直显 / 内存帧」表示第 0 路最后成功呈现的实际路径。远程终端使用 `Ctrl+Shift+V` / `Cmd+V` 粘贴。
-- **剪贴板** 在「更多 → 同步剪贴板」开关自动同步，同一标签重连时保留选择。默认由当前可控制的远程桌面同步文字、图片和文件。切回主页、切换会话、改为仅观看或断线时，原标签停止同步。macOS 支持 Finder 文件复制粘贴，Linux 文件传输需要 FUSE。「更多 → 单次粘贴」只把本机剪贴板里的文字输入到远端。
-- **鼠标**：默认「自动」，点击画面后才允许按需锁定。「桌面」始终使用本地指针，不锁定；「游戏」锁定鼠标，由对方显示光标。按 Esc 或切换窗口即释放，切回不会自行锁定。详见[鼠标](../docs/usage.zh-CN.md#鼠标)。
-- **键盘**：在工具栏的「键盘 → 自定义快捷键与映射」中添加全局或单设备规则。触发键留空即可创建纯按钮，最多固定两项到宽屏横向工具栏。映射保存在控制端 `preferences/keymaps.json`，不会随设备 JSON 导入。Windows 端在可操作桌面获得焦点时自动转发 Win+R、Alt+Tab 等系统快捷键。按 Esc 暂停系统快捷键转发，再点画面恢复。窗口失焦时自动松开按键、解除鼠标锁定并停止手柄转发。
-- **[终端](../docs/usage.zh-CN.md#远程终端)**：字号可调。断开保留程序；选择「结束终端」并确认才会终止程序。退出后可以在原窗口新建终端。
+- **会话**：在「设置 → 会话」选择连接后全屏、剪贴板同步、系统快捷键（Windows）和鼠标模式。「我的设备 → 控制与隐私」可以单独设置或恢复跟随全局。用工具栏切换全屏，未接管键盘时也可按 F11。点击屏幕编号轮换单屏；「拼接」按远端显示器的真实位置和大小组合，最多四路，受对方上限约束。重叠显示器横向排列。工具栏中的帧率来自会话统计，Windows 上「GPU 直显 / 内存帧」表示第 0 路最后成功呈现的实际路径。远程终端使用 `Ctrl+Shift+V` / `Cmd+V` 粘贴。
+- **剪贴板**：「更多 → 单次粘贴」只把本机剪贴板里的文字输入到远端，不改变同步开关。新远控窗口取得控制权限和画面后默认同步新复制的文字、图片和文件。在「更多 → 同步剪贴板」直接开关，同一窗口重连保留选择。切到资源管理器等其他应用时仍会同步，文件在粘贴时按需传输；Linux 需 FUSE，macOS 在工具栏选择「接收文件到…」。切到另一 Airhand 窗口、改为仅观看或断线时停止同步。
+- **鼠标**：默认「自动」，点击画面后才允许按需锁定。「桌面」始终使用本地指针，不锁定；「游戏」锁定鼠标，由对方显示光标。详见[鼠标](../docs/usage.zh-CN.md#鼠标)。
+- **键盘**：在工具栏的「键盘 → 自定义快捷键与映射」中添加全局或单设备规则。触发键留空即可创建纯按钮，最多固定两项到宽屏横向工具栏。映射保存在控制端 `preferences/keymaps.json`，不会随设备 JSON 导入。Windows 接管时按物理键位转发，包括 Win、Esc、F11 和小键盘。
+- **暂停接管**：单独按住 `Ctrl+Alt+Shift` 0.8 秒暂停当前的键盘接管和鼠标锁定，不退出游戏模式或全屏，不停止手柄。左键点击画面恢复，这次点击不发往远端。窗口失焦时自动松开按键、解除鼠标锁定并停止手柄转发。
+- **[终端](../docs/usage.zh-CN.md#远程终端)**：点「＋ 新建终端」在同一窗口打开最多 8 个标签，双击标签改名，Ctrl+Tab 切换。断开会保留全部程序；「结束终端」只停止当前标签中的程序。在「共享本机 → 本机终端」可只读查看和管理其他设备在本机打开的终端。
 - **声音**：点击工具栏的扬声器切换本机播放。远控时，若对方支持，可在「更多 → 外设与输出」中单独开启「静音对方扬声器」。
 - **[Airhand Screen → OBS](../docs/usage.zh-CN.md#airhand-screen-输出到-obs)**：Windows / Linux 原生控制端可在「更多 → 外设与输出」中手动开启，再在本机 OBS 中选择 **Airhand Screen** 视频采集设备。仅输出第 0 路画面，不合并多屏。需在控制端安装 USB/IP 驱动，使用时可能从 GPU 回读画面。
 - **外设转发**：只在可交互的会话中手动开启。手柄最多四个，分别用 XInput、GameController 和 SDL2 采集。默认麦克风通过 Opus 转发；Windows 摄像头仅在对方实际使用虚拟摄像头时打开本机第一台摄像头（720p JPEG）。对方需要相应驱动和权限。窗口失去激活或收起工具时停止外设转发。仅观看不发送键鼠、剪贴板和外设数据。
@@ -98,8 +99,8 @@ Windows 的[设置 → 组件](../docs/usage.zh-CN.md#本机组件)按需管理 
 **GPU 零拷贝在这里特指解码图像不经过 CPU 读回、RGBA 转换和重新上传**，不是指省掉网络包拷贝、GPU 色彩转换或桌面合成。
 
 - Windows：Media Foundation 的 DXVA 纹理和 D3D11 翻转交换链共享设备。呈现线程保留样本租约，按纹理数组切片、裁切和色彩空间直接 `VideoProcessorBlt` 到后缓冲。RIV 的无损底图由 CPU 解码，更新时上传；视频窗口复用缓存的底图，在 GPU 合成。`AIRHAND_VIDEO_READBACK=1` 可强制使用 CPU 可读帧排障，不等于关闭硬件解码。
-- macOS：VideoToolbox 保留 NV12 `CVPixelBuffer`，用 `CVMetalTextureCache` 直接采样两平面。初始布局、窗口式 RIV 合成或 Metal 不可用时可走内存路径。
-- Linux：GStreamer 优先硬件解码（包括可用的 VA-API 插件）。原生 X11 上可用 GLMemory 的硬件解码器可走 `glcolorconvert` 和嵌入式 GL 视频表面；Wayland、无 GL 互操作、裁切不兼容等情况走 GPUI 内存帧。硬件解码不等同于 GPU 直显。
+- macOS：VideoToolbox 保留 NV12 `CVPixelBuffer`，用 `CVMetalTextureCache` 直接采样两平面。Metal 缓存 RIV 的无损底图，在同一次绘制中叠加视频窗口。只要没有漏掉底图更新，就只上传变化区域。初始布局或 Metal 不可用时可走内存路径。
+- Linux：GStreamer 优先硬件解码。原生 X11 上支持 GLMemory 时可走 `glcolorconvert` 和嵌入式 GL 视频表面。原生 Wayland 下，适应窗口的单屏远控或观看优先用 GPUI 下方的独立视频子表面。解码器和合成器都支持线性 NV12 时尝试 DMA-BUF；普通内存帧通过共享内存提交。硬件解码不等同于 GPU 直显。不支持时回退到 GPUI 图像，可设 `AIRHAND_VIDEO_READBACK=1` 强制使用回退路径。
 - H.264 可回退 OpenH264；AV1 Main 可回退 libaom，AV1 High 使用 libaom 软件解码。软件解码和 RIV 的无损桌面不是 GPU 零拷贝路径。性能数据及复现方法见 [Windows 播放基准](../docs/native-playback.md)。
 
 Windows 默认使用 GPUI Fast 的 DirectComposition 图层，在视频上方绘制工具栏和选择面板。圆角、描边和阴影由同一透明图层合成；不支持 DirectComposition 时回退到窗口裁切。磨砂效果只对浮层覆盖的区域做限频取色，不读取整帧或本机桌面。拖动期间复用已有纹理，松手后按新位置重新取色，不改变视频布局。
@@ -107,6 +108,8 @@ Windows 默认使用 GPUI Fast 的 DirectComposition 图层，在视频上方绘
 桌面支持中英文、跟随系统/明暗主题、减少动态效果与工具栏偏好。网页仍使用 React / WebCodecs，手机仍使用 Compose / SwiftUI。Linux 的 `patches/notify-rust` 只实现 GPUI 所需的桌面通知接口，走已有的 GIO 会话总线；托盘另用 StatusNotifierItem。
 
 点击工具栏的帧率 / 延迟区域查看「网络与性能」：最近 30 秒 RTT、抖动、媒体接收速率、受损帧比例和路径探测结果。展开「帧统计与对时」可按流查看平均 / P95，区分收帧、实际原生提交、GPUI 交付、GL 入队和丢弃。跨机器采集时间用已校准的 Pong 估计，不是物理显示延迟；离线、缺少采集时间或时钟不可信时显示 `—`。仅需本地日志时可设置 `RUST_LOG=airhand_performance=debug`；逐帧诊断另需 `AIRHAND_FRAME_TRACE=1` 和 `RUST_LOG=airhand_frames=info`，不发送遥测。
+
+排查帧率时，可按 `stream` 和 `seq` 对照被控端的 `host frame` 与控制端的 `present`。被控端的 `frame_seq` 是采集槽序号，跳号表示取了更新的画面。`window_us` 是编码前等待发送窗口及取帧的耗时，`encode_us` 是编码耗时，`handoff_us` 包括编码后等待发送空间、打包和入队，不代表网络传输时间。`host frame without packet` 表示没有生成数据包，例如 RIV 判定画面不变。
 
 ## 验证
 
@@ -117,6 +120,12 @@ cargo test --locked --manifest-path desktop/Cargo.toml --workspace --exclude air
 cargo test --locked --manifest-path desktop/Cargo.toml -p airhand-host --lib
 cargo test --locked --manifest-path desktop/Cargo.toml -p airhand-updater --features runtime
 cargo test --locked -p airhand-terminal -p airhand-mobile
+```
+
+macOS 上可用以下命令测试 RIV 硬编。基准以 60 Hz 提供合成 NV12 画面，编码跟不上时只取最新帧，分别报告全屏、带黑边视频、视频窗口和窗口旁同时编辑时的出帧率、单帧耗时 P50 / P95。需要 Metal 和 HEVC 硬编，不读取真实桌面，不计采集、网络和播放时间。实际会话中 60 fps 是上限，静止画面不重复发帧。
+
+```sh
+cargo test --locked --profile perf --manifest-path desktop/Cargo.toml -p airhand-host --lib mac_riv_motion_bench -- --ignored --nocapture --test-threads=1
 ```
 
 启动独立的本机测试中转后，在仓库根目录运行共享的模拟被控端，无需采集真实桌面：
@@ -147,17 +156,18 @@ Portable builds default to controller-only. Use `airhand --host` for foreground 
 
 Open **Settings → Storage & data** for [paths and backups](../docs/storage.md#desktop). Keep your controller profile when reinstalling. To keep this computer's host code and pairings, follow the [uninstall instructions](../docs/usage.md#uninstalling). Device JSON includes device preferences, private codes and relay addresses in plain text, **not** keys, pairing credentials, reconnect tokens or trust records. Imported devices may need pairing again.
 
-Open sessions can still save device details when the main window is closed. Use **Displays** to select a monitor or stitch up to four. While stitched, **View in separate window** opens one of those streams in a window sharing the same session.
+Open sessions can still save device details when the main window is closed. Set defaults for fullscreen, clipboard sync, system shortcut capture (Windows) and mouse mode in **Settings → Sessions**. Override individual choices under **My devices → Controls**. Use **Displays** to select a monitor or stitch up to four. While stitched, **View in separate window** opens one of those streams in a window sharing the same session.
 
 `airhand-link` handles desktop connection policy and codec negotiation. **RIV is the default** unless you chose a different format. Click **Quality** to request AV1 Main/High, HEVC or H.264 for the current session. Unsupported choices fall back to H.264. RIV negotiates its video layer separately and can run lossless-only.
 
-- **Mouse** defaults to **Auto**. Click the picture before automatic locking is allowed. **Desktop** keeps the local pointer and never locks. **Game** locks the mouse and lets the host draw its cursor. Esc or focus loss releases capture. See [Mouse](../docs/usage.md#mouse).
-- **Keys → Custom shortcuts & mappings** supports global and per-device shortcuts in `preferences/keymaps.json`. Leave the trigger blank for a button only. Windows forwards selected system shortcuts such as Win+R and Alt+Tab to the focused interactive desktop or display window. Esc pauses system shortcut forwarding; click the picture to resume. Losing focus releases held keys, unlocks the mouse and stops gamepad forwarding.
-- **Clipboard**: **More → Paste once** types local clipboard text into the remote app without changing the sync setting. **More → Sync clipboard** is on by default in new control tabs and remembers your choice on reconnect. Only the active control tab synchronizes the clipboard.
+- **Mouse** defaults to **Auto**. Click the picture before automatic locking is allowed. **Desktop** keeps the local pointer and never locks. **Game** locks the mouse and lets the host draw its cursor. See [Mouse](../docs/usage.md#mouse).
+- **Keys → Custom shortcuts & mappings** supports global and per-device shortcuts in `preferences/keymaps.json`. Leave the trigger blank for a button only. Windows capture forwards physical keys including Win, Esc, F11 and the keypad.
+- **Pause capture**: hold `Ctrl+Alt+Shift` alone for 0.8 seconds to pause active keyboard capture and mouse lock without leaving Game mode, exiting fullscreen or stopping gamepad forwarding. Left-click the picture to resume; that click stays local. Losing focus releases held keys, unlocks the mouse and stops gamepad forwarding.
+- **Clipboard**: **More → Paste once** types local clipboard text into the remote app without changing the sync setting. **More → Sync clipboard** is on by default in new control windows and remembers your choice on reconnect.
 - Click the FPS / latency area for **Network & performance**, including a 30-second RTT history, media rate, probe results and expandable frame details.
 - **Gamepads**: explicitly forward up to four pads using XInput, GameController or SDL2 from the active desktop session.
-- **[Terminal](../docs/usage.md#remote-terminal)**: adjust the font size, disconnect to leave programs running, or confirm **End terminal** to stop them. Start another shell in the same window after exit.
+- **[Terminal](../docs/usage.md#remote-terminal)**: use **+ New terminal** for up to eight tabs per window. Double-click to rename a tab; Ctrl+Tab switches tabs. Disconnect keeps all programs running; **End terminal** stops only the current shell. Manage incoming terminals and view their output under **Share this device → Local terminals**.
 - **Sound**: click the toolbar speaker to toggle local playback. When controlling a supported host, use **More → Devices & output → Mute host speakers** to silence its speakers independently.
 - **[Airhand Screen → OBS](../docs/usage.md#airhand-screen-for-obs)**: on a Windows or Linux controller, enable this manually under **More → Devices & output**, then select **Airhand Screen** in local OBS. Only stream 0 is exposed via local USB/IP. A driver is required and the output may cause GPU readback while in use.
 
-Hardware surfaces can bypass CPU readback on Windows (DXVA → D3D11), macOS (VideoToolbox → Metal) and compatible X11 GLMemory setups. Software decoding, Wayland, unsupported drivers and lossless RIV desktop pixels still use CPU memory. See the [Windows A/B measurements](../docs/native-playback.md). Windows also supports XInput, microphone and webcam forwarding. Validate Apple and Linux GPU backends on target hardware before deployment.
+Hardware surfaces can bypass CPU readback on Windows (DXVA → D3D11), macOS (VideoToolbox → Metal), compatible X11 GLMemory setups and Wayland with linear NV12 DMA-BUF. On native Wayland a fitted single desktop uses a subsurface below the GPUI controls; memory frames can use shared memory without a per-frame GPUI texture upload. Use `AIRHAND_VIDEO_READBACK=1` to force GPUI images on Wayland. See the [playback measurements](../docs/native-playback.md). Windows also supports XInput, microphone and webcam forwarding. Validate Apple and Linux GPU backends on target hardware before deployment.

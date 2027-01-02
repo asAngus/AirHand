@@ -333,6 +333,42 @@ fn playback_is_stored_only_on_devices() {
 }
 
 #[test]
+fn rc_shortcuts_migrate_once_without_reviving_a_cleared_override() {
+    use serde_json::json;
+    let dir = TempDir::new().unwrap();
+    let mut p = open(&dir);
+    p.save_devices(vec![device("123456")]).unwrap();
+    let mut old = serde_json::to_value(p.store.snapshot().unwrap()).unwrap();
+    let decode =
+        |value: &serde_json::Value| storage::State::decode(&serde_json::to_vec(value).unwrap());
+    assert_eq!(decode(&old).unwrap().devices[0].session.shortcuts, None);
+    for (legacy, expected) in [
+        ("always", ShortcutMode::Focused),
+        ("off", ShortcutMode::Off),
+    ] {
+        old["devices"][0]["systemKeys"] = json!(legacy);
+        let state = decode(&old).unwrap();
+        assert_eq!(state.devices[0].session.shortcuts, Some(expected));
+        assert!(state.devices[0].system_keys.is_none());
+        let saved = serde_json::to_value(&state).unwrap();
+        assert!(saved["devices"][0].get("systemKeys").is_none());
+        assert_eq!(decode(&saved).unwrap().devices, state.devices);
+    }
+    old["devices"][0]["systemKeys"] = json!("always");
+    old["devices"][0]["session"] = json!({"shortcuts": "off", "clipboardSync": false});
+    let mut state = decode(&old).unwrap();
+    let device = &mut state.devices[0];
+    assert_eq!(device.session.shortcuts, Some(ShortcutMode::Off));
+    assert_eq!(device.session.clipboard_sync, Some(false));
+    assert!(device.system_keys.is_none());
+    device.session.shortcuts = None;
+    let again = decode(&serde_json::to_value(&state).unwrap()).unwrap();
+    assert_eq!(again.devices[0].session.shortcuts, None);
+    old["devices"][0]["systemKeys"] = json!("unrecognized");
+    assert!(decode(&old).is_err());
+}
+
+#[test]
 fn profile_requires_the_current_schema_and_rejects_duplicate_certificates() {
     use serde_json::json;
 
@@ -349,6 +385,9 @@ fn profile_requires_the_current_schema_and_rejects_duplicate_certificates() {
         ("version", json!(storage::VERSION - 1)),
         ("version", json!(storage::VERSION + 1)),
         ("unexpected", json!(false)),
+        ("session_defaults", json!({"shortcuts": "always"})),
+        ("session_defaults", json!({"clipboardSync": "true"})),
+        ("session_defaults", json!({"unknown": 1})),
         ("server", json!("relay:4433")),
         ("fingerprint", json!("ab".repeat(32))),
         ("selected", json!("")),

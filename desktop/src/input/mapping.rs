@@ -15,6 +15,87 @@ const MODS: [(u8, &str, &str); 4] = [
     (SHIFT, "Shift", "ShiftLeft"),
     (META, "Win", "MetaLeft"),
 ];
+// Rules name modifier families. Keep the actual sides until comparing a
+// trigger, so even an unrelated custom rule cannot turn right Ctrl into left.
+const SIDES: [(u8, &str); 8] = [
+    (CTRL, "ControlLeft"),
+    (ALT, "AltLeft"),
+    (SHIFT, "ShiftLeft"),
+    (META, "MetaLeft"),
+    (CTRL << 4, "ControlRight"),
+    (ALT << 4, "AltRight"),
+    (SHIFT << 4, "ShiftRight"),
+    (META << 4, "MetaRight"),
+];
+
+// Windows' foreground capture owns the physical stream. Observe the mapped
+// edges, including right modifiers and key-up events in later UI batches.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct CapturedPaste {
+    modifiers: u8,
+    // A V held across repeat events belongs to whoever accepted its first down.
+    consumed_v: Option<bool>,
+}
+
+#[cfg(any(windows, test))]
+impl CapturedPaste {
+    fn mask(&self) -> u8 {
+        (self.modifiers & 0x0f) | (self.modifiers >> 4)
+    }
+
+    pub(crate) fn filter(
+        &mut self,
+        events: &mut Vec<InputEvent>,
+        mac: bool,
+        mut press: impl FnMut(Option<&str>) -> bool,
+    ) {
+        events.retain(|ev| {
+            let InputEvent::Key { code, down, .. } = ev else {
+                return true;
+            };
+            if let Some(&(bit, _)) = SIDES.iter().find(|(_, name)| *name == code) {
+                if *down {
+                    self.modifiers |= bit;
+                } else {
+                    self.modifiers &= !bit;
+                }
+                return true;
+            }
+            if code == "KeyV"
+                && let Some(consumed) = self.consumed_v
+            {
+                if !down {
+                    self.consumed_v = None;
+                }
+                return !consumed;
+            }
+            if !down {
+                return true;
+            }
+            let clipboard = self.mask() == if mac { META } else { CTRL };
+            let consumed = press(clipboard.then_some(code.as_str()));
+            if code == "KeyV" {
+                self.consumed_v = Some(consumed);
+                return !consumed;
+            }
+            true
+        });
+    }
+
+    // Do not release a modifier the user still holds or synthesize a
+    // different shortcut if they pressed another modifier during transfer.
+    pub(crate) fn paste_keys(&self, mac: bool) -> Option<Vec<InputEvent>> {
+        match self.mask() {
+            0 => Some(chord(&[
+                if mac { "MetaLeft" } else { "ControlLeft" },
+                "KeyV",
+            ])),
+            mask if mask == if mac { META } else { CTRL } => Some(chord(&["KeyV"])),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(into = "String")]
@@ -107,17 +188,7 @@ impl Chord {
 
     pub fn allowed_source(&self) -> bool {
         let Some(key) = self.key else { return false };
-        if matches!(key, "Escape" | "F11")
-            || (key == "Delete" && self.mods & (CTRL | ALT) == CTRL | ALT)
-            || (key == "KeyL" && self.mods & META != 0)
-        {
-            return false;
-        }
-        // Only the existing, narrowly scoped Windows shortcut filter can
-        // deliver a Win chord. Never silently widen its allowlist.
-        !cfg!(windows)
-            || self.mods & META == 0
-            || self.mods == META && matches!(key, "KeyD" | "KeyE" | "KeyR" | "Tab")
+        !(key == "Delete" && self.mods & (CTRL | ALT) == CTRL | ALT)
     }
 
     pub fn events(&self) -> Vec<InputEvent> {
@@ -286,12 +357,12 @@ impl Translator {
                 wanted |= target.mods;
             }
         }
-        for (bit, _, code) in MODS.into_iter().rev() {
+        for (bit, code) in SIDES.into_iter().rev() {
             if self.sent & !wanted & bit != 0 {
                 out.push(edge(code, false));
             }
         }
-        for (bit, _, code) in MODS {
+        for (bit, code) in SIDES {
             if wanted & !self.sent & bit != 0 {
                 out.push(edge(code, true));
             }
@@ -300,7 +371,7 @@ impl Translator {
     }
 
     fn update_modifier(&mut self, code: &str, down: bool) -> bool {
-        let Some(&(bit, _, _)) = MODS.iter().find(|(_, _, name)| *name == code) else {
+        let Some(&(bit, _)) = SIDES.iter().find(|(_, name)| *name == code) else {
             return false;
         };
         if down {
@@ -372,11 +443,10 @@ impl Translator {
             } else {
                 // Match the local chord before Ctrl/Meta swap. Explicit
                 // targets are already host keys, never feed them back in.
-                let mods = if swap && matches!(self.physical & (CTRL | META), CTRL | META) {
-                    self.physical ^ (CTRL | META)
-                } else {
-                    self.physical
-                };
+                let mut mods = (self.physical & 0x0f) | (self.physical >> 4);
+                if swap && matches!(mods & (CTRL | META), CTRL | META) {
+                    mods ^= CTRL | META;
+                }
                 let target = bindings
                     .iter()
                     .find(|b| {
@@ -435,6 +505,84 @@ mod tests {
     }
 
     #[test]
+    fn captured_file_paste_owns_repeats_and_up_but_keeps_real_modifiers() {
+        for (mac, modifier) in [(false, "ControlRight"), (true, "MetaLeft")] {
+            let mut capture = CapturedPaste::default();
+            let mut events = vec![edge(modifier, true), edge("KeyV", true)];
+            capture.filter(&mut events, mac, |key| key == Some("KeyV"));
+            assert_eq!(events, [edge(modifier, true)]);
+            assert_eq!(capture.paste_keys(mac).unwrap(), chord(&["KeyV"]));
+            let mut more = vec![
+                edge("KeyV", true),
+                edge(modifier, false),
+                edge("KeyV", false),
+            ];
+            capture.filter(&mut more, mac, |_| {
+                panic!("repeat must not start a second paste")
+            });
+            assert_eq!(more, [edge(modifier, false)]);
+            assert_eq!(
+                capture.paste_keys(mac).unwrap(),
+                chord(&[if mac { "MetaLeft" } else { "ControlLeft" }, "KeyV"])
+            );
+        }
+    }
+
+    #[test]
+    fn captured_text_and_non_paste_chords_stay_native() {
+        let mut capture = CapturedPaste::default();
+        for codes in [
+            &["ControlLeft", "KeyV"][..],
+            &["ControlLeft", "ShiftRight", "KeyV"],
+            &["MetaLeft", "KeyV"],
+            &["ControlRight", "KeyC"],
+        ] {
+            let mut events = chord(codes);
+            let original = events.clone();
+            capture.filter(&mut events, false, |key| {
+                if key == Some("KeyV") {
+                    assert_eq!(codes, ["ControlLeft", "KeyV"]);
+                }
+                false
+            });
+            assert_eq!(events, original);
+        }
+        capture.filter(
+            &mut vec![edge("ShiftLeft", true)],
+            false,
+            |_| unreachable!(),
+        );
+        assert!(capture.paste_keys(false).is_none());
+    }
+
+    #[test]
+    fn captured_paste_follows_the_mapped_target_instead_of_the_physical_letter() {
+        let mut capture = CapturedPaste::default();
+        let mut translator = Translator::default();
+        let bindings = [rule("Ctrl+J", "Win+V")];
+        let mut events = Vec::new();
+        for ev in chord(&["ControlLeft", "KeyJ"]) {
+            events.extend(translator.translate(vec![ev], keys(&bindings), false));
+        }
+        let mut handled = 0;
+        capture.filter(&mut events, true, |key| {
+            assert_eq!(key, Some("KeyV"));
+            handled += 1;
+            true
+        });
+        assert_eq!(handled, 1);
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, InputEvent::Key { code, .. } if code == "KeyV"))
+        );
+        assert_eq!(
+            capture.paste_keys(true).unwrap(),
+            chord(&["MetaLeft", "KeyV"])
+        );
+    }
+
+    #[test]
     fn editable_chords_round_trip_with_canonical_physical_codes() {
         for (text, label) in [
             (" Control + shift + escape ", "Ctrl+Shift+Esc"),
@@ -462,13 +610,54 @@ mod tests {
         for bad in ["", "Ctrl++C", "Ctrl+", "A+B", "Ctrl+Control+A", "unknown"] {
             assert_eq!(Chord::parse(bad), None);
         }
-        for reserved in ["Esc", "Ctrl+Alt+Del", "F11", "Win+L", "Alt"] {
+        for reserved in ["Ctrl+Alt+Del", "Alt"] {
             assert!(!Chord::parse(reserved).unwrap().allowed_source());
+        }
+        for available in ["Esc", "F11", "Win+G", "Win+Shift+S"] {
+            assert!(Chord::parse(available).unwrap().allowed_source());
         }
         assert_eq!(
             Chord::capture(&Keystroke::parse("ctrl-shift-k").unwrap()),
             Chord::parse("Ctrl+Shift+K")
         );
+    }
+
+    #[test]
+    fn recorded_navigation_and_modified_function_keys_can_trigger_mappings() {
+        for (name, label) in [
+            ("tab", "Tab"),
+            ("shift-tab", "Shift+Tab"),
+            ("ctrl-tab", "Ctrl+Tab"),
+            ("ctrl-shift-tab", "Ctrl+Shift+Tab"),
+            ("ctrl-c", "Ctrl+C"),
+            #[cfg(target_os = "macos")]
+            ("cmd-c", "Win+C"),
+            ("shift-f10", "Shift+F10"),
+            ("ctrl-shift-i", "Ctrl+Shift+I"),
+            #[cfg(target_os = "macos")]
+            ("cmd-alt-i", "Alt+Win+I"),
+            ("ctrl-f11", "Ctrl+F11"),
+        ] {
+            let mut key = Keystroke::parse(name).unwrap();
+            let captured = Chord::capture(&key).unwrap();
+            assert_eq!(captured.label(), label);
+            let bindings = [rule(label, "F8")];
+            bindings[0].validate(&[], None).unwrap();
+            let mut keyboard = Keyboard::default();
+            let options = keys(&bindings);
+            assert_eq!(
+                keyboard.key_event(&key, true, false, options),
+                [edge("F8", true)],
+                "{name}"
+            );
+            key.modifiers = Modifiers::none();
+            assert_eq!(
+                keyboard.key_event(&key, false, false, options),
+                [edge("F8", false)],
+                "{name}"
+            );
+            assert!(!keyboard.pressed());
+        }
     }
 
     #[test]

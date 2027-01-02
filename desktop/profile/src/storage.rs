@@ -40,6 +40,8 @@ pub(super) struct State {
     #[serde(default, rename = "sound", skip_serializing)]
     _discarded_sound: bool,
     pub route: RoutePolicy,
+    #[serde(default, skip_serializing_if = "crate::SessionDefaults::is_default")]
+    pub session_defaults: crate::SessionDefaults,
     #[serde(deserialize_with = "read_trust")]
     pub remembered: BTreeMap<String, [u8; 32]>,
     pub key: [u8; 32],
@@ -94,6 +96,7 @@ impl State {
             relays: vec![seed],
             _discarded_sound: false,
             route: RoutePolicy::Auto,
+            session_defaults: Default::default(),
             remembered,
             key: *Identity::generate().private(),
             devices: Vec::new(),
@@ -109,8 +112,11 @@ impl State {
 
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
         // Don't include parser diagnostics containing credentials in UI errors.
-        let state: State =
+        let mut state: State =
             serde_json::from_slice(bytes).map_err(|_| anyhow!("invalid desktop profile"))?;
+        for device in &mut state.devices {
+            device.migrate_system_keys()?;
+        }
         state.validate()?;
         Ok(state)
     }

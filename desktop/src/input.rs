@@ -5,48 +5,29 @@ use gpui_kit::{
     ScrollDelta,
 };
 
-// GPUI's Root binds Tab before key_down listeners run. Mask only its focus
-// traversal while the remote keyboard owns focus, preserving the original
-// key, repeat flags, mappings and key-up path for both kinds of window.
-pub const REMOTE_CONTEXT: &str = "AirhandRemoteKeyboard";
-
-pub fn remote_key_bindings() -> [KeyBinding; 2] {
-    ["tab", "shift-tab"].map(|key| KeyBinding::new(key, NoAction {}, Some(REMOTE_CONTEXT)))
-}
-
-pub mod mapping;
-#[cfg(windows)]
-mod shortcuts;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
-#[path = "input/mac_shortcuts.rs"]
+pub(crate) mod macos;
+pub mod mapping;
 mod shortcuts;
+#[cfg(windows)]
+mod windows;
 
-#[cfg(any(windows, target_os = "macos", test))]
-pub fn forward_system_keys(mode: Option<&str>, fullscreen: bool) -> bool {
-    match mode {
-        Some("always") => true,
-        Some("off") => false,
-        _ => fullscreen,
-    }
-}
+pub(crate) const KEY_CONTEXT: &str = "RemoteInput";
 
-#[cfg(any(windows, target_os = "macos"))]
-pub fn system_key_modes() -> [(Option<&'static str>, &'static str); 3] {
-    use crate::ui::tr;
-    [
-        (None, tr("仅全屏", "Fullscreen")),
-        (Some("always"), tr("始终传递", "Always")),
-        (Some("off"), tr("不传递", "Never")),
-    ]
-}
-
-#[test]
-fn system_shortcut_policy_respects_window_mode() {
-    for fullscreen in [true, false] {
-        assert_eq!(forward_system_keys(None, fullscreen), fullscreen);
-        assert!(forward_system_keys(Some("always"), fullscreen));
-        assert!(!forward_system_keys(Some("off"), fullscreen));
-    }
+// GPUI resolves actions before even capture_key_down. Only the focused picture,
+// live terminal or shortcut recorder needs the original key (including repeat)
+// instead of Root's focus/copy actions and the component menu and inspector.
+pub(crate) fn bindings() -> impl Iterator<Item = KeyBinding> {
+    let (copy, inspector) = if cfg!(target_os = "macos") {
+        ("cmd-c", "cmd-alt-i")
+    } else {
+        ("ctrl-c", "ctrl-shift-i")
+    };
+    ["tab", "shift-tab", copy, "shift-f10", inspector]
+        .into_iter()
+        .map(|key| KeyBinding::new(key, NoAction, Some(KEY_CONTEXT)))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -59,9 +40,13 @@ pub struct KeyOptions<'a> {
 #[derive(Default)]
 pub struct Keyboard {
     mods: Modifiers,
+    ignored_mods: Modifiers,
+    hold: shortcuts::ReleaseHold,
     inferred_shift: bool,
     swap_for_chord: bool,
     translation: mapping::Translator,
+    #[cfg(any(windows, test))]
+    pub(crate) captured_paste: mapping::CapturedPaste,
     // When we needed key_char, remember the name in case key-up omits it.
     held: Vec<(&'static str, Option<String>)>,
     local: Vec<&'static str>,
@@ -69,20 +54,28 @@ pub struct Keyboard {
     // A terminal has no protocol key-up. Only repeat a press that actually
     // wrote to the PTY, not a local action whose shortcut has since changed.
     terminal_press: Option<(String, Modifiers)>,
-    #[cfg(any(windows, target_os = "macos"))]
     forwarding: shortcuts::Forwarding,
+    #[cfg(target_os = "linux")]
+    shortcut_display: linux::Display,
 }
 
 impl Keyboard {
     pub fn locked(&self) -> bool {
-        #[cfg(any(windows, target_os = "macos"))]
-        return matches!(self.forwarding, shortcuts::Forwarding::Active(_));
-        #[cfg(not(any(windows, target_os = "macos")))]
-        false
+        matches!(self.forwarding, shortcuts::Forwarding::Active(_))
     }
 
     pub fn pressed(&self) -> bool {
         self.mods.modified() || !self.held.is_empty()
+    }
+
+    pub fn fullscreen_shortcut(&self, key: &Keystroke, repeat: bool) -> bool {
+        !self.locked()
+            && !repeat
+            && !key.modifiers.modified()
+            && key.key.eq_ignore_ascii_case("f11")
+            // Releasing Ctrl before F11 can produce a bare, unflagged repeat.
+            // The remote press owns the key until its physical release.
+            && !self.held.iter().any(|(code, _)| *code == "F11")
     }
 
     // X11 can report repeated downs without is_held. Remember local actions
@@ -151,27 +144,33 @@ impl Keyboard {
         repeat: bool,
         options: KeyOptions,
     ) -> Vec<InputEvent> {
-        let mut events = self.raw_shortcuts(options);
-        if down && (repeat || self.locked()) {
+        #[cfg(windows)]
+        if self.locked() {
+            // Captured hardware has exactly one source. Never reconstruct a
+            // second, layout-dependent press from a legacy window message.
+            return self.shortcuts(options);
+        }
+        // A repeat after a local action, focus change or reset must not
+        // create a press. Match physical keys in case Shift changed.
+        if down && repeat {
             let mapped = physical(&key.key).or_else(|| fallback(key)).map(|k| k.0);
-            // A repeat after a local action, focus change or reset must not
-            // create a press. Match physical keys in case Shift changed.
-            if repeat && !self.held.iter().any(|(code, _)| Some(*code) == mapped) {
-                return self.translate(events, options);
-            }
-            // While locked, Win itself stays local. Don't reconstruct a
-            // secure chord through GPUI or the Ctrl/Win swap.
-            if cfg!(windows) && self.locked() && reserved(key.modifiers, mapped, options.swap) {
-                return self.translate(events, options);
+            if !self.held.iter().any(|(code, _)| Some(*code) == mapped) {
+                return Vec::new();
             }
         }
         let mut keys = self.key(key, down, options.swap);
+        // Pointer lock can be active without an OS keyboard grab. Observe
+        // the normal focused event stream too; check_release gates the timer.
+        self.hold.update(
+            self.mods,
+            !self.held.is_empty() || (down && keys.is_empty()),
+            std::time::Instant::now(),
+        );
         if !keys.is_empty() {
             self.caps_lock = options.caps_lock;
             annotate_caps(&mut keys, options.caps_lock);
-            events.extend(keys);
         }
-        self.translate(events, options)
+        self.translate(keys, options)
     }
 
     pub fn modifiers_changed(
@@ -179,20 +178,36 @@ impl Keyboard {
         mut mods: Modifiers,
         options: KeyOptions,
     ) -> Vec<InputEvent> {
-        let mut events = self.raw_shortcuts(options);
-        if cfg!(windows) && self.locked() {
+        #[cfg(windows)]
+        if self.locked() {
+            return self.shortcuts(options);
+        }
+        self.ignored_mods &= mods;
+        mods ^= self.ignored_mods;
+        // On Linux the compositor can consume Super+Left but still send
+        // GPUI both edges of Super. Forwarding that orphan tap opens the
+        // remote Start menu. Outside a confirmed grab, wait for an actual
+        // key event (which carries its own modifiers) before pressing it.
+        #[cfg(target_os = "linux")]
+        if !self.mods.platform && (!self.locked() || self.shortcut_pending()) {
             mods.platform = false;
         }
-        events.extend(self.modifiers(mods, options.swap));
-        if let (Some(old), Some(on)) = (self.caps_lock, options.caps_lock)
-            && old != on
-            && !self.held.iter().any(|(code, _)| *code == "CapsLock")
-        {
+        let mut events = self.modifiers(mods, options.swap);
+        let toggled = self
+            .caps_lock
+            .zip(options.caps_lock)
+            .is_some_and(|(old, on)| old != on);
+        if toggled && !self.held.iter().any(|(code, _)| *code == "CapsLock") {
             // Modifier-only notifications lack physical edges. Windows uses
             // the state on key-up, not the possibly pre-toggle value on down.
             events.extend([edge("CapsLock", true), edge("CapsLock", false)]);
         }
         self.caps_lock = options.caps_lock;
+        self.hold.update(
+            mods,
+            toggled || !self.held.is_empty(),
+            std::time::Instant::now(),
+        );
         annotate_caps(&mut events, options.caps_lock);
         self.translate(events, options)
     }
@@ -202,46 +217,20 @@ impl Keyboard {
             .translate(events, options, self.swap_for_chord)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn shortcuts(&mut self, options: KeyOptions) -> Vec<InputEvent> {
-        let events = self.raw_shortcuts(options);
-        self.translate(events, options)
-    }
-
-    fn raw_shortcuts(&mut self, options: KeyOptions) -> Vec<InputEvent> {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(windows)]
         if let shortcuts::Forwarding::Active(lock) = &self.forwarding {
-            let mut events = Vec::new();
-            // Flush before ordinary GPUI events too: a quick Alt-up must
-            // follow the intercepted Tab even if the wake hasn't run yet.
-            for shortcut in lock.take() {
-                events.extend(self.shortcut(shortcut.code, shortcut.mods, options));
-            }
-            return events;
+            return self.native_keys(lock.take(), options);
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(windows))]
         let _ = options;
         Vec::new()
     }
 
-    #[cfg(any(windows, target_os = "macos", test))]
-    fn shortcut(&mut self, code: &str, mods: Modifiers, options: KeyOptions) -> Vec<InputEvent> {
-        if self.held.iter().any(|(held, _)| *held == code) {
-            return Vec::new();
-        }
-        let before = self.mods;
-        let mut events = self.modifiers(mods, options.swap);
-        events.extend([edge(code, true), edge(code, false)]);
-        events.extend(self.modifiers(before, options.swap));
-        annotate_caps(&mut events, options.caps_lock);
-        events
-    }
-
     fn key(&mut self, key: &Keystroke, down: bool, swap: bool) -> Vec<InputEvent> {
         let mut mods = key.modifiers;
-        if cfg!(windows) && self.locked() {
-            mods.platform = false;
-        }
+        self.ignored_mods &= mods;
+        mods ^= self.ignored_mods;
         let modifier = match key.key.as_str() {
             "control" | "ctrl" => Some(&mut mods.control),
             "alt" | "option" => Some(&mut mods.alt),
@@ -329,16 +318,51 @@ impl Keyboard {
         events
     }
 
+    pub fn release_keys(&mut self) -> Vec<InputEvent> {
+        let swap = self.swap_for_chord;
+        let mut raw: Vec<_> = self
+            .held
+            .drain(..)
+            .rev()
+            .map(|(code, _)| edge(swap_code(code, swap), false))
+            .collect();
+        raw.extend(self.modifiers(Modifiers::none(), swap));
+        let events = self.translate(raw, KeyOptions::default());
+        self.reset();
+        events
+    }
+
+    fn reset(&mut self) {
+        // A display change also releases held keys. It is not a click or a
+        // focus change and must not undo the user's keyboard pause.
+        *self = Self {
+            #[cfg(target_os = "linux")]
+            shortcut_display: std::mem::take(&mut self.shortcut_display),
+            forwarding: match std::mem::take(&mut self.forwarding) {
+                s @ (shortcuts::Forwarding::Paused | shortcuts::Forwarding::Unavailable) => s,
+                _ => shortcuts::Forwarding::Ready,
+            },
+            ..Self::default()
+        };
+    }
+
     pub fn release(&mut self) -> Vec<InputEvent> {
-        *self = Self::default();
+        self.reset();
         vec![InputEvent::ReleaseAll]
     }
 }
 
-fn reserved(mods: Modifiers, code: Option<&str>, swap: bool) -> bool {
-    mods.platform
-        || mods.control && mods.alt && code == Some("Delete")
-        || swap && mods.control && code == Some("KeyL")
+fn swap_code(code: &'static str, swap: bool) -> &'static str {
+    if !swap {
+        return code;
+    }
+    match code {
+        "ControlLeft" => "MetaLeft",
+        "ControlRight" => "MetaRight",
+        "MetaLeft" => "ControlLeft",
+        "MetaRight" => "ControlRight",
+        _ => code,
+    }
 }
 
 fn fallback(key: &Keystroke) -> Option<(&'static str, bool)> {
@@ -515,36 +539,53 @@ mod tests {
     use gpui_kit::{point, px};
 
     #[test]
-    fn remote_focus_bypasses_tab_traversal_and_forwards_physical_edges() {
-        use gpui_kit::{KeyContext, Keymap, base::input::IndentInline};
+    fn only_remote_input_bypasses_root_and_global_actions() {
+        use gpui_kit::{KeyContext, Keymap, base::input};
 
-        // The Root actions are private. Model their bindings with a public
-        // action to test GPUI's actual context resolution before key_down.
+        // Kit's Tab actions are private. Model the same keys and context depths.
+        let (copy, inspector) = if cfg!(target_os = "macos") {
+            ("cmd-c", "cmd-alt-i")
+        } else {
+            ("ctrl-c", "ctrl-shift-i")
+        };
         let mut map = Keymap::new(vec![
-            KeyBinding::new("tab", IndentInline, Some("Root")),
-            KeyBinding::new("shift-tab", IndentInline, Some("Root")),
+            KeyBinding::new("tab", input::IndentInline, Some("Root")),
+            KeyBinding::new("shift-tab", input::OutdentInline, Some("Root")),
+            KeyBinding::new(copy, input::Copy, Some("Root")),
+            KeyBinding::new("shift-f10", input::Copy, None),
+            KeyBinding::new(inspector, input::Copy, None),
         ]);
-        map.add_bindings(remote_key_bindings());
-        let root = KeyContext::parse("Root").unwrap();
-        let remote = KeyContext::parse(REMOTE_CONTEXT).unwrap();
-        for name in ["tab", "shift-tab"] {
-            let key = Keystroke::parse(name).unwrap();
-            let input = std::slice::from_ref(&key);
-            assert_eq!(
-                map.bindings_for_input(input, std::slice::from_ref(&root))
-                    .0
-                    .len(),
-                1
-            );
-            let (bindings, pending) =
-                map.bindings_for_input(input, &[root.clone(), remote.clone()]);
-            assert!(bindings.is_empty() && !pending);
+        map.add_bindings(bindings());
+        let contexts = [
+            KeyContext::parse("Root").unwrap(),
+            KeyContext::parse(KEY_CONTEXT).unwrap(),
+        ];
+        for name in ["tab", "shift-tab", copy, "shift-f10", inspector] {
+            let key = [Keystroke::parse(name).unwrap()];
+            assert_eq!(map.bindings_for_input(&key, &contexts[..1]).0.len(), 1);
+            let (actions, pending) = map.bindings_for_input(&key, &contexts);
+            assert!(actions.is_empty() && !pending, "{name}");
+        }
+    }
 
+    #[test]
+    fn tab_chords_use_physical_edges_and_preserve_modifier_swap() {
+        for (name, swap, modifier) in [
+            ("tab", false, None),
+            ("shift-tab", false, Some("ShiftLeft")),
+            ("cmd-tab", false, Some("MetaLeft")),
+            ("cmd-tab", true, Some("ControlLeft")),
+            ("ctrl-tab", true, Some("MetaLeft")),
+        ] {
+            let key = Keystroke::parse(name).unwrap();
+            let options = KeyOptions {
+                swap,
+                ..Default::default()
+            };
             let mut keyboard = Keyboard::default();
-            let options = KeyOptions::default();
             let mut expected = Vec::new();
-            if key.modifiers.shift {
-                expected.push(edge("ShiftLeft", true));
+            if let Some(code) = modifier {
+                expected.push(edge(code, true));
             }
             expected.push(edge("Tab", true));
             assert_eq!(keyboard.key_event(&key, true, false, options), expected);
@@ -556,9 +597,42 @@ mod tests {
                 keyboard.key_event(&key, false, false, options),
                 [edge("Tab", false)]
             );
-            keyboard.modifiers_changed(Modifiers::none(), options);
+            let released = keyboard.modifiers_changed(Modifiers::none(), options);
+            assert_eq!(released, modifier.map(|code| edge(code, false)).as_slice());
             assert!(!keyboard.pressed());
         }
+    }
+
+    #[test]
+    fn only_a_fresh_unmodified_f11_toggles_fullscreen() {
+        let mut keyboard = Keyboard::default();
+        let options = KeyOptions::default();
+        let bare = Keystroke::parse("f11").unwrap();
+        assert!(keyboard.fullscreen_shortcut(&bare, false));
+        assert!(!keyboard.fullscreen_shortcut(&bare, true));
+        for name in [
+            "ctrl-f11",
+            "shift-f11",
+            "alt-f11",
+            "cmd-f11",
+            "ctrl-shift-f11",
+        ] {
+            let key = Keystroke::parse(name).unwrap();
+            assert!(!keyboard.fullscreen_shortcut(&key, false));
+        }
+        let ctrl = Keystroke::parse("ctrl-f11").unwrap();
+        assert_eq!(
+            keyboard.key_event(&ctrl, true, false, options),
+            [edge("ControlLeft", true), edge("F11", true)]
+        );
+        keyboard.modifiers_changed(Modifiers::none(), options);
+        assert!(!keyboard.fullscreen_shortcut(&bare, false));
+        assert_eq!(
+            keyboard.key_event(&bare, false, false, options),
+            [edge("F11", false)]
+        );
+        assert!(!keyboard.pressed());
+        assert!(keyboard.fullscreen_shortcut(&bare, false));
     }
 
     #[test]
@@ -570,6 +644,7 @@ mod tests {
             ("0", "Digit0"),
             (";", "Semicolon"),
             ("space", "Space"),
+            ("tab", "Tab"),
             ("left", "ArrowLeft"),
             ("pagedown", "PageDown"),
             ("backspace", "Backspace"),
@@ -823,35 +898,31 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_taps_preserve_held_modifiers_and_do_not_reconstruct_secure_chords() {
+    #[cfg(target_os = "linux")]
+    fn compositor_owned_shortcut_does_not_tap_remote_super() {
         let mut keyboard = Keyboard::default();
-        let alt = Modifiers::alt();
+        let options = KeyOptions::default();
         let win = Modifiers::command();
-        let ctrl = Modifiers::control();
-        assert!(reserved(ctrl | alt, Some("Delete"), false));
-        assert!(reserved(win, Some("KeyL"), false));
-        assert!(reserved(ctrl, Some("KeyL"), true));
-        assert!(!reserved(ctrl, Some("KeyL"), false));
-        keyboard.modifiers(alt, false);
+        let none = Modifiers::none();
+        assert!(keyboard.modifiers_changed(win, options).is_empty());
+        assert!(keyboard.modifiers_changed(none, options).is_empty());
+        // A complete chord actually delivered by the desktop still works.
+        let mut key = Keystroke::parse("left").unwrap();
+        key.modifiers = win;
+        assert!(keyboard.modifiers_changed(win, options).is_empty());
         assert_eq!(
-            keyboard.shortcut("Tab", alt, caps(true)),
-            [marked("Tab", true, true), edge("Tab", false)]
+            keyboard.key_event(&key, true, false, options),
+            [edge("MetaLeft", true), edge("ArrowLeft", true)]
         );
-        assert_eq!(keyboard.mods, alt);
-        keyboard.release();
-        let mut swap = caps(false);
-        swap.swap = true;
         assert_eq!(
-            keyboard.shortcut("KeyR", win, swap),
-            [
-                marked("ControlLeft", true, false),
-                marked("KeyR", true, false),
-                edge("KeyR", false),
-                edge("ControlLeft", false)
-            ]
+            keyboard.key_event(&key, false, false, options),
+            [edge("ArrowLeft", false)]
+        );
+        assert_eq!(
+            keyboard.modifiers_changed(none, options),
+            [edge("MetaLeft", false)]
         );
         assert!(!keyboard.pressed());
-        assert!(!keyboard.locked());
     }
 
     #[test]

@@ -31,7 +31,16 @@ impl Remote {
         let Some(media) = self.media.upgrade() else {
             return false;
         };
-        let surface = Surface::new(window);
+        let surface = Surface::new(
+            window,
+            stream == 0
+                && matches!(
+                    self.launch.mode,
+                    ConnectionMode::Control | ConnectionMode::Watch
+                )
+                && !self.stitch
+                && self.launch.device.view_style != Some(airhand_profile::ViewStyle::Native),
+        );
         if let Err(e) = media.start_decoder(stream, &surface, first_seq, self.settings.fps) {
             surface.retire(window);
             self.close_media(window);
@@ -143,6 +152,12 @@ impl Remote {
         let scale = window.scale_factor();
         let native = self.launch.device.view_style == Some(airhand_profile::ViewStyle::Native);
         let moved = self.pan_frame(viewport, window);
+        if let Some(surface) = &self.surfaces[0]
+            && surface.set_local_overlay(self.annotation.active())
+            && let Some(sid) = self.sid()
+        {
+            self.send(Command::Keyframe { sid, stream: 0 });
+        }
         let pictures = self.surfaces.each_ref().map(|surface| {
             let pic = surface.as_ref()?.picture.as_ref()?;
             Some([pic.width, pic.height])
@@ -173,6 +188,17 @@ impl Remote {
         let mut lost = Vec::new();
         for (i, surface) in self.surfaces.iter_mut().enumerate() {
             let Some(surface) = surface else { continue };
+            #[cfg(target_os = "linux")]
+            {
+                let rect = self.tiles[i]
+                    .filter(|_| !native && self.screens.shown.len() == 1)
+                    .map(|r| r.pixels(1.));
+                if surface.position_underlay(rect, cx) {
+                    self.tiles[i] = None;
+                    lost.push(i as u8);
+                    continue;
+                }
+            }
             let Some(rect) = self.tiles[i].filter(|r| r.intersection(viewport).is_some()) else {
                 surface.place(None, top);
                 continue;
@@ -209,10 +235,14 @@ impl Remote {
                 tr("正在等待画面…", "Waiting for video…")
             });
         }
+        // Above the picture, inside the clipped input plane and below the
+        // toolbar. On Windows this plane is deferred over DirectComposition.
+        el = el.children(self.annotation_preview());
         self.check_mouse(window);
         // A stationary pointer still moves across the host while panning.
         // Keep remote hover and held-button drags in sync with the new view.
         if moved
+            && !self.mouse.paused()
             && self.interactive()
             && let Some(position) = hit_test(&self.tiles, window.mouse_position())
         {
@@ -235,7 +265,9 @@ impl Remote {
         el = el
             .on_drop(cx.listener(Self::drop_on_video))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, w, cx| {
-                if this.dock.blocks(event.position) && !this.locked() {
+                if (this.mouse.paused() && !this.annotation.active())
+                    || (this.dock.blocks(event.position) && !this.locked())
+                {
                     this.mouse.stop_motion();
                     return;
                 }
@@ -247,7 +279,7 @@ impl Remote {
                 this.refresh_cursor(w, cx);
                 if w.is_window_active()
                     && !this.locked()
-                    && !this.annotate_pointer(event.position, None)
+                    && !this.annotate_pointer(event.position, None, cx)
                     && let Some(position) = hit_test(&this.tiles, event.position)
                 {
                     this.input(vec![position]);
@@ -268,24 +300,26 @@ impl Remote {
                     cx.stop_propagation();
                     return;
                 }
-                #[cfg(any(windows, target_os = "macos"))]
-                if event.button == MouseButton::Left
-                    && hit_test(&this.tiles, event.position).is_some()
-                {
-                    this.keyboard.resume_shortcuts();
-                    this.check_keyboard(w, cx);
-                }
                 w.focus(&this.focus, cx);
                 if this.annotation.active() {
                     if w.is_window_active() && event.button == MouseButton::Left {
-                        this.annotate_pointer(event.position, Some(true));
+                        this.annotate_pointer(event.position, Some(true), cx);
                     }
+                    return;
+                }
+                if event.button == MouseButton::Left
+                    && this.viewport(w).contains(event.position)
+                    && hit_test(&this.tiles, event.position).is_some()
+                    && this.resume_capture(w, cx)
+                {
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 this.mouse_button(event.button, event.position, true, w, cx);
             }))
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, w, _| {
-                if !w.is_window_active() {
+                if !w.is_window_active() || this.mouse.paused() {
                     return;
                 }
                 let wheel = input::wheel(event.delta);
@@ -324,7 +358,7 @@ impl Remote {
     fn mouse_up(&mut self, event: &MouseUpEvent, w: &Window, cx: &mut Context<Self>) {
         if self.annotation.active() {
             if event.button == MouseButton::Left {
-                self.annotate_pointer(event.position, Some(false));
+                self.annotate_pointer(event.position, Some(false), cx);
             }
             return;
         }

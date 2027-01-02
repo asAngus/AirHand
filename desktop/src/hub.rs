@@ -27,6 +27,7 @@ use crate::workspace::Workspace;
 
 mod device;
 mod power;
+mod session;
 mod settings;
 mod storage;
 mod tabs;
@@ -39,6 +40,7 @@ use settings::{Settings, Tab};
 pub enum Destination {
     Quick,
     Local,
+    LocalTerminals,
     ManageRelays,
     Settings,
     #[cfg(windows)]
@@ -314,10 +316,16 @@ impl Hub {
             Destination::Settings => self.select(Page::Settings(Tab::General), w, cx),
             #[cfg(windows)]
             Destination::Components => self.select(Page::Settings(Tab::Components), w, cx),
-            Destination::Local if self.local.is_some() => self.select(Page::Local, w, cx),
-            Destination::Local => {
-                self.select(Page::Settings(Tab::General), w, cx);
-                self.notice = Some(tr("本机共享不可用。", "Local sharing is unavailable.").into());
+            Destination::Local | Destination::LocalTerminals => {
+                if let Some(local) = &self.local {
+                    // Pairing/QR shortcuts must not reopen the last terminal viewer.
+                    local.update(cx, |local, cx| local.open(target, cx));
+                    self.select(Page::Local, w, cx);
+                } else {
+                    self.select(Page::Settings(Tab::General), w, cx);
+                    self.notice =
+                        Some(tr("本机共享不可用。", "Local sharing is unavailable.").into());
+                }
             }
         }
     }
@@ -670,6 +678,7 @@ impl Hub {
     ) -> SessionLaunch {
         SessionLaunch {
             view: Vec::new(),
+            session: mode.session_defaults(&device, self.profile(cx).session_defaults),
             route: device.connection.route.unwrap_or(self.profile(cx).route),
             extension_override,
             device,

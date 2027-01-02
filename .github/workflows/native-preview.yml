@@ -10,7 +10,7 @@ defaults:
   run:
     shell: bash
 env:
-  VERSION: "0.6.0-rc.2"
+  VERSION: "0.6.0"
   AIRHAND_SERVER: ${{ vars.AIRHAND_SERVER || '39.105.40.56:4433' }}
   AIRHAND_SERVER_FP: ${{ vars.AIRHAND_SERVER_FP || '5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe' }}
   AIRHAND_UPDATE_REPO: ${{ github.repository }}
@@ -22,10 +22,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
       - name: Check installer layouts and release scripts
         run: |
-          python3 -m pip install --user pyyaml
-          python3 .github/scripts/check-packaging.py
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev python3-yaml
+          /usr/bin/python3 .github/scripts/check-packaging.py
+          node --test .github/scripts/*.test.mjs
+          node packaging/windows/test.mjs --layout-only
   desktop:
     name: ${{ matrix.name }}
     strategy:
@@ -63,7 +69,7 @@ jobs:
           choco install nasm nsis -y --no-progress
           echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
           echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
-      - name: Set preview version
+      - name: Set desktop version
         run: node .github/scripts/set-version.mjs "$VERSION"
       - uses: actions/cache@v5
         with:
@@ -91,4 +97,62 @@ jobs:
         with:
           name: ${{ matrix.name }}
           path: dist/Airhand_${{ env.VERSION }}_${{ matrix.name }}*
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # 在 Debian 12 里编译（glibc 2.36、PipeWire 0.3.65）：装得上 Debian 12+、Ubuntu 24.04+。
+    # Ubuntu 22.04 的 PipeWire 是 0.3.48，低于要求的 0.3.49，本来就不支持
+    container: debian:bookworm
+    timeout-minutes: 120
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install checkout and packaging tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git file dpkg-dev desktop-file-utils python3-yaml
+
+      - uses: actions/checkout@v6
+
+      - name: Install Linux build dependencies
+        run: xargs apt-get install -y --no-install-recommends < packaging/linux/build-deps.txt
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      - name: Check release scripts and package metadata
+        run: python3 .github/scripts/check-packaging.py
+
+      - name: Build and package
+        run: |
+          desktop-file-validate packaging/linux/airhand.desktop
+          cargo build --locked --release --manifest-path desktop/Cargo.toml
+          bash packaging/linux/build.sh
+          package="dist/Airhand_${VERSION}_linux-${{ matrix.arch }}.deb"
+          test "$(dpkg-deb -f "$package" Package)" = airhand
+          test "$(dpkg-deb -f "$package" Version)" = "$VERSION"
+          dpkg-deb -x "$package" "$RUNNER_TEMP/native-package"
+          grep -aFq "$AIRHAND_UPDATE_REPO" "$RUNNER_TEMP/native-package/usr/bin/airhand"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/Airhand_${{ env.VERSION }}_linux-${{ matrix.arch }}.deb
           if-no-files-found: error

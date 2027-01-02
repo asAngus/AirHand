@@ -1,26 +1,27 @@
 fn main() {
     #[cfg(target_os = "macos")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        let keys = "src/input/system_keys.m";
-        println!("cargo:rerun-if-changed={keys}");
         let mouse = "src/gaming/macos.m";
         let pads = "src/gaming/gamepads/macos.m";
+        let hotkeys = "src/input/hotkeys.m";
         println!("cargo:rerun-if-changed={mouse}");
         println!("cargo:rerun-if-changed={pads}");
+        println!("cargo:rerun-if-changed={hotkeys}");
         cc::Build::new()
             .std("gnu11")
             .flag("-fobjc-arc")
             .flag("-fblocks")
-            .file(keys)
             .file(mouse)
             .file(pads)
+            .file(hotkeys)
             .compile("airhand_gaming");
         for framework in [
             "AppKit",
-            "ApplicationServices",
             "CoreGraphics",
             "GameController",
             "CoreHaptics",
+            "Carbon",
+            "ApplicationServices",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

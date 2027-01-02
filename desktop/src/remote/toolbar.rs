@@ -425,9 +425,10 @@ impl Remote {
             )
     }
 
-    // Text cells and app-list rows must always be reachable, even when pinned.
+    // App-list rows must always be reachable, even when pinned. Terminal
+    // windows have a tab strip of their own and never mount the video dock.
     pub(super) fn session_content(&self, content: AnyElement) -> AnyElement {
-        if self.terminal.is_none() && self.apps.choices.is_none() {
+        if self.apps.choices.is_none() {
             return content;
         }
         let gap = px(2. * MARGIN + THICKNESS);
@@ -660,7 +661,11 @@ impl Remote {
         action(cx, id, glyph, title)
             .aria_expanded(active)
             .when(
-                active || (panel == Panel::Mouse && self.mouse.capturing()),
+                active
+                    || (panel == Panel::Mouse && self.mouse.capturing())
+                    || (panel == Panel::Keyboard
+                        && self.keyboard.locked()
+                        && !self.keyboard.shortcut_pending()),
                 |b| selected(b, cx),
             )
             .on_click(cx.listener(move |this, _, w, cx| {
@@ -748,18 +753,49 @@ impl Remote {
                 })),
             );
         }
-        if let Some(term) = &self.terminal {
-            if !self.view_only && term.accepts_input(sid) {
-                let paste = tr("粘贴文本", "Paste text");
-                bar.caption(
-                    action(cx, "paste", "clipboard-paste", paste)
-                        .on_click(cx.listener(move |this, _, w, cx| this.paste(sid, w, cx))),
-                    paste,
-                    120.,
-                );
-            }
-        } else if self.apps.choices.is_none() {
+        if self.apps.choices.is_none() {
             let (mouse_title, mouse_label) = self.mouse_labels();
+            let keys = (
+                tr("快捷键与按键映射", "Shortcuts & key mapping"),
+                tr("键盘", "Keys"),
+            );
+            let keys = if !self.shortcut_target().allows(window.is_fullscreen()) {
+                keys
+            } else if self.keyboard.shortcuts_paused() {
+                (
+                    tr(
+                        "键盘接管已暂停，点击画面恢复",
+                        "Paused · Click video to resume",
+                    ),
+                    tr("已暂停", "Paused"),
+                )
+            } else if self.keyboard.shortcuts_unavailable() {
+                (
+                    tr(
+                        "快捷键未接管，点此重试",
+                        "Capture unavailable · Click to retry",
+                    ),
+                    tr("未接管", "Local"),
+                )
+            } else if self.keyboard.shortcut_pending() {
+                (
+                    tr(
+                        "等待系统允许接管 · 长按 Ctrl+Alt+Shift 取消",
+                        "Waiting for permission · Hold Ctrl+Alt+Shift to cancel",
+                    ),
+                    tr("等待中", "Waiting"),
+                )
+            } else if self.keyboard.locked() {
+                (
+                    tr(
+                        "键盘接管中 · 长按 Ctrl+Alt+Shift 暂停",
+                        "Keyboard captured · Hold Ctrl+Alt+Shift to pause",
+                    ),
+                    tr("接管中", "Active"),
+                )
+            } else {
+                keys
+            };
             for (panel, id, glyph, title, label, en_width) in [
                 (
                     Panel::Quality,
@@ -769,14 +805,7 @@ impl Remote {
                     tr("画质", "Quality"),
                     94.,
                 ),
-                (
-                    Panel::Keyboard,
-                    "keys",
-                    "keyboard",
-                    tr("快捷键与按键映射", "Shortcuts & key mapping"),
-                    tr("键盘", "Keys"),
-                    82.,
-                ),
+                (Panel::Keyboard, "keys", "keyboard", keys.0, keys.1, 90.),
                 (
                     Panel::Mouse,
                     "mouse-mode",
@@ -798,7 +827,11 @@ impl Remote {
                     bar.caption(
                         open(panel, id, glyph, title),
                         label,
-                        if airhand_host::i18n::is_zh() {
+                        if panel == Panel::Keyboard {
+                            // Keep the island steady across Active / Waiting /
+                            // Paused, including three full-width CJK glyphs.
+                            102.
+                        } else if airhand_host::i18n::is_zh() {
                             72.
                         } else {
                             en_width
@@ -883,6 +916,9 @@ impl Remote {
                 },
             )));
         }
+        if let Some(mic) = self.mic_button(sid, cx) {
+            bar.push(mic);
+        }
         if self.in_control_mode()
             && let Some(state @ (PrivacyState::On | PrivacyState::Off | PrivacyState::ScreenOnly)) =
                 self.privacy
@@ -919,11 +955,7 @@ impl Remote {
         } else {
             tr("固定工具栏", "Pin toolbar")
         };
-        let disconnect = if self.terminal.is_some() {
-            tr("断开并保留终端", "Disconnect and keep the shell running")
-        } else {
-            tr("断开", "Disconnect")
-        };
+        let disconnect = tr("断开", "Disconnect");
         bar.divider(side);
         bar.push(
             action(cx, "pin", "pin", pin)
@@ -937,21 +969,14 @@ impl Remote {
                 })),
         );
         let fullscreen = window.is_fullscreen();
-        let (glyph, title, label) = if fullscreen {
-            (
-                "minimize-2",
-                tr("退出全屏 (F11)", "Exit fullscreen (F11)"),
-                tr("退出全屏", "Exit fullscreen"),
-            )
+        let (glyph, label) = if fullscreen {
+            ("minimize-2", tr("退出全屏", "Exit fullscreen"))
         } else {
-            (
-                "maximize-2",
-                tr("全屏 (F11)", "Fullscreen (F11)"),
-                tr("全屏", "Full screen"),
-            )
+            ("maximize-2", tr("全屏", "Full screen"))
         };
         bar.caption(
-            action(cx, "fullscreen", glyph, title).on_click(cx.listener(|this, _, w, cx| {
+            action(cx, "fullscreen", glyph, label).on_click(cx.listener(|this, _, w, cx| {
+                this.launch.session.auto_fullscreen = false;
                 w.toggle_fullscreen();
                 w.focus(&this.focus, cx);
                 cx.notify();

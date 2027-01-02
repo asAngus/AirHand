@@ -97,6 +97,51 @@ fn direct_text(text: &str) -> bool {
 }
 
 impl Remote {
+    #[cfg(any(windows, test))]
+    pub(super) fn captured_clipboard(
+        &mut self,
+        mut events: Vec<InputEvent>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<InputEvent> {
+        let mac = self.platform == Some(Platform::Mac);
+        let allowed = self.launch.session.clipboard_sync
+            && self.access.control_ready(self.launch.mode)
+            && !self.settings.video_paused
+            && !self.locked()
+            && self.syncing();
+        let clipboard = self.connection.as_ref().map(|c| &c.clipboard);
+        let mut pending = None;
+        self.keyboard
+            .captured_paste
+            .filter(&mut events, mac, |key| {
+                // As on the GPUI path, a fresh key changes the paste target.
+                self.file_drop = None;
+                pending = None;
+                match key {
+                    Some("KeyC" | "KeyX") => {
+                        SessionCopy::cancel(cx);
+                        if let Some(c) = clipboard {
+                            c.remote_copy();
+                        }
+                    }
+                    Some("KeyV") if allowed => {
+                        pending = clipboard
+                            .and_then(|c| c.local_paste())
+                            .filter(|copy| copy.kind == PasteKind::Files);
+                    }
+                    _ => {}
+                }
+                pending.is_some()
+            });
+        if let Some(copy) = pending {
+            // Keep the native grab. Its matching V-up and any repeats must
+            // still be consumed, while Ctrl/Command retain their real edges.
+            self.paste_selection(Selection::Clipboard(copy), None, w, cx);
+        }
+        events
+    }
+
     pub(super) fn clipboard_shortcut(
         &mut self,
         key: &Keystroke,
@@ -121,7 +166,7 @@ impl Remote {
             }
             return false;
         }
-        if !self.clipboard_wanted {
+        if !self.launch.session.clipboard_sync {
             return false;
         }
         self.check_clipboard(w);
@@ -160,7 +205,7 @@ impl Remote {
                     && view.keyboard_ready()
                     && !view.settings.video_paused
                     && view.access.control_ready(view.launch.mode)
-                    && view.clipboard_wanted
+                    && view.launch.session.clipboard_sync
                     && view.syncing()
                     && copy.current()
             };
@@ -216,7 +261,7 @@ impl Remote {
             || self.locked()
             || !self.interactive()
             || !self.access.control_ready(self.launch.mode)
-            || !self.clipboard_wanted
+            || !self.launch.session.clipboard_sync
         {
             self.notice = Some(
                 tr(
@@ -265,7 +310,7 @@ impl Remote {
                 && view.keyboard_ready()
                 && !view.settings.video_paused
                 && view.access.control_ready(view.launch.mode)
-                && view.clipboard_wanted
+                && view.launch.session.clipboard_sync
                 && view.syncing()
                 && copy.as_ref().is_none_or(LocalPaste::current)
                 && expected
@@ -371,7 +416,17 @@ impl Remote {
                             c.clipboard.remote_copy();
                         }
                     }
-                    view.input(paste_keys(view.platform == Some(Platform::Mac)));
+                    let mac = view.platform == Some(Platform::Mac);
+                    #[cfg(any(windows, test))]
+                    if cfg!(windows) && view.keyboard.locked() {
+                        if let Some(keys) = view.keyboard.captured_paste.paste_keys(mac) {
+                            view.input(keys);
+                        } else {
+                            cancel(view, cx);
+                        }
+                        return;
+                    }
+                    view.input(paste_keys(mac));
                 } else {
                     cancel(view, cx);
                 }
